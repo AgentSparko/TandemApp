@@ -96,6 +96,42 @@ class _FakeOcrUpstream:
                     })
                 if self.path == "/v1/ocr/config":
                     return self._send(200, outer.cfg)
+                if self.path == "/v1/ocr/profiles":
+                    return self._send(200, {"profiles": [{"id": "familienablage", "version": "1.0.0"}]})
+                if self.path == "/v1/ocr/compose/job-1":
+                    return self._send(200, {"id": "job-1", "status": "completed", "stage": "COMPLETED"})
+                if self.path == "/v1/ocr/compose/job-1/result":
+                    return self._send(200, {
+                        "id": "job-1",
+                        "object": "ocr.composition",
+                        "status": "completed",
+                        "models": ["lightonocr-3-1b", "lightonocr-3-4b"],
+                        "markdown": "---\ntitle: Async\n---\n\n## Volltext\n\n### Seite 1\n\nOK\n",
+                        "usage_info": {
+                            "pages_processed": 2,
+                            "doc_size_bytes": 1234,
+                            "input_type": "pdf",
+                            "mime_type": "application/pdf",
+                            "chars_extracted": 55,
+                            "prompt_tokens": 900,
+                            "completion_tokens": 210,
+                            "total_tokens": 1110,
+                            "load_ms": 0.0,
+                            "cold_start": False,
+                            "elapsed_ms": 1800.0,
+                            "pages_per_sec": 1.111,
+                        },
+                    })
+                return self._send(404, {"error": {"message": "not found"}})
+
+            def do_DELETE(self):
+                outer.seen.append({
+                    "method": "DELETE", "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": b"",
+                })
+                if self.path.startswith("/v1/ocr/compose/"):
+                    return self._send(200, {"id": self.path.rsplit("/", 1)[-1], "status": "cancelled"})
                 return self._send(404, {"error": {"message": "not found"}})
 
             def do_POST(self):
@@ -143,6 +179,35 @@ class _FakeOcrUpstream:
                     return self._send(200, {"status": "loaded", "model": doc.get("model", "lightonocr-3-1b"), "port": 8111, "load_ms": 0.0})
                 if self.path == "/v1/ocr/unload":
                     return self._send(200, {"status": "ok", "unloaded": ["lightonocr-3-1b"]})
+                if self.path.startswith("/v1/ocr/compose"):
+                    if "async=true" in self.path:
+                        return self._send(202, {
+                            "id": "job-1",
+                            "status": "queued",
+                            "status_url": "/v1/ocr/compose/job-1",
+                            "result_url": "/v1/ocr/compose/job-1/result",
+                        })
+                    return self._send(200, {
+                        "id": "sync-1",
+                        "object": "ocr.composition",
+                        "status": "completed",
+                        "models": ["lightonocr-3-1b"],
+                        "markdown": "---\ntitle: Sync\n---\n\n## Volltext\n\n### Seite 1\n\nOK\n",
+                        "usage_info": {
+                            "pages_processed": 1,
+                            "doc_size_bytes": len(body),
+                            "input_type": "pdf",
+                            "mime_type": "application/pdf",
+                            "chars_extracted": 52,
+                            "prompt_tokens": 500,
+                            "completion_tokens": 110,
+                            "total_tokens": 610,
+                            "load_ms": 0.0,
+                            "cold_start": False,
+                            "elapsed_ms": 1100.0,
+                            "pages_per_sec": 0.909,
+                        },
+                    })
                 return self._send(404, {"error": {"message": "not found"}})
 
             def do_PUT(self):
@@ -196,7 +261,12 @@ def _put_json(px, path: str, obj: dict, headers: dict):
 
 def test_authz_and_scopes():
     assert authz.permission_for("GET", "/v1/ocr/status") == "inference"
+    assert authz.permission_for("GET", "/v1/ocr/profiles") == "inference"
     assert authz.permission_for("POST", "/v1/ocr") == "inference"
+    assert authz.permission_for("POST", "/v1/ocr/compose") == "inference"
+    assert authz.permission_for("GET", "/v1/ocr/compose/abc") == "inference"
+    assert authz.permission_for("GET", "/v1/ocr/compose/abc/result") == "inference"
+    assert authz.permission_for("DELETE", "/v1/ocr/compose/abc") == "inference"
     assert authz.permission_for("POST", "/v1/ocr/load") == "inference"
     assert authz.permission_for("POST", "/v1/ocr/unload") == "inference"
     assert authz.permission_for("GET", "/v1/ocr/metrics") == "read"
@@ -208,6 +278,9 @@ def test_authz_and_scopes():
     assert authz.section_for("/v1/ocr") is None
 
     assert tokens_mod.scope_for("POST", "/v1/ocr") == ("inference:openai",)
+    assert tokens_mod.scope_for("POST", "/v1/ocr/compose") == ("inference:openai",)
+    assert tokens_mod.scope_for("DELETE", "/v1/ocr/compose/abc") == ("inference:openai",)
+    assert tokens_mod.scope_for("GET", "/v1/ocr/profiles") == ("inference:openai",)
     assert tokens_mod.scope_for("GET", "/v1/ocr/status") == ("inference:openai",)
     assert tokens_mod.scope_for("GET", "/v1/ocr/metrics") == ("usage:read", "fleet:read")
     assert tokens_mod.scope_for("GET", "/v1/ocr/config") == ("settings:read",)
@@ -345,7 +418,34 @@ def test_ocr_proxy_metrics_and_config_end_to_end():
             assert cfg_out["gateway"]["max_loaded"] == 3
             assert cfg_out["models"]["lightonocr-3-1b"]["dpi"] == 240
 
-            # 9) Path traversal rejected
+            # 9) Multi-model compose routes: profiles, sync, async + deduplicated result metrics, DELETE, allowlists
+            assert px.get("/v1/ocr/profiles", bearer(tok_all))[0] == 200
+            # Restricted token allowed only lightonocr-3-1b -> rejected on multi-model JSON, multipart, & omitted models
+            assert px.post("/v1/ocr/compose", {"models": ["lightonocr-3-1b", "lightonocr-3-4b"]}, bearer(tok_one))[0] == 403
+            assert px.post("/v1/ocr/compose", {}, bearer(tok_one))[0] == 403
+            mp_comp_bad = mp_body.replace(b'name="model"\r\n\r\nlightonocr-3-1b', b'name="models"\r\n\r\n["lightonocr-3-1b","lightonocr-3-4b"]')
+            assert _raw_req(px, "POST", "/v1/ocr/compose", mp_comp_bad, {
+                "Authorization": f"Bearer {tok_one}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            })[0] == 403
+            # Sync compose with allowed model succeeds and records 1 event
+            st, sync_c = j(px.post("/v1/ocr/compose", {"models": ["lightonocr-3-1b"]}, bearer(tok_one)))
+            assert st == 200 and sync_c["id"] == "sync-1", (st, sync_c)
+            # Async submit returns 202 (not recorded as a completed document); polling /result twice records ONCE
+            st, as_c = j(px.post("/v1/ocr/compose?async=true", {"models": ["lightonocr-3-1b", "lightonocr-3-4b"]}, bearer(tok_all)))
+            assert st == 202 and as_c["id"] == "job-1", (st, as_c)
+            assert px.get("/v1/ocr/compose/job-1", bearer(tok_all))[0] == 200
+            assert px.get("/v1/ocr/compose/job-1/result", bearer(tok_all))[0] == 200
+            assert px.get("/v1/ocr/compose/job-1/result", bearer(tok_all))[0] == 200
+            st_del, _, del_raw = _raw_req(px, "DELETE", "/v1/ocr/compose/job-1", b"", bearer(tok_all))
+            assert st_del == 200 and json.loads(del_raw)["status"] == "cancelled"
+            px.svc.ledger.flush()
+            st, m_after = j(px.get("/v1/ocr/metrics?range=24h", own))
+            assert st == 200
+            # Prior 3 events + 1 sync compose + 1 deduplicated async compose = 5 total documents
+            assert m_after["totals"]["documents"] == 5, m_after["totals"]
+
+            # 10) Path traversal rejected
             assert px.get("/v1/ocr/../health", own)[0] in (400, 403, 404)
     return "proxy, multipart, token limits, ocr_events ledger, Prometheus, and config RBAC verified"
 

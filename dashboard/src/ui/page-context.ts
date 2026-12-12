@@ -141,7 +141,7 @@ export function pageContext(section: Section, d: PageData): ContextContent {
     case 'ocr':
       return {
         title: 'OCR Gateway',
-        body: html`${sec('OCR Endpoint', copyField(`${endpoint()}/ocr`))}${sec('OpenAI Vision', copyField(`${endpoint()}/chat/completions`))}${sec('Sections', html`<div class="ctx-links"><a class="small" href="#/ocr">Metrics</a><a class="small" href="#/ocr?tab=pool">Models &amp; Pool</a><a class="small" href="#/ocr?tab=config">Configuration</a><a class="small" href="#/ocr?tab=test">Test OCR</a></div>`)}`,
+        body: html`${sec('Multi-Model Compose', copyField(`${endpoint()}/ocr/compose`))}${sec('Single-Model OCR', copyField(`${endpoint()}/ocr`))}${sec('Sections', html`<div class="ctx-links"><a class="small" href="#/ocr">Metrics</a><a class="small" href="#/ocr?tab=compose">Multi-Model OCR</a><a class="small" href="#/ocr?tab=pool">Models &amp; Pool</a><a class="small" href="#/ocr?tab=config">Configuration</a><a class="small" href="#/ocr?tab=test">Quick Test</a></div>`)}`,
       };
     case 'api':
       return { title: 'Gateway', body: html`${sec('Endpoint', copyField(endpoint()))}${f ? sec('Model ids', html`<dl class="kv">${f.deployments.map((x) => html`<div><dt>${x.name}</dt><dd><code class="small">${x.api_id}</code></dd></div>`)}</dl>`) : nothing}` };

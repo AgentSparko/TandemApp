@@ -68,14 +68,16 @@ describe('sub-pages', () => {
     expect(subs('#/models/place?step=placement')).toEqual(['Deployments #/models', '*Serve a model #/models/place', 'Setup Guide #/models/serve', 'Weights #/models/weights']);
     expect(subs('#/models/weights')[3]).toBe('*Weights #/models/weights');
   });
-  it('OCR: Metrics, Models & Pool, Configuration, and Test OCR', () => {
+  it('OCR: Metrics, Multi-Model OCR, Models & Pool, Configuration, and Quick Test', () => {
     expect(subs('#/ocr')).toEqual([
       '*Overview & Metrics #/ocr',
+      'Multi-Model OCR #/ocr?tab=compose',
       'Models & Pool #/ocr?tab=pool',
       'Configuration #/ocr?tab=config',
-      'Test OCR #/ocr?tab=test',
+      'Quick Test #/ocr?tab=test',
     ]);
-    expect(subs('#/ocr?tab=config')[2]).toBe('*Configuration #/ocr?tab=config');
+    expect(subs('#/ocr?tab=compose')[1]).toBe('*Multi-Model OCR #/ocr?tab=compose');
+    expect(subs('#/ocr?tab=config')[3]).toBe('*Configuration #/ocr?tab=config');
   });
   it('API: Endpoint and keys, and Backends', () => {
     expect(subs('#/api/backends?backend=x')).toEqual(['Endpoint and keys #/api', '*Backends #/api/backends']);

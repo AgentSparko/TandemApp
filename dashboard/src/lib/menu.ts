@@ -230,10 +230,11 @@ export function subPages(r: Route, nodes: { id: string; alias: string }[] = []):
       ];
     case 'ocr':
       return [
-        { label: 'Overview & Metrics', href: '#/ocr', on: tab !== 'pool' && tab !== 'config' && tab !== 'test' },
+        { label: 'Overview & Metrics', href: '#/ocr', on: tab !== 'compose' && tab !== 'pool' && tab !== 'config' && tab !== 'test' },
+        { label: 'Multi-Model OCR', href: '#/ocr?tab=compose', on: tab === 'compose' },
         { label: 'Models & Pool', href: '#/ocr?tab=pool', on: tab === 'pool' },
         { label: 'Configuration', href: '#/ocr?tab=config', on: tab === 'config' },
-        { label: 'Test OCR', href: '#/ocr?tab=test', on: tab === 'test' },
+        { label: 'Quick Test', href: '#/ocr?tab=test', on: tab === 'test' },
       ];
     case 'api':
       return [

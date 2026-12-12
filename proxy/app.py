@@ -749,6 +749,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             from proxy import ocr as ocr_mod
             return ocr_mod.handle(self, STATE["svc"], "PATCH", path, raw)
+        if method == "DELETE" and path.startswith("/v1/ocr/compose/"):
+            from proxy import ocr as ocr_mod
+            return ocr_mod.handle(self, STATE["svc"], "DELETE", path, raw)
         return self._json(404, {"error": {"message": f"no route {path}", "type": "not_found"}})
 
     def do_PUT(self):

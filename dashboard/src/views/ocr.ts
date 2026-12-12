@@ -22,7 +22,9 @@ import { LightElement, type Loadable } from '../ui/base';
 import { copyButton, emptyState, errorState, icon, panel, skeleton, statTile } from '../ui/bits';
 import '../styles/ocr.css';
 
-type Tab = 'metrics' | 'pool' | 'config' | 'test';
+type Tab = 'metrics' | 'compose' | 'pool' | 'config' | 'test';
+let composeChunk: Promise<unknown> | null = null;
+const loadCompose = () => (composeChunk ??= import('./ocr-compose'));
 const RANGES: { id: OcrRange; label: string }[] = [
   { id: '24h', label: '24h' },
   { id: '7d', label: '7d' },
@@ -95,7 +97,7 @@ export class QseOcr extends LightElement {
 
   private get tab(): Tab {
     const t = this.params.get('tab');
-    return t === 'pool' || t === 'config' || t === 'test' ? t : 'metrics';
+    return t === 'compose' || t === 'pool' || t === 'config' || t === 'test' ? t : 'metrics';
   }
 
   connectedCallback(): void {
@@ -315,13 +317,15 @@ export class QseOcr extends LightElement {
 
   render(): TemplateResult {
     const t = this.tab;
+    if (t === 'compose') void loadCompose();
     return html`<div class="view-ocr">
       <div class="ocr-bar">
         <div class="seg" role="tablist" aria-label="OCR sections">
           <button type="button" class="seg-btn ${t === 'metrics' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'metrics'} @click=${() => this.setTab('metrics')}>Overview &amp; Metrics</button>
+          <button type="button" class="seg-btn ${t === 'compose' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'compose'} @click=${() => this.setTab('compose')}>Multi-Model OCR</button>
           <button type="button" class="seg-btn ${t === 'pool' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'pool'} @click=${() => this.setTab('pool')}>Models &amp; Pool</button>
           <button type="button" class="seg-btn ${t === 'config' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'config'} @click=${() => this.setTab('config')}>Configuration</button>
-          <button type="button" class="seg-btn ${t === 'test' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'test'} @click=${() => this.setTab('test')}>Test OCR</button>
+          <button type="button" class="seg-btn ${t === 'test' ? 'is-on' : ''}" role="tab" aria-selected=${t === 'test'} @click=${() => this.setTab('test')}>Quick Test</button>
         </div>
         <div class="ocr-bar-right">
           ${t === 'metrics'
@@ -336,7 +340,18 @@ export class QseOcr extends LightElement {
       ${this.actionNote ? html`<div class="banner" role="status">${icon('check')} ${this.actionNote}</div>` : nothing}
       ${this.actionErr ? html`<div class="banner banner-offline" role="alert">${icon('warn')} ${this.actionErr}</div>` : nothing}
 
-      ${t === 'metrics' ? this.renderAnalytics() : t === 'pool' ? this.renderPool() : t === 'config' ? this.renderConfig() : this.renderTest()}
+      ${t === 'metrics'
+        ? this.renderAnalytics()
+        : t === 'compose'
+          ? html`<qse-ocr-compose
+              .models=${this.statusRes.state === 'ready' ? Object.values(this.statusRes.data.models) : []}
+              @ocr-compose-done=${() => void this.refreshAll()}
+            ></qse-ocr-compose>`
+          : t === 'pool'
+            ? this.renderPool()
+            : t === 'config'
+              ? this.renderConfig()
+              : this.renderTest()}
     </div>`;
   }
 

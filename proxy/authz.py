@@ -121,6 +121,7 @@ ROUTES: tuple = (
     (GET, "exact", "/v1/ocr/metrics", "read"),
     (GET, "exact", "/v1/ocr/config", "read"),
     (("PUT", "PATCH"), "exact", "/v1/ocr/config", "settings:write"),
+    (("GET", "POST", "DELETE"), "prefix", "/v1/ocr/compose", "inference"),
     (("GET", "POST"), "prefix", "/v1/ocr", "inference"),
     (GET, "prefix", "/v1/library", "inference"),
     (("GET", "POST"), "prefix", "/v1/laya", "inference"),

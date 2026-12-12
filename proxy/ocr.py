@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
@@ -39,6 +40,25 @@ PREFIX = "/v1/ocr"
 DRAIN_RETRY_S = 30
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 PASS_RESP_HEADERS = ("content-type", "retry-after", "cache-control", "x-request-id")
+
+_RECORDED_LOCK = threading.Lock()
+_RECORDED_COMPOSE_IDS: list[str] = []
+_RECORDED_COMPOSE_SET: set[str] = set()
+
+
+def _claim_compose_record(job_id: str | None) -> bool:
+    """Return True once per compose job id so polling `/result` never double-counts metrics."""
+    if not job_id:
+        return True
+    with _RECORDED_LOCK:
+        if job_id in _RECORDED_COMPOSE_SET:
+            return False
+        _RECORDED_COMPOSE_SET.add(job_id)
+        _RECORDED_COMPOSE_IDS.append(job_id)
+        if len(_RECORDED_COMPOSE_IDS) > 4096:
+            old = _RECORDED_COMPOSE_IDS.pop(0)
+            _RECORDED_COMPOSE_SET.discard(old)
+        return True
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
 _NAME_RE = re.compile(r';\s*name=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
@@ -153,20 +173,40 @@ def _select_backend(
     has_model_restrict = bool(p is not None and getattr(p, "models", ()))
 
     asked: str | None = None
+    asked_models: list[str] = []
     if isinstance(body, dict):
         raw_model = body.get("model")
         if isinstance(raw_model, str) and raw_model.strip():
             asked = raw_model.strip()
+        raw_models = body.get("models")
+        if isinstance(raw_models, list):
+            asked_models = [str(m).strip() for m in raw_models if str(m).strip()]
+        elif isinstance(raw_models, str) and raw_models.strip():
+            asked_models = [m.strip() for m in raw_models.split(",") if m.strip()]
         if path == "/v1/ocr/unload" and body.get("all") and has_model_restrict:
             raise deployments.Refused(
                 403, "permission_denied", "this token may only unload its allowed models"
             )
     elif multipart_model:
-        asked = multipart_model
+        ms = multipart_model.strip()
+        if ms.startswith("["):
+            try:
+                parsed_ml = json.loads(ms)
+                if isinstance(parsed_ml, list):
+                    asked_models = [str(m).strip() for m in parsed_ml if str(m).strip()]
+            except ValueError:
+                asked = ms
+        elif "," in ms:
+            asked_models = [m.strip() for m in ms.split(",") if m.strip()]
+        else:
+            asked = ms
 
-    if asked:
+    if asked_models:
+        for m_id in asked_models:
+            svc.check_model(m_id)
+    elif asked:
         svc.check_model(asked)
-    elif has_model_restrict and path in (PREFIX, "/v1/ocr/load", "/v1/ocr/unload"):
+    elif has_model_restrict and path in (PREFIX, "/v1/ocr/compose", "/v1/ocr/load", "/v1/ocr/unload"):
         raise deployments.Refused(
             403, "permission_denied", "this token requires an explicit allowed model"
         )
@@ -589,11 +629,11 @@ def _record_ocr_transaction(
     data: bytes,
     raw_bytes_len: int,
     is_multipart: bool,
+    endpoint_name: str = "ocr",
     error_type: str | None = None,
 ) -> None:
-    """Record one `POST /v1/ocr` request into `requests`, `ocr_events`, and Prometheus."""
+    """Record one `POST /v1/ocr` or `/v1/ocr/compose` request into `requests`, `ocr_events`, and Prometheus."""
     elapsed_ms = (time.perf_counter() - t_arrival) * 1e3
-    rid = "ocr-" + uuid.uuid4().hex[:24]
     parsed: dict = {}
     if status == 200 and data:
         try:
@@ -603,8 +643,17 @@ def _record_ocr_transaction(
         except ValueError:
             pass
 
+    if endpoint_name == "compose" and status == 200:
+        if not _claim_compose_record(parsed.get("id")):
+            return
+
+    rid = str(parsed.get("id") or ("ocr-" + uuid.uuid4().hex[:24]))
     usage_info = parsed.get("usage_info") if isinstance(parsed.get("usage_info"), dict) else {}
-    model = str(parsed.get("model") or upstream_model or asked_model or "ocr")
+    models_used = parsed.get("models") if isinstance(parsed.get("models"), list) else None
+    if models_used:
+        model = "+".join(str(x) for x in models_used)
+    else:
+        model = str(parsed.get("model") or upstream_model or asked_model or "ocr")
     pt = usage_info.get("prompt_tokens")
     ct = usage_info.get("completion_tokens")
     pt_i = int(pt) if isinstance(pt, (int, float)) else None
@@ -630,7 +679,7 @@ def _record_ocr_transaction(
         round(pages_i / max(el_f / 1e3, 1e-6), 3) if (pages_i and el_f > 0) else None
     )
 
-    rec = RelayRecord(rid, "ocr", False, t_arrival=t_arrival)
+    rec = RelayRecord(rid, endpoint_name, False, t_arrival=t_arrival)
     rec.api = "openai"
     rec.model = model
     rec.model_served = model
@@ -654,7 +703,7 @@ def _record_ocr_transaction(
         "request_id": rid,
         "backend": bid,
         "model": model,
-        "endpoint": "ocr",
+        "endpoint": endpoint_name,
         "input_type": itype,
         "mime_type": str(mime) if mime else None,
         "mode": None,
@@ -710,7 +759,10 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
 
     if method in ("POST", "PUT", "PATCH"):
         if is_multipart:
-            multipart_model = _multipart_field(ct, raw_bytes, "model")
+            multipart_model = (
+                _multipart_field(ct, raw_bytes, "models")
+                or _multipart_field(ct, raw_bytes, "model")
+            )
         elif ct_base in ("", "application/json") or ct_base.endswith("+json"):
             if raw_bytes.strip():
                 try:
@@ -743,6 +795,8 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
     bkind = backend.get("kind") or "generic"
     ephemeral = bool(backend.get("_ephemeral"))
     is_ocr_doc = (method == "POST" and path == PREFIX)
+    is_compose_sync = (method == "POST" and path == "/v1/ocr/compose")
+    is_compose_result = (method == "GET" and path.startswith("/v1/ocr/compose/") and path.endswith("/result"))
 
     if not ephemeral:
         drained = svc.drain_of(bid) or svc.restart_drain_of(bid)
@@ -805,6 +859,8 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
     target = f"{up_path}?{query}" if query else up_path
     to = backend["timeouts"]
     first_byte_s = float(to.get("first_byte", 600.0))
+    if is_compose_sync:
+        first_byte_s = max(first_byte_s, 1800.0)
     idle_s = float(to.get("idle", 120.0))
     poll = getattr(handler, "_reader_gone", None)
 
@@ -828,6 +884,17 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                         user=user, t_arrival=t_arrival,
                         status=status, data=data,
                         raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name="ocr",
+                    )
+                elif (is_compose_sync and status != 202) or (is_compose_result and status == 200):
+                    _record_ocr_transaction(
+                        handler, svc,
+                        bid=bid, backend_kind=bkind,
+                        asked_model=asked_model, upstream_model=upstream_model,
+                        user=user, t_arrival=t_arrival,
+                        status=status, data=data,
+                        raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name="compose",
                     )
                 elif is_config and method in ("PUT", "PATCH") and status == 200:
                     try:
@@ -845,7 +912,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                     conn.close()
                 if attempt == 0:
                     continue
-                if is_ocr_doc:
+                if is_ocr_doc or is_compose_sync:
                     _record_ocr_transaction(
                         handler, svc,
                         bid=bid, backend_kind=bkind,
@@ -853,6 +920,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                         user=user, t_arrival=t_arrival,
                         status=502, data=b"",
                         raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name=("compose" if is_compose_sync else "ocr"),
                         error_type="upstream_closed",
                     )
                 return _json_error(
@@ -863,7 +931,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                 if conn is not None:
                     conn.close()
                 handler.close_connection = True
-                if is_ocr_doc:
+                if is_ocr_doc or is_compose_sync:
                     _record_ocr_transaction(
                         handler, svc,
                         bid=bid, backend_kind=bkind,
@@ -871,13 +939,14 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                         user=user, t_arrival=t_arrival,
                         status=499, data=b"",
                         raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name=("compose" if is_compose_sync else "ocr"),
                         error_type="aborted",
                     )
                 return
             except http1.Timeout as exc:
                 if conn is not None:
                     conn.close()
-                if is_ocr_doc:
+                if is_ocr_doc or is_compose_sync:
                     _record_ocr_transaction(
                         handler, svc,
                         bid=bid, backend_kind=bkind,
@@ -885,6 +954,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                         user=user, t_arrival=t_arrival,
                         status=504, data=b"",
                         raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name=("compose" if is_compose_sync else "ocr"),
                         error_type=f"timeout_{exc.which}",
                     )
                 return _json_error(
@@ -894,7 +964,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
             except (http1.UpstreamError, http1.Closed) as exc:
                 if conn is not None:
                     conn.close()
-                if is_ocr_doc:
+                if is_ocr_doc or is_compose_sync:
                     _record_ocr_transaction(
                         handler, svc,
                         bid=bid, backend_kind=bkind,
@@ -902,6 +972,7 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
                         user=user, t_arrival=t_arrival,
                         status=502, data=b"",
                         raw_bytes_len=len(raw_bytes), is_multipart=is_multipart,
+                        endpoint_name=("compose" if is_compose_sync else "ocr"),
                         error_type="upstream_error",
                     )
                 return _json_error(
