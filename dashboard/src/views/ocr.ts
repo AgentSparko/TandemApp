@@ -815,15 +815,17 @@ curl -X POST ${origin}/v1/chat/completions \\
                   </div>
                   <div class="ocr-field">
                     <label>Drafter</label>
-                    <select .value=${m.drafter} @change=${(e: Event) => setMod(mid, 'drafter', (e.target as HTMLSelectElement).value as 'none' | 'lookup')}>
+                    <select .value=${m.drafter} @change=${(e: Event) => setMod(mid, 'drafter', (e.target as HTMLSelectElement).value as 'none' | 'lookup' | 'mtp')}>
                       <option value="none" ?selected=${m.drafter === 'none'}>none</option>
                       <option value="lookup" ?selected=${m.drafter === 'lookup'}>lookup (lossless tree)</option>
+                      <option value="mtp" ?selected=${m.drafter === 'mtp'}>mtp (speculative)</option>
                     </select>
                   </div>
                   <div class="ocr-field">
                     <label>Reasoning Effort</label>
                     <select .value=${m.reasoning_effort ?? ''} @change=${(e: Event) => setMod(mid, 'reasoning_effort', (e.target as HTMLSelectElement).value || null)}>
-                      <option value="" ?selected=${!m.reasoning_effort}>default / off</option>
+                      <option value="" ?selected=${!m.reasoning_effort}>default</option>
+                      <option value="off" ?selected=${m.reasoning_effort === 'off'}>off</option>
                       <option value="none" ?selected=${m.reasoning_effort === 'none'}>none</option>
                       <option value="low" ?selected=${m.reasoning_effort === 'low'}>low</option>
                       <option value="medium" ?selected=${m.reasoning_effort === 'medium'}>medium</option>

@@ -68,7 +68,7 @@ export interface OcrModelConfig {
   parallel: number;
   max_len: number;
   default_max_tokens: number;
-  drafter: 'none' | 'lookup';
+  drafter: 'none' | 'lookup' | 'mtp';
   reasoning_effort: string | null;
   default_prompt: string;
   strip_markdown_fence: boolean;
