@@ -246,7 +246,10 @@ export interface OcrProfilesResponse {
     version: string;
     default_ocr_models: string[];
     default_composer_model: string;
+    default_composer_input?: string;
     default_reasoning_effort: string;
+    default_verify?: boolean;
+    default_targeted_reocr?: boolean;
     categories: string[];
     document_types: string[];
   }[];
@@ -299,7 +302,10 @@ export interface ComposeModelUsage {
   effective_concurrency?: number;
   pages_processed: number;
   status: string;
+  composer_input?: string;
   vision_used?: boolean;
+  images_sent?: number;
+  passes?: number;
   reasoning_effort?: string;
   error?: string;
 }
@@ -313,6 +319,8 @@ export interface ComposeResult {
   output_filename: string;
   models: string[];
   composer_model: string;
+  composer_input?: string;
+  composer_input_requested?: string;
   reasoning_effort: string;
   document: {
     title: string;
@@ -342,6 +350,7 @@ export interface ComposeResult {
     reocr_regions: number;
     pages_verified: number;
     vision_verified?: boolean;
+    composer_images_sent?: number;
   };
   discrepancies: ComposeDiscrepancy[];
   warnings: string[];
@@ -359,6 +368,9 @@ export interface ComposeResult {
     validation_ms: number;
     elapsed_ms: number;
     execution_mode: string;
+    composer_input?: string;
+    composer_images_sent?: number;
+    composer_passes?: number;
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
@@ -370,6 +382,7 @@ export interface ComposeFormInput {
   file: File;
   models: string[];
   composer_model: string;
+  composer_input: string;
   reasoning_effort: string;
   temperature: number;
   pages?: string;
@@ -439,6 +452,7 @@ export const ocrApi = {
     fd.append('filename', inp.file.name);
     fd.append('models', inp.models.join(','));
     fd.append('composer_model', inp.composer_model);
+    fd.append('composer_input', inp.composer_input);
     fd.append('reasoning_effort', inp.reasoning_effort);
     fd.append('temperature', String(inp.temperature));
     fd.append('language', inp.language);

@@ -18,7 +18,7 @@ import { compact, fixed, ms } from '../lib/format';
 import { LightElement } from '../ui/base';
 import { copyButton, emptyState, icon, panel, statTile } from '../ui/bits';
 
-type Preset = 'max' | 'accurate' | 'fast' | 'custom';
+type Preset = 'recommended' | 'fast' | 'visual' | 'custom';
 type ResTab = 'split' | 'raw' | 'meta' | 'sources' | 'discrepancies' | 'stats';
 
 function downloadText(filename: string, text: string, mime = 'text/markdown;charset=utf-8'): void {
@@ -38,12 +38,13 @@ export class QseOcrCompose extends LightElement {
   @property({ attribute: false }) models: OcrModelStatus[] = [];
 
   @state() private profiles: OcrProfilesResponse | null = null;
-  @state() private preset: Preset = 'max';
+  @state() private preset: Preset = 'recommended';
   @state() private model1 = 'lightonocr-3-4b';
   @state() private model2 = 'ocria-1';
   @state() private model3 = '';
   @state() private composerModel = 'TandemLLM';
-  @state() private reasoningEffort = 'xhigh';
+  @state() private composerInput = 'text_only';
+  @state() private reasoningEffort = 'high';
   @state() private pagesSpec = '';
   @state() private language = 'auto';
   @state() private profile = 'familienablage';
@@ -51,8 +52,8 @@ export class QseOcrCompose extends LightElement {
   @state() private hintCategory = '';
   @state() private hintSubcategory = '';
 
-  @state() private verify = true;
-  @state() private targetedReocr = true;
+  @state() private verify = false;
+  @state() private targetedReocr = false;
   @state() private detectHandwriting = true;
   @state() private detectCheckboxes = true;
   @state() private preserveTables = true;
@@ -109,25 +110,28 @@ export class QseOcrCompose extends LightElement {
 
   private applyPreset(p: Preset): void {
     this.preset = p;
-    if (p === 'fast') {
-      this.model1 = 'lightonocr-3-1b';
-      this.model2 = '';
-      this.model3 = '';
-      this.reasoningEffort = 'medium';
-      this.verify = false;
-      this.targetedReocr = false;
-    } else if (p === 'accurate') {
-      this.model1 = 'lightonocr-3-4b';
-      this.model2 = '';
-      this.model3 = '';
-      this.reasoningEffort = 'high';
-      this.verify = true;
-      this.targetedReocr = true;
-    } else if (p === 'max') {
+    if (p === 'recommended') {
       this.model1 = 'lightonocr-3-4b';
       this.model2 = 'ocria-1';
       this.model3 = '';
-      this.reasoningEffort = 'xhigh';
+      this.composerInput = 'text_only';
+      this.reasoningEffort = 'high';
+      this.verify = false;
+      this.targetedReocr = false;
+    } else if (p === 'fast') {
+      this.model1 = 'lightonocr-3-1b';
+      this.model2 = '';
+      this.model3 = '';
+      this.composerInput = 'text_only';
+      this.reasoningEffort = 'medium';
+      this.verify = false;
+      this.targetedReocr = false;
+    } else if (p === 'visual') {
+      this.model1 = 'lightonocr-3-4b';
+      this.model2 = 'ocria-1';
+      this.model3 = '';
+      this.composerInput = 'with_images';
+      this.reasoningEffort = 'high';
       this.verify = true;
       this.targetedReocr = true;
     }
@@ -168,6 +172,7 @@ export class QseOcrCompose extends LightElement {
         file: this.file,
         models: mods,
         composer_model: this.composerModel,
+        composer_input: this.composerInput,
         reasoning_effort: this.reasoningEffort,
         temperature: 0.0,
         pages: overridePages ?? this.pagesSpec,
@@ -259,14 +264,14 @@ export class QseOcrCompose extends LightElement {
           <div class="ocr-bar" style="margin-bottom:14px">
             <span class="small muted">Preset:</span>
             <div class="seg" role="group" aria-label="Composition presets">
-              <button type="button" class="seg-btn ${this.preset === 'max' ? 'is-on' : ''}" @click=${() => this.applyPreset('max')}>Maximum Quality</button>
-              <button type="button" class="seg-btn ${this.preset === 'accurate' ? 'is-on' : ''}" @click=${() => this.applyPreset('accurate')}>Accurate (4B)</button>
+              <button type="button" class="seg-btn ${this.preset === 'recommended' ? 'is-on' : ''}" @click=${() => this.applyPreset('recommended')}>Recommended (Text-Only)</button>
               <button type="button" class="seg-btn ${this.preset === 'fast' ? 'is-on' : ''}" @click=${() => this.applyPreset('fast')}>Fast (1B)</button>
+              <button type="button" class="seg-btn ${this.preset === 'visual' ? 'is-on' : ''}" @click=${() => this.applyPreset('visual')}>Visual Verify</button>
               <button type="button" class="seg-btn ${this.preset === 'custom' ? 'is-on' : ''}" @click=${() => (this.preset = 'custom')}>Custom</button>
             </div>
-            ${this.profiles?.composer?.vision
-              ? html`<span class="ocr-badge is-ok" title="TandemLLM inspects the original page image and high-res disputed crops">Composer Vision: ON</span>`
-              : nothing}
+            <span class="ocr-badge ${this.composerInput === 'text_only' ? 'is-ok' : 'is-warn'}" title="Controls whether TandemLLM receives only OCR text (fast, no double vision work) or original PDF page/crop images">
+              Composer Input: ${this.composerInput}
+            </span>
           </div>
 
           <form @submit=${(e: Event) => this.startCompose(e)}>
@@ -303,6 +308,15 @@ export class QseOcrCompose extends LightElement {
               <div class="ocr-field">
                 <label for="cmp-composer">Composer Model</label>
                 <input id="cmp-composer" type="text" .value=${this.composerModel} @input=${(e: Event) => (this.composerModel = (e.target as HTMLInputElement).value)} />
+              </div>
+
+              <div class="ocr-field">
+                <label for="cmp-cinput">Composer Input</label>
+                <select id="cmp-cinput" .value=${this.composerInput} @change=${(e: Event) => { this.composerInput = (e.target as HTMLSelectElement).value; this.preset = 'custom'; }}>
+                  <option value="text_only" ?selected=${this.composerInput === 'text_only'}>text_only (OCR texts only — fast)</option>
+                  <option value="with_images" ?selected=${this.composerInput === 'with_images'}>with_images (attach PDF page/crop images)</option>
+                  <option value="auto" ?selected=${this.composerInput === 'auto'}>auto (images only with re-OCR)</option>
+                </select>
               </div>
 
               <div class="ocr-field">
@@ -391,7 +405,7 @@ export class QseOcrCompose extends LightElement {
             </div>
           </form>
         `,
-        { sub: 'Runs 1–3 independent OCR models, detects discrepancies, performs targeted high-res re-OCR, and reconciles via TandemLLM into archival Markdown with YAML frontmatter' },
+        { sub: 'Runs 1–3 independent OCR models and reconciles their text outputs via TandemLLM (text_only by default; optional deterministic diff, high-res re-OCR, and vision)' },
       )}
 
       ${this.err ? html`<div class="banner banner-offline" role="alert">${icon('warn')} ${this.err}</div>` : nothing}
@@ -560,7 +574,7 @@ export class QseOcrCompose extends LightElement {
                           ${statTile({ label: 'Render', value: ms(u.render_ms) })}
                           ${statTile({ label: 'OCR Stage', value: `${fixed(u.ocr_ms / 1000, 1)} s`, sub: `queue ${ms(u.queue_ms)}` })}
                           ${statTile({ label: 'Compare + Re-OCR', value: `${fixed((u.comparison_ms + u.reocr_ms) / 1000, 1)} s`, sub: `${q.reocr_regions} crop(s)` })}
-                          ${statTile({ label: 'Composer', value: `${fixed(u.composer_ms / 1000, 1)} s`, sub: `${r.composer_model} (${r.reasoning_effort})` })}
+                          ${statTile({ label: 'Composer', value: `${fixed(u.composer_ms / 1000, 1)} s`, sub: `${r.composer_model} (${r.reasoning_effort} · ${u.composer_input || r.composer_input || 'text_only'} · ${u.composer_images_sent ?? 0} img · ${u.composer_passes ?? '?'} pass)` })}
                           ${statTile({ label: 'Total Tokens', value: compact(u.total_tokens), sub: `in ${compact(u.prompt_tokens)} · out ${compact(u.completion_tokens)}` })}
                         </div>
                         <div class="ocr-tbl-wrap"><table class="ocr-tbl">
@@ -575,7 +589,7 @@ export class QseOcrCompose extends LightElement {
                                 <td class="num">${ms(mu.elapsed_ms)}</td>
                                 <td class="num">${mu.pages_processed}</td>
                                 <td class="num">${compact(mu.prompt_tokens)} / ${compact(mu.completion_tokens)}</td>
-                                <td class="num">${mu.effective_concurrency != null ? `${mu.effective_concurrency}/${mu.requested_concurrency}` : mu.vision_used ? 'vision' : '—'}</td>
+                                <td class="num">${mu.effective_concurrency != null ? `${mu.effective_concurrency}/${mu.requested_concurrency}` : `${mu.composer_input || (mu.vision_used ? 'with_images' : 'text_only')} (${mu.images_sent ?? 0} img)`}</td>
                               </tr>`,
                             )}
                           </tbody>
