@@ -97,6 +97,9 @@ const loadAuth = () => (authChunk ??= import('./auth/view'));
 /** SRV-875: one's account and, for an admin, users, tokens, exposure and sessions; their own chunk */
 let accessChunk: Promise<unknown> | null = null;
 const loadAccess = () => (accessChunk ??= import('./views/access/area'));
+/** OCR gateway metrics, worker pool manager, live config editor, and quick tester. */
+let ocrChunk: Promise<unknown> | null = null;
+const loadOcr = () => (ocrChunk ??= import('./views/ocr'));
 
 /** The three pages of Performance (VIS-254, concept §8.2): Live (the fleet's Now line and a strip
  *  per Spark, then the engine's own: the Live panel, the scatter), Requests (every request in flight
@@ -861,6 +864,9 @@ export class QseApp extends LightElement {
       case 'backends':
         void loadBackends();
         return html`<qse-backends .params=${this.route.params}></qse-backends>`;
+      case 'ocr':
+        void loadOcr();
+        return html`<qse-ocr .params=${this.route.params}></qse-ocr>`;
       case 'system':
         return html`<qse-system></qse-system>`;
       case 'setup': {

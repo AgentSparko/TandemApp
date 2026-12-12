@@ -65,6 +65,7 @@ const ICONS: Record<string, TemplateResult> = {
   health: g(svg`<path d="M2.5 10.5h3.2l1.9-5 3.4 9.5 2-4.5h4.5"/>`),
   sparks: g(svg`<rect x="3" y="4" width="14" height="5" rx="1"/><rect x="3" y="11" width="14" height="5" rx="1"/><path d="M6 6.5h.01M6 13.5h.01"/>`),
   models: g(svg`<path d="M10 2.5 17 6v8l-7 3.5L3 14V6z"/><path d="M3 6l7 3.5L17 6M10 9.5v8"/>`),
+  ocr: g(svg`<path d="M3 6.5V4.5A1.5 1.5 0 0 1 4.5 3h2M13.5 3h2A1.5 1.5 0 0 1 17 4.5v2M17 13.5v2a1.5 1.5 0 0 1-1.5 1.5h-2M6.5 17h-2A1.5 1.5 0 0 1 3 15.5v-2"/><path d="M4.5 10h11M7 7h6M7 13h4"/>`),
   api: g(svg`<path d="M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v3"/>`),
   'add-spark': g(svg`<circle cx="10" cy="10" r="7"/><path d="M10 7v6M7 10h6"/>`),
   'add-engine': g(svg`<rect x="3.5" y="3.5" width="13" height="13" rx="2.5"/><path d="M10 7v6M7 10h6"/>`),

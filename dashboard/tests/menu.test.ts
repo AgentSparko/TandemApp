@@ -23,7 +23,7 @@ describe('the menu', () => {
     expect(MENU.map((g) => [g.label, g.items.map((i) => i.label)])).toEqual([
       [null, ['Chat']],
       ['Monitor', ['Overview', 'Performance', 'Usage', 'Hardware', 'Events & Alerts', 'Health']],
-      ['Fleet', ['Sparks', 'Models', 'API']],
+      ['Fleet', ['Sparks', 'Models', 'OCR', 'API']],
       ['Tune', ['Conductor', 'Playground', 'Dev']],
       ['Settings', ['Get started', 'Add engine', 'Add Spark', 'App']],
     ]);
@@ -67,6 +67,15 @@ describe('sub-pages', () => {
     expect(subs('#/setup/qwen3.8-27b/review')).toEqual(['Deployments #/models', 'Serve a model #/models/place', '*Setup Guide #/models/serve', 'Weights #/models/weights']);
     expect(subs('#/models/place?step=placement')).toEqual(['Deployments #/models', '*Serve a model #/models/place', 'Setup Guide #/models/serve', 'Weights #/models/weights']);
     expect(subs('#/models/weights')[3]).toBe('*Weights #/models/weights');
+  });
+  it('OCR: Metrics, Models & Pool, Configuration, and Test OCR', () => {
+    expect(subs('#/ocr')).toEqual([
+      '*Overview & Metrics #/ocr',
+      'Models & Pool #/ocr?tab=pool',
+      'Configuration #/ocr?tab=config',
+      'Test OCR #/ocr?tab=test',
+    ]);
+    expect(subs('#/ocr?tab=config')[2]).toBe('*Configuration #/ocr?tab=config');
   });
   it('API: Endpoint and keys, and Backends', () => {
     expect(subs('#/api/backends?backend=x')).toEqual(['Endpoint and keys #/api', '*Backends #/api/backends']);

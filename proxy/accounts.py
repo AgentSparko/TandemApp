@@ -114,7 +114,7 @@ ACCOUNT_FORGET_S = 3600.0               # a name's failures are forgotten after 
 MAX_KEYS = 10_000
 UNMAPPED_LOGGED = 1000
 USERNAME = re.compile(r"^[a-z0-9][a-z0-9._@-]{0,63}$")
-BINARY_WRITES = ("/v1/fleet/plugins/upload", "/v1/chat-app")
+BINARY_WRITES = ("/v1/fleet/plugins/upload", "/v1/chat-app", "/v1/ocr")
 SESSION_CONTRACT = "auth-v1"
 # what an account signed in with a one-time code may do: see itself, set its password, sign out
 MUST_CHANGE_OK = {("GET", "/v1/auth/session"), ("DELETE", "/v1/auth/session"),

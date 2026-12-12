@@ -208,6 +208,46 @@ CREATE TABLE IF NOT EXISTS conductor_texts (
 """
 CONDUCTOR_TABLES = ("conductor_events", "conductor_texts")
 
+OCR_COLUMNS = (
+    "ts_ms", "request_id", "backend", "model", "endpoint", "input_type", "mime_type", "mode",
+    "status", "error_type", "token_id", "user", "client_id", "client_kind",
+    "pages", "doc_bytes", "chars_out", "prompt_tokens", "completion_tokens", "total_tokens",
+    "load_ms", "elapsed_ms", "pages_per_sec", "cold_start",
+)
+
+OCR_DDL = """
+CREATE TABLE IF NOT EXISTS ocr_events (
+  id INTEGER PRIMARY KEY,
+  ts_ms INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  backend TEXT NOT NULL,
+  model TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  input_type TEXT,
+  mime_type TEXT,
+  mode TEXT,
+  status INTEGER NOT NULL,
+  error_type TEXT,
+  token_id TEXT,
+  user TEXT,
+  client_id TEXT NOT NULL,
+  client_kind TEXT NOT NULL,
+  pages INTEGER,
+  doc_bytes INTEGER,
+  chars_out INTEGER,
+  prompt_tokens INTEGER,
+  completion_tokens INTEGER,
+  total_tokens INTEGER,
+  load_ms REAL,
+  elapsed_ms REAL,
+  pages_per_sec REAL,
+  cold_start INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ocr_events_ts ON ocr_events(ts_ms);
+CREATE INDEX IF NOT EXISTS ocr_events_token_ts ON ocr_events(token_id, ts_ms)
+  WHERE token_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ocr_events_model_ts ON ocr_events(model, ts_ms);
+"""
+
 # Schema v1, exactly as the design note §2.3 has it. Forward-only migrations key on
 # meta.schema_version (`migrate`): v2 is the conductor's columns and journal, v3 the proxy's
 # columns (and an index for the backend filter).
@@ -352,6 +392,7 @@ def migrate(conn: sqlite3.Connection, now_ms: int | None = None) -> int:
         if name not in have:
             conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {kind}")
     conn.executescript(CONDUCTOR_DDL)
+    conn.executescript(OCR_DDL)
     conn.execute("CREATE INDEX IF NOT EXISTS requests_backend_ts ON requests(backend, ts_ms)")
     conn.execute("CREATE INDEX IF NOT EXISTS requests_node_ts ON requests(node, ts_ms) "
                  "WHERE node IS NOT NULL")
@@ -479,6 +520,17 @@ class Ledger:
             self.stats["dropped"] += 1
             return False
 
+    def submit_ocr(self, row: dict) -> bool:
+        """Hand one OCR event row to the ledger writer. Never blocks."""
+        if not isinstance(row, dict):
+            return False
+        try:
+            self._q.put_nowait(("ocr", row))
+            return True
+        except queue.Full:
+            self.stats["dropped"] += 1
+            return False
+
     def amend(self, request_id: str, fields: dict, since_ms: int = 0) -> bool:
         """Set measured columns on a row already submitted (the plugins' numbers, P6). Queued
         behind the rows, so a row submitted before it is written first. Never blocks."""
@@ -519,7 +571,8 @@ class Ledger:
 
     def _write(self, batch: list) -> None:
         rows = [r for r in batch if isinstance(r, dict)]
-        amends = [a for a in batch if isinstance(a, tuple)]
+        amends = [a for a in batch if isinstance(a, tuple) and a and a[0] == "amend"]
+        ocr_rows = [a[1] for a in batch if isinstance(a, tuple) and a and a[0] == "ocr"]
         try:
             if self._conn is None:
                 self._conn = self._connect()
@@ -528,6 +581,11 @@ class Ledger:
                     f"INSERT INTO requests ({', '.join(COLUMNS)}) VALUES "
                     f"({', '.join('?' * len(COLUMNS))})",
                     [tuple(r.get(c) for c in COLUMNS) for r in rows])
+            if ocr_rows:
+                self._conn.executemany(
+                    f"INSERT INTO ocr_events ({', '.join(OCR_COLUMNS)}) VALUES "
+                    f"({', '.join('?' * len(OCR_COLUMNS))})",
+                    [tuple(r.get(c) for c in OCR_COLUMNS) for r in ocr_rows])
             for _, rid, f, since in amends:
                 cols = sorted(f)
                 self._conn.execute(
@@ -536,6 +594,7 @@ class Ledger:
                     [f[c] for c in cols] + [since, rid])
             self._conn.commit()
             self.stats["rows"] += len(rows)
+            self.stats["ocr_rows"] = self.stats.get("ocr_rows", 0) + len(ocr_rows)
             self.stats["amended"] = self.stats.get("amended", 0) + len(amends)
         except (sqlite3.Error, OSError) as exc:
             self.stats["failed"] += len(batch)
@@ -569,6 +628,7 @@ class Ledger:
             self._conn = self._connect()
         cutoff = int(((self.clock() if now is None else now) - self.retention_days * 86400) * 1000)
         cur = self._conn.execute("DELETE FROM requests WHERE ts_ms < ?", (cutoff,))
+        self._conn.execute("DELETE FROM ocr_events WHERE ts_ms < ?", (cutoff,))
         self._conn.commit()
         self._conn.execute("PRAGMA incremental_vacuum")
         self._conn.commit()

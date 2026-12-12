@@ -28,7 +28,7 @@ const VIEWER = ['read', 'metrics:read', 'fleet:read', 'inference', 'self'];
 const OPERATOR = [...VIEWER, 'settings:write', 'fleet:write', 'chat', 'tokens:inference', 'tokens:management'];
 const ADMIN = [...OPERATOR, 'trust', 'users'];
 /** proxy/authz.py SECTIONS: the menu's sections an admin shows or hides per role (SRV-890) */
-export const SECTIONS = ['chat', 'overview', 'performance', 'usage', 'hardware', 'events', 'health', 'sparks', 'models', 'api', 'conductor', 'playground', 'dev', 'start', 'add-engine', 'add-spark', 'app'];
+export const SECTIONS = ['chat', 'overview', 'performance', 'usage', 'hardware', 'events', 'health', 'sparks', 'models', 'ocr', 'api', 'conductor', 'playground', 'dev', 'start', 'add-engine', 'add-spark', 'app'];
 const BY_ROLE: Record<Role, string[]> = { viewer: VIEWER, operator: OPERATOR, admin: ADMIN, owner: [...ADMIN, 'owner'] };
 
 export const INFERENCE = ['inference:openai', 'inference:anthropic'];

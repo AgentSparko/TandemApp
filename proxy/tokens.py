@@ -173,7 +173,7 @@ IMPLIES = {
 CREATE_RIGHT = {s: "tokens:inference" for s in INFERENCE}
 
 MESSAGES = ("/v1/messages", "/v1/messages/count_tokens")
-OPENAI_EXTRA = ("/v1/library", "/v1/laya")
+OPENAI_EXTRA = ("/v1/library", "/v1/laya", "/v1/ocr")
 SETTINGS_FAMILIES = ("/v1/settings", "/v1/config", "/v1/conductor")
 #: the ledger's views (usage:read); the page's other reads (logs, live, system) take no token
 LEDGER_VIEWS = ("summary", "usage", "requests")
@@ -237,6 +237,10 @@ def scope_for(method: str, path: str) -> tuple | None:
         return ("inference:anthropic",)
     if _under(p, "/v1/models"):
         return INFERENCE
+    if p == "/v1/ocr/metrics":
+        return ("usage:read", "fleet:read")
+    if p == "/v1/ocr/config":
+        return ("settings:read",) if read else ("settings:write",)
     if any(_under(p, f) for f in OPENAI_EXTRA):
         return ("inference:openai",)
     if p == "/metrics":

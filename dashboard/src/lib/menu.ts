@@ -6,7 +6,7 @@
 import type { Route, View } from './router';
 import { currentScope, scopeParams } from './scope';
 
-export type Section = 'chat' | 'overview' | 'performance' | 'usage' | 'hardware' | 'events' | 'health' | 'sparks' | 'models' | 'api' | 'conductor' | 'playground' | 'dev' | 'add-engine' | 'add-spark' | 'start' | 'app' | 'account' | 'access';
+export type Section = 'chat' | 'overview' | 'performance' | 'usage' | 'hardware' | 'events' | 'health' | 'sparks' | 'models' | 'ocr' | 'api' | 'conductor' | 'playground' | 'dev' | 'add-engine' | 'add-spark' | 'start' | 'app' | 'account' | 'access';
 
 export interface MenuItem {
   id: Section;
@@ -38,6 +38,7 @@ export const MENU: MenuGroup[] = [
     items: [
       { id: 'sparks', label: 'Sparks' },
       { id: 'models', label: 'Models' },
+      { id: 'ocr', label: 'OCR' },
       { id: 'api', label: 'API' },
     ],
   },
@@ -226,6 +227,13 @@ export function subPages(r: Route, nodes: { id: string; alias: string }[] = []):
         { label: 'Serve a model', href: '#/models/place', on: r.view === 'models' && p0 === 'place' },
         { label: 'Setup Guide', href: '#/models/serve', on: r.view === 'setup' },
         { label: 'Weights', href: `#/models/weights${withScope()}`, on: r.view === 'models' && p0 === 'weights' },
+      ];
+    case 'ocr':
+      return [
+        { label: 'Overview & Metrics', href: '#/ocr', on: tab !== 'pool' && tab !== 'config' && tab !== 'test' },
+        { label: 'Models & Pool', href: '#/ocr?tab=pool', on: tab === 'pool' },
+        { label: 'Configuration', href: '#/ocr?tab=config', on: tab === 'config' },
+        { label: 'Test OCR', href: '#/ocr?tab=test', on: tab === 'test' },
       ];
     case 'api':
       return [

@@ -109,6 +109,30 @@ class Metrics:
                              "engine's own numbers, by how the plugin's item was matched "
                              "(exact, approximate) or why it was not (unmatched, untagged)",
                              ("backend", "join"), collect=self._joins))
+        # OCR gateway telemetry (documents, pages, tokens, bytes, latency, cold loads)
+        self.ocr_requests = registry.add(m.Counter(
+            "qse_ocr_requests_total", "OCR requests processed, by backend, model, endpoint, "
+            "input type and HTTP status",
+            ("backend", "model", "endpoint", "input_type", "status")))
+        self.ocr_documents = registry.add(m.Counter(
+            "qse_ocr_documents_total", "OCR documents completed successfully",
+            ("backend", "model", "input_type")))
+        self.ocr_pages = registry.add(m.Counter(
+            "qse_ocr_pages_total", "OCR pages processed successfully", ("backend", "model")))
+        self.ocr_tokens = registry.add(m.Counter(
+            "qse_ocr_tokens_total", "OCR tokens processed (prompt, completion)",
+            ("backend", "model", "type")))
+        self.ocr_bytes = registry.add(m.Counter(
+            "qse_ocr_bytes_total", "OCR document input bytes processed", ("backend", "model")))
+        self.ocr_cold_loads = registry.add(m.Counter(
+            "qse_ocr_cold_loads_total", "OCR requests that triggered an on-demand model load",
+            ("backend", "model")))
+        self.ocr_duration = registry.add(m.Histogram(
+            "qse_ocr_duration_seconds", "Total end-to-end OCR request duration in seconds",
+            (0.25, 0.5, 1, 2, 5, 10, 20, 40, 80, 160, 320), ("backend", "model")))
+        self.ocr_page_seconds = registry.add(m.Histogram(
+            "qse_ocr_page_seconds", "Average OCR processing time per page in seconds",
+            (0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60), ("backend", "model")))
 
     def _up(self):
         return {(bid,): 1.0 if s.get("state") == "up" else 0.0
@@ -158,6 +182,36 @@ class Metrics:
             self.proxy_ms.observe(rec.proxy_ms, backend=b)
         if rec.ttft_ms is not None:
             self.ttft.observe(rec.ttft_ms / 1e3, backend=b)
+
+    def record_ocr(self, ev: dict) -> None:
+        b = str(ev.get("backend") or "ocr")
+        model = str(ev.get("model") or "unknown")
+        ep = str(ev.get("endpoint") or "ocr")
+        itype = str(ev.get("input_type") or "unknown")
+        status = str(ev.get("status") or 0)
+        self.ocr_requests.inc(backend=b, model=model, endpoint=ep, input_type=itype, status=status)
+        if int(ev.get("status") or 0) == 200:
+            self.ocr_documents.inc(backend=b, model=model, input_type=itype)
+            pages = int(ev.get("pages") or 0)
+            if pages > 0:
+                self.ocr_pages.inc(float(pages), backend=b, model=model)
+            pt = int(ev.get("prompt_tokens") or 0)
+            ct = int(ev.get("completion_tokens") or 0)
+            if pt > 0:
+                self.ocr_tokens.inc(float(pt), backend=b, model=model, type="prompt")
+            if ct > 0:
+                self.ocr_tokens.inc(float(ct), backend=b, model=model, type="completion")
+            nbytes = int(ev.get("doc_bytes") or 0)
+            if nbytes > 0:
+                self.ocr_bytes.inc(float(nbytes), backend=b, model=model)
+            if ev.get("cold_start"):
+                self.ocr_cold_loads.inc(backend=b, model=model)
+            elapsed_ms = ev.get("elapsed_ms")
+            if isinstance(elapsed_ms, (int, float)) and elapsed_ms >= 0:
+                self.ocr_duration.observe(float(elapsed_ms) / 1e3, backend=b, model=model)
+                if pages > 0:
+                    self.ocr_page_seconds.observe((float(elapsed_ms) / 1e3) / pages,
+                                                  backend=b, model=model)
 
 
 class Service:
@@ -771,6 +825,42 @@ class Service:
             self.log(f"[collect] join failed: {type(exc).__name__}: {exc}")
         if self.ledger is not None:
             self.ledger.submit(row)
+        # Mirror OpenAI vision chat calls routed to an OCR backend into ocr_events so per-token
+        # and per-model OCR metrics cover both /v1/ocr and /v1/chat/completions traffic.
+        bid = rec.backend or ""
+        if (bid == "ocr" or bid.lower().startswith(("ocr-", "ocr_"))) and rec.endpoint == "chat":
+            pt = rec.prompt_tokens
+            ct = rec.completion_tokens
+            tot = (pt or 0) + (ct or 0) if (pt is not None or ct is not None) else None
+            total_ms = row.get("total_ms")
+            pages = 1 if rec.status == 200 else 0
+            pps = round(1.0 / (total_ms / 1e3), 3) if (pages and total_ms and total_ms > 0) else None
+            self.account_ocr({
+                "ts_ms": row.get("ts_ms") or int(time.time() * 1000),
+                "request_id": rec.request_id,
+                "backend": bid,
+                "model": rec.backend_model or rec.public_model or rec.model or "unknown",
+                "endpoint": "chat",
+                "input_type": "image",
+                "mime_type": None,
+                "mode": None,
+                "status": int(rec.status or 0),
+                "error_type": rec.error_type,
+                "token_id": rec.token_id,
+                "user": rec.user,
+                "client_id": rec.client_id or "anon",
+                "client_kind": rec.client_kind or "other",
+                "pages": pages,
+                "doc_bytes": None,
+                "chars_out": None,
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": tot,
+                "load_ms": None,
+                "elapsed_ms": total_ms,
+                "pages_per_sec": pps,
+                "cold_start": 0,
+            })
         hk = getattr(rec, "hk", None)
         if hk is not None:
             try:
@@ -789,6 +879,19 @@ class Service:
                  f"proxy_ms={_f(rec.proxy_ms)} connect_ms={_f(getattr(rec, 'connect_ms', None))} "
                  f"retries={rec.retries}"
                  + (f" fallback_from={rec.fallback_from}" if rec.fallback_from else ""))
+
+    def account_ocr(self, ev: dict) -> None:
+        """Record one OCR request in Prometheus metrics and the SQLite ocr_events table."""
+        if self.metrics is not None:
+            try:
+                self.metrics.record_ocr(ev)
+            except Exception:                                      # noqa: BLE001
+                pass
+        if self.ledger is not None:
+            try:
+                self.ledger.submit_ocr(ev)
+            except Exception:                                      # noqa: BLE001
+                pass
 
     def account_refusal(self, handler, path: str, body, status: int, user=None,
                         finish="error", error_type=None, model=None) -> None:

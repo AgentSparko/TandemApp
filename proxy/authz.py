@@ -118,6 +118,10 @@ ROUTES: tuple = (
     # the Messages API (SRV-879): a message, count_tokens; its handler answers any other path
     # under it with a 404 in its own shape (proxy/messages.py)
     (POST, "prefix", "/v1/messages", "inference"),
+    (GET, "exact", "/v1/ocr/metrics", "read"),
+    (GET, "exact", "/v1/ocr/config", "read"),
+    (("PUT", "PATCH"), "exact", "/v1/ocr/config", "settings:write"),
+    (("GET", "POST"), "prefix", "/v1/ocr", "inference"),
     (GET, "prefix", "/v1/library", "inference"),
     (("GET", "POST"), "prefix", "/v1/laya", "inference"),
     # families whose handlers check a route kind of their own (KIND_PERMISSION)
@@ -137,7 +141,7 @@ ROUTES: tuple = (
 # requests per view (tests/test_role_views.py pins it); the first entry that matches wins, and
 # None keeps a route that a hidden section's family holds but another page reads.
 SECTIONS = ("chat", "overview", "performance", "usage", "hardware", "events", "health", "sparks",
-            "models", "api", "conductor", "playground", "dev", "start", "add-engine",
+            "models", "ocr", "api", "conductor", "playground", "dev", "start", "add-engine",
             "add-spark", "app")
 VIEW_ROLES = ("viewer", "operator", "admin")
 MENU_ONLY = ("overview", "performance", "health", "sparks", "playground", "start")
@@ -148,6 +152,7 @@ SECTION_ROUTES: tuple = (
     ("/v1/fleet/host", "hardware"),
     ("/v1/fleet/rules", "events"),
     ("/v1/fleet/weights", "models"),
+    ("/v1/ocr/metrics", "ocr"), ("/v1/ocr/config", "ocr"),
     ("/v1/config/backends", "api"), ("/v1/config/prices", "api"),
     ("/v1/conductor/evals", None),              # the speed check of Hardware and Dev
     ("/v1/conductor/meta", None),               # the live panel

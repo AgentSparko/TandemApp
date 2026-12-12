@@ -479,6 +479,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   "param": "model", "code": "model_not_found"}},
                                   extra_headers=(GATEWAY_HEADER,))
             return self._json(200, card, extra_headers=(GATEWAY_HEADER,))
+        if path == "/v1/ocr" or path.startswith("/v1/ocr/"):
+            from proxy import ocr as ocr_mod
+            return ocr_mod.handle(self, STATE["svc"], "GET", path, None)
         if path.startswith("/v1/conductor/"):
             return self._conductor("GET")
         if (path == "/v1/library" or path.startswith("/v1/library/")) and \
@@ -558,6 +561,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if messages_mod.is_messages(path):          # SRV-879: the Messages API, its own shapes
             return messages_mod.handle(self, STATE["svc"], path, raw, t_arrival)
+        if path == "/v1/ocr" or path.startswith("/v1/ocr/"):
+            from proxy import ocr as ocr_mod
+            return ocr_mod.handle(self, STATE["svc"], "POST", path, raw)
         if path.startswith("/v1/collect/"):          # P6: a plugin's batch, its own token
             from proxy import collect_api
             return collect_api.handle(self, STATE["svc"], path, raw)
@@ -733,6 +739,16 @@ class Handler(BaseHTTPRequestHandler):
             return config_api.handle(self, STATE["svc"], method, path, body)
         if path.startswith("/v1/conductor/"):
             return self._conductor(method, body)
+        if method == "PUT" and path == "/v1/ocr/config":
+            if self._cross_site():
+                return
+            from proxy import ocr as ocr_mod
+            return ocr_mod.handle(self, STATE["svc"], "PUT", path, raw)
+        if method == "PATCH" and path == "/v1/ocr/config":
+            if self._cross_site():
+                return
+            from proxy import ocr as ocr_mod
+            return ocr_mod.handle(self, STATE["svc"], "PATCH", path, raw)
         return self._json(404, {"error": {"message": f"no route {path}", "type": "not_found"}})
 
     def do_PUT(self):

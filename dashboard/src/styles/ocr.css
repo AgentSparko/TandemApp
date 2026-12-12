@@ -1,0 +1,324 @@
+/* OCR Gateway — metrics, on-demand worker pool, live configuration, and quick document tester. */
+
+.view-ocr {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ocr-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.ocr-bar-right {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ocr-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.ocr-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ocr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--cobalt);
+  background: var(--cobalt-wash);
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+}
+.ocr-chip button {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font-weight: 700;
+}
+
+.ocr-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.ocr-chart {
+  display: block;
+  width: 100%;
+  min-width: 320px;
+  height: 150px;
+}
+.ocr-chart-axis {
+  stroke: var(--rule-strong);
+  stroke-width: 1;
+}
+.ocr-chart-bar {
+  fill: var(--cobalt);
+  opacity: 0.85;
+}
+.ocr-chart-bar:hover {
+  opacity: 1;
+}
+.ocr-chart-err {
+  fill: var(--err);
+}
+.ocr-chart-lbl {
+  fill: var(--ink-2);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+.ocr-split {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 16px;
+}
+
+.ocr-tbl-wrap {
+  overflow-x: auto;
+}
+.ocr-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.ocr-tbl th,
+.ocr-tbl td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--rule);
+  white-space: nowrap;
+}
+.ocr-tbl th {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+.ocr-tbl td.num,
+.ocr-tbl th.num {
+  text-align: right;
+}
+.ocr-tbl tbody tr.is-click {
+  cursor: pointer;
+}
+.ocr-tbl tbody tr.is-click:hover {
+  background: var(--bg-2);
+}
+.ocr-tbl tbody tr.is-sel {
+  background: var(--cobalt-wash);
+}
+
+.ocr-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+.ocr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--ink-3);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+}
+.ocr-card.is-loaded {
+  border-left-color: var(--ok);
+}
+.ocr-card.is-loading {
+  border-left-color: var(--warn);
+}
+.ocr-card.is-disabled {
+  opacity: 0.65;
+  border-left-color: var(--err);
+}
+.ocr-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.ocr-card-head .ocr-card-state {
+  margin-left: auto;
+}
+.ocr-card-name {
+  font-weight: 600;
+}
+.ocr-card-id {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.ocr-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+  font-size: var(--fs-xs);
+}
+.ocr-kv div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ocr-kv dt {
+  color: var(--ink-2);
+}
+.ocr-kv dd {
+  margin: 0;
+  font-family: var(--font-mono);
+}
+.ocr-card-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--rule);
+}
+
+.ocr-mem-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ocr-mem-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  overflow: hidden;
+  display: flex;
+}
+.ocr-mem-fill {
+  background: var(--ok);
+  height: 100%;
+}
+.ocr-mem-fill.is-warn {
+  background: var(--warn);
+}
+.ocr-mem-fill.is-err {
+  background: var(--err);
+}
+
+.ocr-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px 16px;
+}
+.ocr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ocr-field.is-wide {
+  grid-column: 1 / -1;
+}
+.ocr-field label {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.ocr-field input[type='text'],
+.ocr-field input[type='number'],
+.ocr-field select,
+.ocr-field textarea {
+  padding: 6px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+}
+.ocr-field textarea {
+  font-family: var(--font-mono);
+  min-height: 70px;
+  resize: vertical;
+}
+.ocr-field .ocr-hint {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.ocr-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  padding-top: 18px;
+}
+.ocr-form-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.ocr-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--rule-strong);
+  background: var(--bg-2);
+}
+.ocr-badge.is-ok {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.ocr-badge.is-warn {
+  color: var(--warn-ink);
+  border-color: var(--warn);
+}
+.ocr-badge.is-err {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.ocr-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rule);
+  background: var(--bg-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.ocr-md-out {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rule-strong);
+  background: var(--bg-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 520px;
+  overflow-y: auto;
+}
