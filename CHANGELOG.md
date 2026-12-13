@@ -2,6 +2,14 @@
 
 Releases of TandemApp: the dashboard, the controller (`tandem-app`), Chat (chatd), the conductor and TandemNode. Up to TandemLLM 0.15.4 TandemApp shipped inside the engine's releases; 0.16.0 is its first release of its own, and its first section below is TandemApp's part of the engine's Unreleased section, taken over when the docs were split (ENG-413). Older releases are in the engine's [CHANGELOG.md](https://github.com/TandemLLM/TandemEngine/blob/main/CHANGELOG.md).
 
+## 0.17.0, 2026-12-13
+
+### OCR proxy, metrics, and Multi-Model OCR dashboard
+
+- `/v1/ocr*` reverse proxy and usage ledger (`proxy/ocr.py`, `proxy/app.py`, `proxy/authz.py`, `proxy/tokens.py`, `proxy/accounts.py`, `proxy/service.py`, `tandemapp/ledger.py`, `tests/test_ocr_proxy.py`): routes `/v1/ocr`, `/v1/ocr/compose` (including async job status, result, and `DELETE` cancel routes), `/v1/ocr/status`, `/v1/ocr/config`, `/v1/ocr/metrics`, `/v1/ocr/profiles`, and `/v1/ocr/models/{id}/load|unload` through the controller with token scope enforcement (`OPENAI_EXTRA`) and per-token, per-model, and per-document OCR ledger tracking.
+- OCR dashboard view and Multi-Model OCR compose tab (`dashboard/src/views/ocr.ts`, `dashboard/src/views/ocr-compose.ts`, `dashboard/src/api/ocr.ts`, `dashboard/src/styles/ocr.css`, `dashboard/src/lib/menu.ts`, `dashboard/src/lib/router.ts`): adds a lazy-loaded OCR section with live worker pool controls, per-token/per-model/per-document usage metrics, a persistent live gateway configuration editor (supporting `mtp` and `off` drafter/reasoning settings), a quick single-document tester, and a Multi-Model OCR workspace defaulting to `text_only` single-pass reconciliation with presets, discrepancy review, and Markdown export.
+- Setup Guide mock refresh (`dashboard/mock/setup/minicpm5-15b-a2.5b.json`, `dashboard/tests/setup-integration.test.ts`): syncs `minicpm5-15b-a2.5b` to TandemEngine 0.22.0 served benchmarks (`176.0 tok/s` code, `108.7 tok/s` prose, `353.5 tok/s` across 8 streams, `10,175 tok/s` 8k prefill, `106.6 / 76.4 / 53.1 tok/s` at 32k / 64k / 128k).
+
 ## 0.16.6, 2026-12-10
 
 ### Setup Guide: HC-Cascade v4.0 card and shared-folder uninstall fix
