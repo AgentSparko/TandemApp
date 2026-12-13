@@ -211,7 +211,7 @@ describe('MiniCPM5-15B-A2.5B tile', () => {
     expect(m.profiles.every((p) => JSON.stringify(p.assets_required) === JSON.stringify(['minicpm5-15b-a2.5b-dspark']))).toBe(true);
     expect(m.assets.some((a) => a.id === 'minicpm5-15b-a2.5b-dspark' && a.hf_repo === 'openbmb/MiniCPM5-15B-A2.5B-DSpark')).toBe(true);
     expect(m.profiles.every((p) => p.max_window === 262_144)).toBe(true);
-    expect(m.parallel?.rows?.[0]).toMatchObject({ profile: 'minicpm5-15b-a2.5b-nvfp4', decode: { code: 164.5, prose: 105.8 } });
+    expect(m.parallel?.rows?.[0]).toMatchObject({ profile: 'minicpm5-15b-a2.5b-nvfp4', decode: { code: 176.0, prose: 108.7 } });
     expect(m.profiles[0].tool_eval).toMatchObject({ score: 89, points: 121, max_points: 136, scenarios: 69 });
     const est = (await call(ms, 'POST', '/v1/setup/estimate', { selection: { ...defaults(m), model: m.id } })).body;
     expect(est.fits).toBe(true);
