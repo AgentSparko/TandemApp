@@ -50,7 +50,7 @@ from tandemapp.conductor.monitor import toolcheck
 
 NEAR_CALLS = 3            # near-repeats: this many calls of one tool in a row
 REPEATS = 3               # C3's `repeats` when the request has no policy
-CYCLE_REPEATS = 2         # completed period-2/3 cycles before loop escape engages
+CYCLE_REPEATS = 2         # completed multi-step cycles (period 2..16) before loop escape engages
 WAIT_S = 10.0             # C3's `wait_s` when the request has no policy
 CARD_KEYS = ("temperature", "top_p", "top_k")
 
@@ -101,8 +101,10 @@ def waits_now(session, messages, now: float) -> dict:
 def signal(messages, waits: dict | None = None, repeats: int = REPEATS,
            wait_s: float = WAIT_S) -> dict | None:
     """{why, name, count[, period]} when the current user turn ends in a repeat, a near-repeat,
-    or a period-2/3 multi-tool cycle without progress, else None."""
-    hist = toolcheck.turn_history(messages)
+    a multi-step tool cycle (period 2..16) without progress, or near-verbatim repeated assistant
+    reasoning/response across consecutive turns, else None."""
+    tail = max(int(repeats), NEAR_CALLS, max(toolcheck.CYCLE_PERIODS) * CYCLE_REPEATS) + 4
+    hist = toolcheck.turn_history(messages, tail=tail)
     got = toolcheck.streak(hist, max(1, int(repeats) - 1), waits=waits, wait_s=wait_s)
     if got is not None:
         return {"why": "repeat", "name": got[-1]["name"], "count": len(got)}
@@ -114,8 +116,11 @@ def signal(messages, waits: dict | None = None, repeats: int = REPEATS,
         got = toolcheck.cycle_streak(hist, period, cycles=CYCLE_REPEATS, waits=waits,
                                      wait_s=wait_s, near=toolcheck.NEAR_RATIO)
         if got is not None:
-            names = " -> ".join(c["name"] for c in got[-period:])
+            names = toolcheck.cycle_label([c["name"] for c in got[-period:]])
             return {"why": "cycle", "name": names, "count": CYCLE_REPEATS, "period": period}
+    thought = toolcheck.thought_streak(messages, waits=waits, wait_s=wait_s)
+    if thought is not None:
+        return {"why": "thought_repeat", "name": thought["kind"], "count": thought["count"]}
     return None
 
 

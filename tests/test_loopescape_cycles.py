@@ -223,6 +223,273 @@ def test_c3_can_repeat_and_repeated_call_block_third_pass_of_cycle():
     assert tc.repeated_call(ev_other_args, c3, sup) is None
 
 
+# ------------------------------------------------------------------ Longer cycles (period 4..16)
+
+def test_period_7_same_tool_cycle_triggers_loop_escape_and_c3_block():
+    """Reproduces the 7-step arXiv abstract-fetch greedy loop (period 7, distinct commands and
+    distinct results per slot, identical across cycles)."""
+    pol = pol_mod.load_default()
+    mon = Monitor("on", pol, _Tok(), Journal(echo=False))
+    c3 = pol.tasks["C3"]
+    ids = ["2612.17465", "2612.18604", "2612.18073", "2612.18060", "2612.17776", "2612.18018",
+           "2612.18209+2612.17562"]
+    cycle = [("shell", {"command": f"curl -s https://arxiv.org/abs/{pid}"}, f"Abstract for {pid}")
+             for pid in ids]
+    # One pass (7 calls) is normal progress -> must not trigger.
+    assert le.signal([USER] + _turn(*cycle)) is None
+
+    # Two completed passes (14 calls) -> loopescape catches period-7 cycle cleanly.
+    msgs = [USER] + _turn(*(cycle * 2))
+    sig = le.signal(msgs)
+    assert sig == {"why": "cycle", "name": "shell (7-step cycle)", "count": 2, "period": 7}, sig
+
+    # C3 holds and blocks the 15th call (3rd pass of step 0), while allowing a new step.
+    req = RequestEvent(request_id="r7", messages=msgs, tools=[], tool_choice="auto",
+                       n=1, stream=True, prompt_tokens=100, in_think=False, max_tokens=2048)
+    sup = mon.begin("on", req, [1, 2, 3], "conv-p7")
+    assert tc.can_repeat(sup, c3) is True
+    ev_repeat = ToolCallEvent(index=0, name="shell", arguments=json.dumps(cycle[0][1]))
+    act = tc.repeated_call(ev_repeat, c3, sup)
+    assert act is not None and act.kind == REGENERATE_CALL, act
+    assert act.reason == "repeated_cycle(shell (7-step cycle) x3)", act
+    assert act.detail["period"] == 7
+    ev_new = ToolCallEvent(index=0, name="shell",
+                           arguments=json.dumps({"command": "python3 scripts/add_paper.py"}))
+    assert tc.repeated_call(ev_new, c3, sup) is None
+
+
+def test_period_16_boundary_caught_and_period_17_ignored():
+    cycle16 = [("shell", {"command": f"echo item-{i}"}, f"out-{i}") for i in range(16)]
+    sig16 = le.signal([USER] + _turn(*(cycle16 * 2)))
+    assert sig16 == {"why": "cycle", "name": "shell (16-step cycle)", "count": 2, "period": 16}, sig16
+
+    cycle17 = [("shell", {"command": f"echo item-{i}"}, f"out-{i}") for i in range(17)]
+    assert le.signal([USER] + _turn(*(cycle17 * 2))) is None
+
+
+def test_cycle_label_formatting():
+    assert tc.cycle_label(["edit", "bash"]) == "edit -> bash"
+    assert tc.cycle_label(["grep", "read", "bash"]) == "grep -> read -> bash"
+    assert tc.cycle_label(["shell"] * 7) == "shell (7-step cycle)"
+    assert tc.cycle_label(["a", "b", "c", "d"]) == "a -> b -> c -> d"
+    long_names = [f"installed__connector_tool_name_{i}" for i in range(5)]
+    lbl = tc.cycle_label(long_names)
+    assert lbl.endswith("-> ... (5 steps)") and len(lbl) < 130, lbl
+
+
+# ------------------------------------------------------------------ Cross-turn verbatim thought loop
+
+def _thought_turn(thought: str, cmd: str, result: str, idx: int, *, field: str = "reasoning_content") -> list[dict]:
+    msg = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": f"t{idx}", "type": "function",
+        "function": {"name": "shell", "arguments": json.dumps({"command": cmd})}}]}
+    if field == "reasoning_content":
+        msg["reasoning_content"] = thought
+    elif field == "think_tag":
+        msg["content"] = f"<think>{thought}</think>"
+    elif field == "content":
+        msg["content"] = thought
+    elif field == "blocks":
+        msg["content"] = [{"type": "thinking", "thinking": thought}]
+    return [msg, {"role": "tool", "tool_call_id": f"t{idx}", "content": result}]
+
+
+def test_cross_turn_verbatim_reasoning_loop_triggers_on_turn_3():
+    """Catches greedy in-context copying attractors on turn 3 even when every tool call and result
+    is distinct (before any multi-step tool cycle completes)."""
+    body = (
+        "I'm in the middle of execution. I should continue the work and complete it. "
+        "Let me check the current state: I have the abs metadata for 14 candidates. "
+        "Some abstracts are cut off midway (2612.17465, 2612.18604, 2612.18073, 2612.18060, "
+        "2612.17776, 2612.18018, 2612.18209, 2612.17562). Let me fetch the missing abstracts, "
+        "then pick the top 5-8, verify them, archive them, write the report, commit, and push."
+    )
+    turns = []
+    for i, ord_lbl in enumerate(("2nd", "3rd", "4th"), 1):
+        turns.extend(_thought_turn(
+            f"The user has resent the same routine message ({ord_lbl} time). {body}",
+            f"curl -s https://arxiv.org/abs/2612.1800{i}",
+            f"Distinct abstract text for paper #{i}",
+            i,
+        ))
+    # After 2 turns -> no signal yet
+    assert le.signal([USER] + turns[:4]) is None
+    # After 3 consecutive near-verbatim reasoning turns -> thought_repeat triggers
+    sig = le.signal([USER] + turns)
+    assert sig == {"why": "thought_repeat", "name": "reasoning", "count": 3}, sig
+
+    # Also catches <think> tag, list thinking blocks, and substantial plain response repeats.
+    for field, expected_name in (("think_tag", "reasoning"), ("blocks", "reasoning"),
+                                 ("content", "response")):
+        alt = []
+        for i in range(3):
+            alt.extend(_thought_turn(f"Pass {i + 1}: {body}", f"echo {i}", f"res {i}", i, field=field))
+        got = le.signal([USER] + alt)
+        assert got == {"why": "thought_repeat", "name": expected_name, "count": 3}, (field, got)
+
+
+def test_thought_streak_negatives_and_escape_note():
+    body = (
+        "Reviewing the candidate list carefully and preparing the next command to inspect the "
+        "remaining files in the workspace. Checking metadata fields, formatting requirements, "
+        "and link conventions before deciding which entries to keep for the final report. "
+        "Proceeding directly with the next shell inspection step now."
+    )
+    # 1) Short boilerplate (< 300 chars) repeated 3x must NOT trigger.
+    short = "Let me check the next candidate paper and extract its abstract."
+    short_msgs = [USER]
+    for i in range(4):
+        short_msgs.extend(_thought_turn(short, f"echo {i}", f"res {i}", i))
+    assert le.signal(short_msgs) is None
+
+    # 2) Distinct substantial thoughts must NOT trigger.
+    distinct_msgs = [USER]
+    for i, topic in enumerate((
+        "Analyzing speculative decoding tree verification budgets and rank-k recurrent rollback latency " * 5,
+        "Inspecting Triton kernel tiling parameters for quantized GEMV decode at batch size one " * 5,
+        "Checking KV cache prefix retention anchors, zstd spill throughput, and slot eviction thresholds " * 5,
+    )):
+        distinct_msgs.extend(_thought_turn(topic, f"echo {i}", f"res {i}", i))
+    assert le.signal(distinct_msgs) is None
+
+    # 3) Length-mismatch head+tail strings must NOT falsely match in _near.
+    head_tail = ("A" * 2100) + ("Z" * 2100)
+    huge_mid = ("A" * 2100) + ("X" * 12000) + ("Z" * 2100)
+    assert tc._near(head_tail, huge_mid, 0.92) is False
+
+    # 4) Long wait >= wait_s exempts thought_streak (polling a slow job).
+    loop_msgs = [USER]
+    for i in range(3):
+        loop_msgs.extend(_thought_turn(f"Attempt {i}: {body}", f"echo {i}", f"res {i}", i))
+    assert le.signal(loop_msgs, waits={"t1": 15.0}, wait_s=10.0) is None
+    assert le.signal(loop_msgs, waits={"t1": 1.0}, wait_s=10.0)["why"] == "thought_repeat"
+
+    # 5) A new user message resets thought_streak completely.
+    assert le.signal(loop_msgs + [{"role": "user", "content": "continue"}]) is None
+
+    # 6) SP4 _escape_note uses tailored thought_repeat wording (not "You ran `reasoning`").
+    pol = pol_mod.load_default()
+    mon = Monitor("on", pol, _Tok(), Journal(echo=False))
+    req = RequestEvent(request_id="rt1", messages=loop_msgs, tools=[{"type": "function", "function": {"name": "shell"}}],
+                       tool_choice="auto", n=1, stream=True, prompt_tokens=100, in_think=False, max_tokens=2048)
+    sup = mon.begin("on", req, [1, 2, 3], "conv-thought")
+    sup.memo["loop_escape"] = {"state": "on", "why": "thought_repeat", "name": "reasoning", "count": 3, "nth": 0}
+    act = sup._escape_note(req)
+    assert act is not None and act.reason == "loop_escape(thought_repeat)"
+    assert "repeated almost the exact same reasoning verbatim" in act.text
+    assert "You ran `reasoning`" not in act.text
+
+
+def test_adversarial_malformed_inputs_and_edge_cases():
+    # Malformed tool_calls and lone UTF-16 surrogates must never crash signal() or can_repeat().
+    bad_msgs = [
+        None, "not-a-dict", USER,
+        {"role": "assistant", "content": None, "tool_calls": [None, "bad", {"id": "1", "function": "bad"}]},
+        {"role": "tool", "tool_call_id": "1", "content": "surrogate \ud800 output"},
+        {"role": "assistant", "content": [{"type": "image_url", "url": "x"}], "tool_calls": 123},
+        {"role": "assistant", "content": "", "tool_calls": {"id": "2"}},
+    ]
+    assert le.signal(bad_msgs, waits={"1": 1.0}) is None
+    assert le.signal(123) is None
+    assert le.signal({"a": 1}) is None
+
+    # Whitespace-only content must NOT fire thought_repeat.
+    ws_msgs = [USER] + [{"role": "assistant", "content": "   \n\t " * 100} for _ in range(3)]
+    assert le.signal(ws_msgs) is None
+
+    # 99.8%-identical repetitive text differing at both ends must still match (no autojunk drop).
+    rep_a = "Start1 " + ("foo bar baz " * 100) + "End1"
+    rep_b = "Start2 " + ("foo bar baz " * 100) + "End2"
+    assert tc._near(rep_a, rep_b, 0.92) is True
+
+    # Middle blind-spot guard: identical 2000-char prefix and 2000-char suffix with 1140 distinct middle.
+    a = ("A" * 2000) + ("M" * 1140) + ("Z" * 2000)
+    b = ("A" * 2000) + ("N" * 1140) + ("Z" * 2000)
+    assert tc._near(a, b, 0.92) is False
+
+    # Short thinking block + short text block in list content must not merge into >=300-char response.
+    merged_list = [USER]
+    for i in range(3):
+        merged_list.append({"role": "assistant", "content": [
+            {"type": "reasoning", "text": "R" * 180},
+            {"type": "text", "text": "T" * 180},
+        ]})
+    assert le.signal(merged_list) is None
+
+    # 2 closed <think>...</think> + 1 truncated unclosed <think> still classify consistently as reasoning.
+    body = ("Repeating the same plan without advancing across turns. " * 8).strip()
+    trunc_msgs = [
+        USER,
+        {"role": "assistant", "content": f"<think>Pass 1: {body}</think>"},
+        {"role": "assistant", "content": f"<think>Pass 2: {body}</think>"},
+        {"role": "assistant", "content": f"<think>Pass 3: {body}"},
+    ]
+    assert le.signal(trunc_msgs) == {"why": "thought_repeat", "name": "reasoning", "count": 3}
+
+    # Checklist template repeated while advancing across strictly distinct explicit file targets
+    # must NOT false-positive on thought_streak.
+    checklist = ("Checklist: [x] lint, [x] types, [ ] tests, [ ] docs, [ ] build, [ ] verify. " * 6).strip()
+    edit_msgs = [USER]
+    for i in range(1, 4):
+        edit_msgs.append({"role": "assistant", "reasoning_content": f"{checklist} Now editing src/f{i}.py.",
+                          "content": "", "tool_calls": [{
+                              "id": f"e{i}", "type": "function",
+                              "function": {"name": "edit", "arguments": json.dumps({
+                                  "filePath": f"src/f{i}.py", "oldString": "a", "newString": "b"})}}]})
+        edit_msgs.append({"role": "tool", "tool_call_id": f"e{i}", "content": "ok"})
+    assert le.signal(edit_msgs) is None
+
+
+def test_latency_bounds_on_worst_case_inputs():
+    import time
+    # 1) 2,000 unclosed <think> tags (previously 1.44s regex ReDoS) must stay well under 20 ms.
+    spam = "<think>" * 2000 + " trailing"
+    msgs_think = [USER,
+                  {"role": "assistant", "content": spam},
+                  {"role": "assistant", "content": spam},
+                  {"role": "assistant", "content": spam}]
+    t0 = time.perf_counter()
+    le.signal(msgs_think)
+    dt_think = (time.perf_counter() - t0) * 1000
+    assert dt_think < 20.0, f"unclosed <think> took {dt_think:.1f} ms"
+
+    # 2) 40 distinct 5 KB shell scripts with identical empty stdout (previously 7.64s) must stay < 20 ms.
+    words = [f"token_{i}_{j}" for i in range(40) for j in range(450)]
+    calls = [("shell", {"command": " ".join(words[i * 450:(i + 1) * 450])}, "") for i in range(40)]
+    msgs_40 = [USER] + _turn(*calls)
+    t0 = time.perf_counter()
+    assert le.signal(msgs_40) is None
+    dt_40 = (time.perf_counter() - t0) * 1000
+    assert dt_40 < 20.0, f"40x 5KB distinct shell calls took {dt_40:.1f} ms"
+
+    # 3) 40x 12 KB shuffled CJK & shuffled ASCII shell calls with "" stdout must stay < 20 ms.
+    import random
+    rng = random.Random(42)
+    cjk_base = [chr(0x4E00 + i) for i in range(120)] * 100
+    cjk_calls = []
+    for _ in range(40):
+        buf = list(cjk_base)
+        rng.shuffle(buf)
+        cjk_calls.append(("shell", {"command": "".join(buf)}, ""))
+    msgs_cjk = [USER] + _turn(*cjk_calls)
+    t0 = time.perf_counter()
+    assert le.signal(msgs_cjk) is None
+    dt_cjk = (time.perf_counter() - t0) * 1000
+    assert dt_cjk < 20.0, f"40x 12KB shuffled CJK took {dt_cjk:.1f} ms"
+
+    ascii_base = [f"word{i}" for i in range(120)] * 16
+    ascii_calls = []
+    for _ in range(40):
+        buf = list(ascii_base)
+        rng.shuffle(buf)
+        ascii_calls.append(("shell", {"command": " ".join(buf)}, ""))
+    msgs_shuf = [USER] + _turn(*ascii_calls)
+    t0 = time.perf_counter()
+    assert le.signal(msgs_shuf) is None
+    dt_shuf = (time.perf_counter() - t0) * 1000
+    assert dt_shuf < 20.0, f"40x 12KB shuffled ASCII took {dt_shuf:.1f} ms"
+
+
 if __name__ == "__main__":
     from scriptmode import run
     run(globals())

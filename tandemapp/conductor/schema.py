@@ -1260,9 +1260,10 @@ SHIPPED_PROFILES["chat-app"].update(
 # router.resolve's rule). `general` with nothing added to the prompt and nothing asked on the
 # side: no class question (its micro-call cost the bench 1.23x raw's time and moved a near-tie
 # answer off raw's), no effort decision, no packages, no rules, no memory (general's `none`: no card, no off note), no
-# session transcript, no state lines, no loop escape; `prompt: client` drops whatever note,
-# card or moved tool text the plan would add, so the prompt ids are the raw path's. The loop
-# guards and the tool-call checks act, C5 too (SRV-623); every act is journaled
+# session transcript, no state lines; `prompt: client` drops whatever note,
+# card or moved tool text the plan would add, so normal non-looping turns stay token for token the
+# raw path's and greedy. The loop guards, loop escape and tool-call checks act, C5 too (SRV-623);
+# every act is journaled
 SHIPPED_PROFILES["tools"] = copy.deepcopy(SHIPPED_PROFILES["general"])
 SHIPPED_PROFILES["tools"].update(
     description="API clients that offer tools: the prompt as sent, token for token the raw "
@@ -1271,7 +1272,7 @@ SHIPPED_PROFILES["tools"].update(
     toolgate=dict(SHIPPED_PROFILES["general"]["toolgate"], same_call=True, malformed=True,
                   sequence=True),
     ui={"states": "off", "states_channel": "content"},
-    sampling={"agentic_default": "greedy", "loop_escape": "off"},
+    sampling={"agentic_default": "greedy", "loop_escape": "on"},
     prompt="client", transcripts="off", secret_mask="on")
 for _tid, _t in SHIPPED_PROFILES["tools"]["tasks"].items():
     _t["mode"] = "act" if _tid in ("D1", "D1b", "D2", "E1", "C3", "C4", "C5") else "off"

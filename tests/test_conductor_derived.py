@@ -106,10 +106,10 @@ def test_a_switch_the_parent_gains_is_caught():
 
 
 def test_the_agent_profiles_ship_the_loop_guard_and_the_escape():
-    """SRV-473 / SRV-475: chat-app gets both from coding (no own key), hermes, overnight and chat
-    set them, general keeps neither."""
+    """SRV-473 / SRV-475: chat-app gets both from coding (no own key), hermes, overnight, chat
+    and tools set them, general keeps neither."""
     assert drift(schema.SHIPPED_PROFILES, DERIVED) == []
-    for name in ("coding", "chat-app", "hermes", "overnight", "chat"):
+    for name in ("coding", "chat-app", "hermes", "overnight", "chat", "tools"):
         p = schema.SHIPPED_PROFILES[name]
         assert p["toolgate"]["same_call"] is True, name
         assert p["tasks"]["C3"]["mode"] == "act", name
@@ -246,6 +246,36 @@ def test_the_profile_migrations_on_a_live_box():
                                       memory="off"), note="off", author="owner")
     rec = [r for r in migrations.run(st, migrations=MEMORY) if r["name"] == "coding"][0]
     assert rec["result"] == "unchanged" and st.get("profiles", "coding")[1]["memory"] == "off"
+
+
+def test_tools_loop_escape_migration_upgrades_shipped_off_and_respects_operator_choice():
+    tools_mig = [m for m in migrations.MIGRATIONS if m[0] == "2026-12-14-tools-loop-escape"]
+    assert len(tools_mig) == 1
+    st = Store(tempfile.mkdtemp(prefix="cond-mig-tools-"))
+    old = copy.deepcopy(schema.SHIPPED_PROFILES["tools"])
+    old["sampling"] = {"agentic_default": "greedy", "loop_escape": "off"}
+    st.put("profiles", "tools", old, note="shipped 0.16.4", author="shipped")
+    got = migrations.run(st, migrations=tools_mig)
+    assert got == [{"id": "2026-12-14-tools-loop-escape", "kind": "profiles", "name": "tools",
+                    "result": "changed", "version": 2, "changes": ["sampling.loop_escape=on"]}]
+    v, doc = st.get("profiles", "tools")
+    assert v == 2 and doc["sampling"] == {"agentic_default": "greedy", "loop_escape": "on"}
+    # A box where an operator explicitly turned it on then back off keeps "off".
+    st2 = Store(tempfile.mkdtemp(prefix="cond-mig-tools-optout-"))
+    on_doc = copy.deepcopy(old)
+    on_doc["sampling"]["loop_escape"] = "on"
+    st2.put("profiles", "tools", on_doc, note="enabled", author="owner")
+    st2.put("profiles", "tools", old, note="disabled explicitly", author="owner")
+    got2 = migrations.run(st2, migrations=tools_mig)
+    assert got2[0]["result"] == "unchanged" and st2.get("profiles", "tools")[1]["sampling"]["loop_escape"] == "off"
+    # A custom stored tools profile lacking a `sampling` section also gets loop_escape="on".
+    st3 = Store(tempfile.mkdtemp(prefix="cond-mig-tools-nosamp-"))
+    no_samp = copy.deepcopy(old)
+    no_samp.pop("sampling", None)
+    st3.put("profiles", "tools", no_samp, note="custom without sampling", author="owner")
+    got3 = migrations.run(st3, migrations=tools_mig)
+    assert got3[0]["result"] == "changed" and st3.get("profiles", "tools")[1]["sampling"] == {
+        "agentic_default": "greedy", "loop_escape": "on"}
 
 
 def test_a_failed_migration_runs_again_next_start():

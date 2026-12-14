@@ -68,21 +68,38 @@ _TMP_RE = re.compile(r"/tmp/tmp[A-Za-z0-9_-]{6,}")
 def norm_result(text: str) -> str:
     """Strip volatile runtime noise (ANSI codes, timestamps, durations, PIDs, hex addresses,
     UUIDs, temp paths) while keeping error text, line numbers, and counts intact."""
-    s = _ANSI_RE.sub("", text)
-    s = _ISO_TS_RE.sub("<TS>", s)
-    s = _CLOCK_RE.sub("<TIME>", s)
-    s = _UUID_RE.sub("<UUID>", s)
-    s = _HEX_ADDR_RE.sub("<ADDR>", s)
-    s = _PID_RE.sub(r"\1<PID>", s)
+    s = text
+    if "\x1b[" in s:
+        s = _ANSI_RE.sub("", s)
+    if ":" in s:
+        s = _ISO_TS_RE.sub("<TS>", s)
+        s = _CLOCK_RE.sub("<TIME>", s)
+    if "-" in s:
+        s = _UUID_RE.sub("<UUID>", s)
+    if "0x" in s or "0X" in s:
+        s = _HEX_ADDR_RE.sub("<ADDR>", s)
+    if "pid" in s or "PID" in s or "Pid" in s:
+        s = _PID_RE.sub(r"\1<PID>", s)
     s = _DUR_RE.sub("<DUR>", s)
-    s = _TMP_RE.sub("/tmp/<TMP>", s)
+    if "/tmp/tmp" in s:
+        s = _TMP_RE.sub("/tmp/<TMP>", s)
     return s
 
 
 def _hash(content) -> str:
     raw = content if isinstance(content, str) else json.dumps(content, sort_keys=True,
                                                                ensure_ascii=False)
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+
+
+def _first_nonempty_line(txt: str) -> str:
+    """First non-empty stripped line of `txt` without splitting the entire string."""
+    s = txt.lstrip()
+    if not s:
+        return ""
+    nl = s.find("\n")
+    line = s if nl == -1 else s[:nl]
+    return line.rstrip("\r").strip()
 
 
 def _args(arguments) -> dict:
@@ -95,36 +112,48 @@ def _args(arguments) -> dict:
     return got if isinstance(got, dict) else {}
 
 
-def tool_history(messages) -> list[dict]:
+def tool_history(messages, *, _turn_offset: int = 0) -> list[dict]:
     """Every call the session made, oldest first: `{name, args, args_hash, result_hash,
     result_line, id, turn}`, the result matched by `tool_call_id` (by position when a client sends
     none); `result_hash` is None while a call has no result; `turn` counts the user messages before
     the call, `id` is the call's id ("" when the client sent none)."""
+    if not isinstance(messages, (list, tuple)):
+        return []
     calls: list[dict] = []
     by_id: dict[str, dict] = {}
     pending: list[dict] = []
-    users = 0
+    users = _turn_offset
     for m in messages or ():
         if not isinstance(m, dict):
             continue
-        if m.get("role") == "user":
+        role = m.get("role")
+        if role == "user":
             users += 1
-        elif m.get("role") == "assistant":
+        elif role == "assistant":
             pending = []
-            for c in m.get("tool_calls") or ():
-                fn = (c or {}).get("function") or {}
-                rec = {"name": str(fn.get("name") or ""), "args": _args(fn.get("arguments")),
-                       "args_hash": args_hash(fn.get("arguments") or "{}"),
-                       "args_text": _canon(fn.get("arguments")),
-                       "result_hash": None, "result_norm_hash": None, "result_line": "",
-                       "id": str(c.get("id") or ""), "turn": users}
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list):
+                continue
+            for c in tcs:
+                if not isinstance(c, dict):
+                    continue
+                fn = c.get("function")
+                if not isinstance(fn, dict):
+                    fn = {}
+                cid = str(c.get("id") or "")
+                raw_args = fn.get("arguments")
+                rec = {"name": str(fn.get("name") or ""), "args": _args(raw_args),
+                       "args_hash": args_hash(raw_args or "{}"),
+                       "args_text": _canon(raw_args),
+                       "result_hash": None, "result_norm_hash": None, "_result_text": None,
+                       "result_line": "", "id": cid, "turn": users}
                 calls.append(rec)
                 pending.append(rec)
-                if c.get("id"):
-                    by_id[str(c["id"])] = rec
-        elif m.get("role") == "tool":
-            rec = by_id.get(str(m.get("tool_call_id") or "")) or (pending.pop(0) if pending
-                                                                 else None)
+                if cid:
+                    by_id[cid] = rec
+        elif role == "tool":
+            tcid = str(m.get("tool_call_id") or "")
+            rec = by_id.get(tcid) or (pending.pop(0) if pending else None)
             if rec is None:
                 continue
             if rec in pending:
@@ -132,11 +161,11 @@ def tool_history(messages) -> list[dict]:
             content = m.get("content")
             rec["result_hash"] = _hash(content)
             txt = _text(content)
-            rec["result_norm_hash"] = _hash(norm_result(txt)) if txt else rec["result_hash"]
-            rec["result_line"] = next((ln.strip() for ln in txt.splitlines()
-                                       if ln.strip()), "")
-            if not rec["id"] and m.get("tool_call_id"):
-                rec["id"] = str(m["tool_call_id"])
+            rec["_result_text"] = txt
+            rec["result_norm_hash"] = None if txt else rec["result_hash"]
+            rec["result_line"] = _first_nonempty_line(txt) if txt else ""
+            if not rec["id"] and tcid:
+                rec["id"] = tcid
     return calls
 
 
@@ -149,14 +178,35 @@ def _canon(arguments) -> str:
         return str(arguments or "")
 
 
-def turn_history(messages) -> list[dict]:
+def turn_history(messages, tail: int | None = None) -> list[dict]:
     """`tool_history` of the current user turn: the calls after the last user message. A new
-    user message starts every streak over ("run the tests again" is not a loop)."""
-    hist = tool_history(messages)
-    if not hist:
-        return hist
-    users = sum(1 for m in messages or () if isinstance(m, dict) and m.get("role") == "user")
-    return [c for c in hist if c["turn"] == users]
+    user message starts every streak over ("run the tests again" is not a loop). When `tail` is
+    set, only scans the suffix of the current turn covering at least the newest `tail` calls."""
+    if not isinstance(messages, (list, tuple)) or not messages:
+        return []
+    users = 0
+    last_user = -1
+    for idx, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            users += 1
+            last_user = idx
+    cur = messages[last_user + 1:]
+    if not cur:
+        return []
+    if tail is not None and tail > 0:
+        seen = 0
+        start = 0
+        for i in range(len(cur) - 1, -1, -1):
+            m = cur[i]
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                tcs = m.get("tool_calls")
+                if isinstance(tcs, list):
+                    seen += sum(1 for c in tcs if isinstance(c, dict))
+                if seen >= tail:
+                    start = i
+                    break
+        cur = cur[start:]
+    return tool_history(cur, _turn_offset=users)
 
 
 # the share of difflib's ratio at or above which two calls' arguments are near-identical
@@ -175,24 +225,252 @@ def _same_target(a: dict, b: dict) -> bool:
     return True
 
 
+_NEAR_TOKEN_RE = re.compile(r"\w{1,16}\s*|[^\s\w]{1,8}\s*|\s+")
+_NEAR_MAX_SAMPLE = 3600
+_NEAR_MAX_TOKENS = 300
+
+
+def _common_affix_len(a: str, b: str) -> tuple[int, int]:
+    """Exact non-overlapping `(prefix_len, suffix_len)` via binary search over C string slices."""
+    n = min(len(a), len(b))
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    pref = lo
+    rem = n - pref
+    if rem <= 0:
+        return pref, 0
+    lo, hi = 0, rem
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[-mid:] == b[-mid:]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return pref, lo
+
+
+def _sample_three(seq, limit: int):
+    if len(seq) <= limit:
+        return seq
+    k = limit // 3
+    mid = (len(seq) - k) // 2
+    return seq[:k] + seq[mid:mid + k] + seq[-k:]
+
+
 def _near(a: str, b: str, ratio: float) -> bool:
+    import collections
     import difflib
     if a == b:
         return True
-    if len(a) > _NEAR_CHARS or len(b) > _NEAR_CHARS:      # long arguments: head and tail
-        h = _NEAR_CHARS // 2
-        a, b = a[:h] + a[-h:], b[:h] + b[-h:]
-    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    return m.real_quick_ratio() >= ratio and m.quick_ratio() >= ratio and m.ratio() >= ratio
+    la, lb = len(a), len(b)
+    total = la + lb
+    if not la or not lb or (2.0 * min(la, lb) / total) < ratio:
+        return False
+    pref, suff = _common_affix_len(a, b)
+    fixed = pref + suff
+    if (2.0 * fixed / total) >= ratio:
+        return True
+    ma = a[pref:la - suff] if suff else a[pref:]
+    mb = b[pref:lb - suff] if suff else b[pref:]
+    if not ma or not mb:
+        return False
+    if max(len(ma), len(mb)) <= 256:
+        m = difflib.SequenceMatcher(None, ma, mb, autojunk=False)
+        if (2.0 * (fixed + int(m.quick_ratio() * (len(ma) + len(mb)) / 2) + 1) / total) < ratio:
+            return False
+        matches = fixed + sum(blk.size for blk in m.get_matching_blocks())
+        return (2.0 * matches / total) >= ratio
+    sa = _sample_three(ma, _NEAR_MAX_SAMPLE)
+    sb = _sample_three(mb, _NEAR_MAX_SAMPLE)
+    ta = _NEAR_TOKEN_RE.findall(sa)
+    tb = _NEAR_TOKEN_RE.findall(sb)
+    scale = (len(ma) + len(mb)) / max(1, len(sa) + len(sb))
+    ca = collections.Counter(ta)
+    cb = collections.Counter(tb)
+    overlap = sum(len(k) * min(ca[k], cb[k]) for k in ca.keys() & cb.keys())
+    if (2.0 * (fixed + overlap * scale) / total) < ratio:
+        return False
+    # Reject reordered/shuffled token bags in O(N) via adjacent-token bigram overlap.
+    if min(len(ta), len(tb)) >= 8:
+        ba = collections.Counter(zip(ta, ta[1:]))
+        bb = collections.Counter(zip(tb, tb[1:]))
+        bi_overlap = sum(min(ba[k], bb[k]) for k in ba.keys() & bb.keys())
+        bi_ratio = 2.0 * bi_overlap / (len(ta) + len(tb) - 2)
+        if bi_ratio < max(0.25, ratio - 0.45):
+            return False
+    # Bound token sequence length so autojunk=False stays strictly sub-2ms even on adversarial repeats.
+    sta = _sample_three(ta, _NEAR_MAX_TOKENS)
+    stb = _sample_three(tb, _NEAR_MAX_TOKENS)
+    tok_scale = (len(ma) + len(mb)) / max(1, sum(len(t) for t in sta) + sum(len(t) for t in stb))
+    m = difflib.SequenceMatcher(None, sta, stb, autojunk=False)
+    tok_matches = sum(sum(len(t) for t in sta[blk.a:blk.a + blk.size])
+                      for blk in m.get_matching_blocks())
+    return (2.0 * (fixed + tok_matches * tok_scale) / total) >= ratio
 
 
-CYCLE_PERIODS = (2, 3)
+CYCLE_PERIODS = tuple(range(2, 17))
+THOUGHT_REPEAT_TURNS = 3
+THOUGHT_MIN_CHARS = 300
+THOUGHT_NEAR_RATIO = 0.92
+
+
+def cycle_label(names: list[str]) -> str:
+    """Short human-readable label for a tool cycle; preserves `a -> b -> c` for period <= 3."""
+    if len(names) <= 3:
+        return " -> ".join(names)
+    if len(set(names)) == 1:
+        return f"{names[0]} ({len(names)}-step cycle)"
+    joined = " -> ".join(names)
+    if len(joined) <= 80:
+        return joined
+    return " -> ".join(names[:3]) + f" -> ... ({len(names)} steps)"
+
+
+def _split_think_tags(txt: str) -> tuple[str, str]:
+    """Linear O(N) extraction of `(<think> text, non-think plain text)`; immune to backtracking."""
+    if "<think>" not in txt:
+        return "", txt.strip()
+    thinks: list[str] = []
+    plain: list[str] = []
+    pos = 0
+    n = len(txt)
+    while pos < n:
+        start = txt.find("<think>", pos)
+        if start == -1:
+            plain.append(txt[pos:])
+            break
+        if start > pos:
+            plain.append(txt[pos:start])
+        body_start = start + 7
+        end = txt.find("</think>", body_start)
+        if end == -1:
+            thinks.append(txt[body_start:])
+            break
+        thinks.append(txt[body_start:end])
+        pos = end + 8
+    return "\n".join(thinks).strip(), "".join(plain).strip()
+
+
+def _assistant_thought(msg: dict, min_chars: int) -> tuple[str, str] | None:
+    """Extract substantial reasoning or response text from an assistant message, or None."""
+    for key in ("reasoning_content", "reasoning"):
+        val = msg.get(key)
+        if isinstance(val, str):
+            s = val.strip()
+            if len(s) >= min_chars:
+                return "reasoning", s
+    content = msg.get("content")
+    if isinstance(content, list):
+        think_parts = [
+            str(p.get("thinking") or p.get("text") or "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") in ("thinking", "reasoning")
+        ]
+        joined = "\n".join(p for p in think_parts if p).strip()
+        if len(joined) >= min_chars:
+            return "reasoning", joined
+        txt = "".join(
+            p.get("text", "") for p in content
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+            and p.get("type") not in ("thinking", "reasoning")
+        )
+    else:
+        txt = _text(content)
+    if txt:
+        think_txt, plain_txt = _split_think_tags(txt)
+        if len(think_txt) >= min_chars:
+            return "reasoning", think_txt
+        if len(plain_txt) >= min_chars:
+            return "response", plain_txt
+    return None
+
+
+def _turn_targets(msg: dict) -> tuple[str, ...]:
+    """Explicit file/URL targets referenced by an assistant message's tool calls."""
+    tcs = msg.get("tool_calls")
+    if not isinstance(tcs, list):
+        return ()
+    out = []
+    for c in tcs:
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function")
+        if not isinstance(fn, dict):
+            continue
+        args = _args(fn.get("arguments"))
+        for k in _TARGET_KEYS:
+            v = args.get(k)
+            if isinstance(v, str) and v:
+                out.append(f"{k}={v}")
+    return tuple(sorted(set(out)))
+
+
+def thought_streak(messages, need: int = THOUGHT_REPEAT_TURNS, waits: dict | None = None,
+                   wait_s: float = 0.0, min_chars: int = THOUGHT_MIN_CHARS,
+                   near: float = THOUGHT_NEAR_RATIO) -> dict | None:
+    """Detect a greedy cross-turn copying attractor where the last `need` assistant messages in
+    the current user turn repeat substantial reasoning or response text near-verbatim (`>= near`
+    similarity over `>= min_chars` chars). Resets on a user message, exempts turns carrying a long
+    tool wait (`>= wait_s`), and exempts turns advancing across strictly distinct explicit file/URL
+    targets."""
+    if need < 2 or not isinstance(messages, (list, tuple)) or not messages:
+        return None
+    last_user = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = idx
+            break
+    cur = messages[last_user + 1:]
+    assts = [m for m in cur if isinstance(m, dict) and m.get("role") == "assistant"]
+    if len(assts) < need:
+        return None
+    tail = assts[-need:]
+    if wait_s > 0 and waits:
+        for m in tail:
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list):
+                continue
+            for c in tcs:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "")
+                if cid and waits.get(cid, 0.0) >= wait_s:
+                    return None
+    targets = [_turn_targets(m) for m in tail]
+    if all(targets) and len(set(targets)) == need:
+        return None
+    extracted = [_assistant_thought(m, min_chars) for m in tail]
+    if any(item is None for item in extracted):
+        return None
+    head_kind, head_text = extracted[-1]
+    if any(kind != head_kind for kind, _ in extracted[:-1]):
+        return None
+    norm_head = norm_result(head_text)
+    if len(norm_head) < min_chars:
+        return None
+    for _, text in extracted[:-1]:
+        norm_t = norm_result(text)
+        if len(norm_t) < min_chars or not _near(norm_t, norm_head, near):
+            return None
+    return {"kind": head_kind, "count": need, "chars": len(head_text)}
 
 
 def _res_key(rec: dict) -> str | None:
     if rec.get("result_hash") is None:
         return None
-    return rec.get("result_norm_hash") or rec["result_hash"]
+    nh = rec.get("result_norm_hash")
+    if nh is not None:
+        return nh
+    txt = rec.get("_result_text")
+    nh = _hash(norm_result(txt)) if txt else rec["result_hash"]
+    rec["result_norm_hash"] = nh
+    return nh
 
 
 def streak(hist: list[dict], need: int, waits: dict | None = None, wait_s: float = 0.0,
@@ -200,25 +478,27 @@ def streak(hist: list[dict], need: int, waits: dict | None = None, wait_s: float
     """The last `need` calls of `hist` when they are one call repeated without progress, else
     None. Repeated: the same tool, every one with a result and all normalized results identical,
     and the same arguments (canonical: key order and whitespace do not count) -- or, with `near`,
-    each earlier call's arguments at least `near` similar to the newest's (difflib's ratio on the
-    canonical JSON). A call whose result came back after the client took `wait_s` seconds or more
-    (`waits`: seconds by call id, the gap between the answer that issued it and the request that
-    carried its result) is a wait, a poll of something running: no streak."""
+    each earlier call's arguments at least `near` similar to the newest's. A call whose result
+    came back after the client took `wait_s` seconds or more (`waits`: seconds by call id) is a
+    wait, a poll of something running: no streak."""
     if need < 1 or len(hist) < need:
         return None
     last = hist[-need:]
     head = last[-1]
-    if not head["name"] or any(c["name"] != head["name"] for c in last):
-        return None
-    results = {_res_key(c) for c in last}
-    if None in results or len(results) != 1:
+    if not head["name"] or any(c["name"] != head["name"] or c.get("result_hash") is None
+                               for c in last):
         return None
     if near is None:
         if any(c["args_hash"] != head["args_hash"] for c in last):
             return None
-    elif any(not _same_target(c["args"], head["args"])
-             or not _near(c["args_text"], head["args_text"], near) for c in last[:-1]):
+    elif any(not _same_target(c["args"], head["args"]) for c in last[:-1]):
         return None
+    results = {_res_key(c) for c in last}
+    if None in results or len(results) != 1:
+        return None
+    if near is not None:
+        if any(not _near(c["args_text"], head["args_text"], near) for c in last[:-1]):
+            return None
     if wait_s > 0 and waits:
         if any(c["id"] and waits.get(c["id"], 0.0) >= wait_s for c in last):
             return None
@@ -235,7 +515,7 @@ def cycle_streak(hist: list[dict], period: int, cycles: int = 2, waits: dict | N
     if period < 2 or cycles < 2 or len(hist) < need:
         return None
     last = hist[-need:]
-    if any(not c["name"] or _res_key(c) is None for c in last):
+    if any(not c["name"] or c.get("result_hash") is None for c in last):
         return None
     if wait_s > 0 and waits:
         if any(c["id"] and waits.get(c["id"], 0.0) >= wait_s for c in last):
@@ -248,14 +528,16 @@ def cycle_streak(hist: list[dict], period: int, cycles: int = 2, waits: dict | N
         head = slot[-1]
         if any(c["name"] != head["name"] for c in slot):
             return None
-        if len({_res_key(c) for c in slot}) != 1:
-            return None
         if near is None:
             if any(c["args_hash"] != head["args_hash"] for c in slot):
                 return None
-        elif any(not _same_target(c["args"], head["args"])
-                 or not _near(c["args_text"], head["args_text"], near) for c in slot[:-1]):
+        elif any(not _same_target(c["args"], head["args"]) for c in slot[:-1]):
             return None
+        if len({_res_key(c) for c in slot}) != 1:
+            return None
+        if near is not None:
+            if any(not _near(c["args_text"], head["args_text"], near) for c in slot[:-1]):
+                return None
     return last
 
 
@@ -268,12 +550,18 @@ def _matching_cycle(hist: list[dict], cycles: int, waits: dict | None = None,
     return None
 
 
+def _turn_tail_window(need: int) -> int:
+    return max(need + 1, max(CYCLE_PERIODS) * max(2, need)) + 4
+
+
 def can_repeat(sup, task) -> bool:
     """C3 can fire on this request: the current turn's history ends with `repeats - 1` runs of
-    one call (or a period-2/3 cycle) with identical normalized results. Only then are the answer's
-    calls held for C3 (every other request streams its calls live, as with the pack off)."""
+    one call (or a period-2..16 cycle) with identical normalized results. Only then are the
+    answer's calls held for C3 (every other request streams its calls live, as with the pack
+    off)."""
     need = int(task["repeats"]) - 1
-    hist = _memo(sup, "tool:turn", lambda: turn_history(sup.req.messages))
+    hist = _memo(sup, "tool:turn",
+                 lambda: turn_history(sup.req.messages, tail=_turn_tail_window(need)))
     waits = getattr(sup.session, "waits", None)
     wait_s = float(task.get("wait_s", 0.0) or 0.0)
     if streak(hist, need, waits=waits, wait_s=wait_s) is not None:
@@ -523,7 +811,8 @@ def repeated_call(ev, task, sup):
     if ev.error is not None or not ev.name:
         return None
     need = task["repeats"] - 1
-    hist = _memo(sup, "tool:turn", lambda: turn_history(sup.req.messages))
+    hist = _memo(sup, "tool:turn",
+                 lambda: turn_history(sup.req.messages, tail=_turn_tail_window(need)))
     waits = getattr(sup.session, "waits", None)
     wait_s = float(task.get("wait_s", 0.0) or 0.0)
     ev_hash = args_hash(ev.arguments)
@@ -543,7 +832,7 @@ def repeated_call(ev, task, sup):
     if nxt["name"] != ev.name or nxt["args_hash"] != ev_hash:
         return None
     names = [c["name"] for c in cyc[-period:]]
-    chain = " -> ".join(names)
+    chain = cycle_label(names)
     line = (nxt["result_line"] or next((c["result_line"] for c in reversed(cyc[-period:])
                                         if c["result_line"]), ""))[:task["first_line_chars"]]
     text = (_nth(task["texts"], sup.task_acts.get(task.id, 0)).replace("{name}", chain)

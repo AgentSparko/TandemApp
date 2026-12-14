@@ -76,6 +76,10 @@ migration never runs twice: a switch the owner removes after it ran stays remove
                                  deploying the change again then needs the migrated version
                                  restored (the migration ran once, and a stored version held
                                  `wins`)
+    2026-12-14-tools-loop-escape Enable `sampling.loop_escape` on the stored `tools` profile
+                                 when it still holds the old shipped `"off"` value and no
+                                 earlier stored version explicitly changed it: API tool clients
+                                 stay greedy on normal turns and escape greedy loops cleanly.
 """
 
 from __future__ import annotations
@@ -176,6 +180,30 @@ def _client_word_wins(shipped: str | None):
 
 def _ui_narrator(doc, value):
     return dict(doc, ui=dict(doc["ui"], narrator=value))
+
+
+def _sampling_loop_escape(doc, value):
+    base = dict(doc.get("sampling") or {"agentic_default": "greedy"})
+    base["loop_escape"] = value
+    return dict(doc, sampling=base)
+
+
+def _tools_loop_escape_on():
+    """Enable `sampling.loop_escape` on a stored `tools` profile when it holds the old shipped
+    `"off"` (or lacks `sampling`) and no stored version explicitly set another value."""
+    def get(d):
+        s = d.get("sampling")
+        return s.get("loop_escape") if isinstance(s, dict) else None
+
+    def change(doc, past):
+        if not isinstance(doc, dict):
+            return None
+        cur = get(doc)
+        if cur not in ("off", None) or _ever(past, get) - {"off", None}:
+            return None
+        return _sampling_loop_escape(doc, "on"), ["sampling.loop_escape=on"]
+    change.history = True
+    return change
 
 
 def _role_narrator(doc, value):
@@ -334,6 +362,7 @@ MIGRATIONS = [
     ("2026-11-20-chat-app-client-word", "profiles", "chat-app", _client_word_wins("ignore")),
     ("2026-11-20-chat-client-word", "profiles", "chat", _client_word_wins(None)),
     ("2026-11-20-general-client-word", "profiles", "general", _client_word_wins(None)),
+    ("2026-12-14-tools-loop-escape", "profiles", "tools", _tools_loop_escape_on()),
 ]
 
 

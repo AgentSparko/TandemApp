@@ -488,6 +488,13 @@ class Supervisor:
     ESCAPE_TEXTS = ("You ran `{name}` {count} times in a row and got the same result each time. "
                     "Running it again will not change that. Try another approach: read what the "
                     "result says, change the arguments or the tool, or fix the cause first.",)
+    THOUGHT_ESCAPE_TEXTS = (
+        "Your last {count} turns repeated almost the exact same {name} verbatim without "
+        "advancing. Do not repeat it again: read the tool results already in context and move "
+        "directly to the next uncompleted step, or finish and report what you have.",
+        "You are still repeating the same {name} across turns. Stop repeating earlier steps "
+        "and either take a concretely new action or deliver your final answer now.",
+    )
 
     def _escape_note(self, ev: RequestEvent) -> Action | None:
         """SP4: the loop escape (SRV-475, server/conductor/loopescape.py) holds for this request
@@ -497,10 +504,15 @@ class Supervisor:
         esc = self.memo.get("loop_escape")
         if not esc or not ev.tools_offered or ev.n != 1:
             return None
-        task = self.policy.tasks.get("C3")
-        texts = (task.get("escape_texts") if task is not None else None) or self.ESCAPE_TEXTS
+        if esc.get("why") == "thought_repeat":
+            texts = self.THOUGHT_ESCAPE_TEXTS
+            default_name = "reasoning"
+        else:
+            task = self.policy.tasks.get("C3")
+            texts = (task.get("escape_texts") if task is not None else None) or self.ESCAPE_TEXTS
+            default_name = "the tool"
         text = (texts[min(int(esc.get("nth", 0)), len(texts) - 1)]
-                .replace("{name}", str(esc.get("name") or "the tool"))
+                .replace("{name}", str(esc.get("name") or default_name))
                 .replace("{count}", str(esc.get("count") or 2)))
         act = Action(PROMPT_TAIL_NOTE, reason=f"loop_escape({esc.get('why')})", text=text,
                      detail=dict(esc), task="C3")
