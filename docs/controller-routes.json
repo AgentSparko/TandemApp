@@ -111,6 +111,13 @@
       "probe": "POST /v1/messages"
     },
     {
+      "prefix": "/v1/ocr",
+      "owner": "controller",
+      "match": "prefix",
+      "what": "OCR documents, composition jobs, worker status, configuration and metrics",
+      "probe": "GET /v1/ocr/status"
+    },
+    {
       "prefix": "/v1/models",
       "owner": "both",
       "match": "prefix",

@@ -89,6 +89,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from controller_routes import owner_of, routes as controller_routes  # noqa: E402
 from proxy import _version, engineapi, nodechat, nodeengines, nodeweights  # noqa: E402
 from proxy_util import run  # noqa: E402
 from tools import contract_check  # noqa: E402
@@ -102,11 +103,6 @@ CLIENTS = ("proxy/nodeengines.py", "proxy/nodesource.py", "proxy/nodeagent.py",
            "tandemapp/conductor/classify.py", "chatd/engine.py", "chatd/agent.py",
            "chatd/service.py", "chatd/skills.py", "chatd/tools.py", "tools/tandem_eval.py")
 LISTS = ("routes", "app_routes_via_engine", "app_families")
-#: TandemApp's own families newer than the pinned engine contract: the engine answers 404 for them
-#: as for any path it does not know, and docs/controller-routes.json sends them to TandemApp. Each
-#: one becomes an app family of the engine's routes.json at its next pin. SEC-26: the sign-in;
-#: SRV-879: the Messages API (the API exposure page names its paths, SRV-875).
-CONTROLLER_ONLY = ("/v1/auth", "/v1/messages")
 #: where an engine path starts in a literal: its beginning, or right after a `${...}`
 LEAD = re.compile(r"(?:^|(?<=\}))(/v1/|/health|/metrics|/readyz|/_tandem|/s/|/dashboard/)")
 #: the API root alone (a base URL's `/v1`) is no route
@@ -367,6 +363,7 @@ def test_every_literal_is_classified():
     doc = _routes()
     ents = entries(doc)
     shared = doc.get("shared_prefixes", {})
+    owners = controller_routes()
     files = list(CLIENTS) + ui_files()
     bad, seen = [], 0
     for rel in files:
@@ -375,8 +372,12 @@ def test_every_literal_is_classified():
             got, prefix = classify(p, ents)
             if len(got) == 1 or (prefix and p in shared and got == set(shared[p])):
                 continue
-            if not got and any(p == f or p.startswith(f + "/") for f in CONTROLLER_ONLY):
-                continue
+            # A controller family can ship before the next engine contract pin.
+            # Only a missing classification may use this fallback. Ambiguity still fails.
+            if not got:
+                owner = owner_of(p, owners)
+                if owner and owner["owner"] == "controller":
+                    continue
             bad.append(f"{rel}:{ln} {p} -> {sorted(got) or 'unclassified'}")
     assert not bad, f"{len(bad)} literals: " + "; ".join(bad[:20])
     assert seen > 100, seen

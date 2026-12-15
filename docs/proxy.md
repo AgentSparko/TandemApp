@@ -352,6 +352,8 @@ nginx in front of both sends the data plane's routes to the controller and leave
     location ^~ /v1/models/         { include snippets/tandemapp-data-plane.conf; }
     location = /v1/messages         { include snippets/tandemapp-data-plane.conf; }
     location ^~ /v1/messages/       { include snippets/tandemapp-data-plane.conf; }
+    location = /v1/ocr              { include snippets/tandemapp-data-plane.conf; }
+    location ^~ /v1/ocr/            { include snippets/tandemapp-data-plane.conf; }
 
 with `snippets/tandemapp-data-plane.conf` (`<controller>` is the Spark's address):
 

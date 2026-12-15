@@ -39,7 +39,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-LIST = os.path.join(ROOT, "docs", "controller-routes.json")
+from controller_routes import owner_of, routes  # noqa: E402
+
 INSTALL = os.path.join(ROOT, "docs", "install.md")
 SRC = os.path.join(ROOT, "dashboard", "src")
 OWNERS = ("controller", "both", "engine", "internal")
@@ -49,21 +50,13 @@ LITERAL = re.compile(r"""(['"`])(/v1/[^'"`\s]*?)(?=\1|\$\{|\?|#)""")
 COMMENT = re.compile(r"^\s*(//|\*|/\*)")
 
 
-def routes() -> list[dict]:
-    with open(LIST) as fh:
-        doc = json.load(fh)
-    return doc["routes"]
-
-
-def owner_of(path: str, rows: list[dict]) -> dict | None:
-    """The entry a path falls under: the longest prefix that holds it."""
-    best = None
-    for r in rows:
-        p = r["prefix"]
-        hit = path == p or (r["match"] == "prefix" and path.startswith(p.rstrip("/") + "/"))
-        if hit and (best is None or len(p) > len(best["prefix"])):
-            best = r
-    return best
+def test_ocr_ownership_uses_segment_boundaries():
+    rows = routes()
+    for path in ("/v1/ocr", "/v1/ocr/status", "/v1/ocr/compose/job/result"):
+        assert owner_of(path, rows)["owner"] == "controller"
+    assert owner_of("/v1/ocra", rows) is None
+    assert owner_of("/v1/responses/other", rows) is None
+    assert owner_of("/v1/cache/peek", rows)["owner"] == "both"
 
 
 def page_paths() -> dict[str, str]:
@@ -198,7 +191,8 @@ def test_the_front_snippets_send_every_controller_prefix():
     rows = routes()
     data_plane = doc_blocks("### Through a reverse proxy")[0]
     bare, mixed = doc_blocks("### No way around the controller")[:2]
-    assert len(data_plane) == 8, data_plane
+    assert len(data_plane) == 10, data_plane
+    assert nginx_pick(data_plane, "/v1/ocra", "engine") == "engine"
     for r in rows:
         for path in probes(r):
             want = "blocked" if r["owner"] == "internal" else "controller"
@@ -211,7 +205,7 @@ def test_the_front_snippets_send_every_controller_prefix():
                 assert got in ("engine", "controller"), ("mixed", path, got)
     # the data plane and the new routes are the controller's in both
     for path in ("/v1/messages", "/v1/messages/count_tokens", "/v1/auth/session",
-                 "/v1/chat/completions", "/v1/models"):
+                 "/v1/chat/completions", "/v1/models", "/v1/ocr", "/v1/ocr/compose/job/result"):
         assert nginx_pick(data_plane + mixed, path, "engine") == "controller", path
     return f"{len(rows)} prefixes, {len(bare)} bare and {len(mixed)} mixed locations"
 
