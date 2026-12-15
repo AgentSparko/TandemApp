@@ -413,7 +413,7 @@ class Agent:
         nid = self.node_id()
         txt = {"v": "1", "id": nid, "class": "spark" if (got and got[1]) or gb10 else "other",
                "ver": self.code_release() or None, "hw": got[0] if got else None,
-               "accelerator": "unified" if gb10 else "gpu" if h.get("gpus") else "cpu" if h else None,
+               "accelerator": "unified" if gb10 else "gpu" if h.get("gpus") else "cpu" if h.get("gpus") == [] else None,
                "paired": "1" if owner else "0"}
         if owner is not None:
             txt["owner"] = owner["fingerprint"][:16]

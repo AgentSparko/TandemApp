@@ -18,7 +18,7 @@ These files are the truth for `/v1/fleet/*`, the API of TandemApp's controller: 
 | `deployment-plan.schema.json` | `GET /v1/fleet/deployments/{id}/actions/{start\|stop\|move}[?from=&to=&engine=]`: what it does, whether it may and why not, the `confirm` of a stop or move |
 | `deployment-action.schema.json` | the body of `POST /v1/fleet/deployments/{id}/actions/{action}`: `{confirm?, from?, to?, engine?}` |
 | `deployment-job.schema.json` | that POST's answer and `GET /v1/fleet/deployments/jobs/{job}`: the job, its steps per node and its log |
-| `placement-request.schema.json` | the body of `POST /v1/fleet/placement`: `{model, pack, ctx, slots?, nodes?, split?}` |
+| `placement-request.schema.json` | the body of `POST /v1/fleet/placement`: `{model, pack, ctx, slots?, nodes?, split?, requires?, generations?, inspect_capabilities?}` |
 | `placement.schema.json` | `POST /v1/fleet/placement`: each node's fit from its own Setup Guide estimate (need, free, budget, the parts), and each type allowed or why not |
 | `weights.schema.json` | `GET /v1/fleet/weights`: every pack and the nodes that hold it with its content id, each node's store and free space, the recent copies |
 | `weights-copy.schema.json` | the body of `POST /v1/fleet/weights/copy`: `{from, to, profile}` |
@@ -114,6 +114,12 @@ These files are the truth for `/v1/fleet/*`, the API of TandemApp's controller: 
 | `error.schema.json` | every error body |
 
 The schemas use the same JSON Schema 2020-12 subset as `dashboard-v1`; each file is self-contained. `additionalProperties` is `false` everywhere except a window's `ref`, which holds the window kind's own keys (a node, a file, a metric).
+
+## Loaded profiles
+
+A placement request can set `inspect_capabilities` to `true` to see which features each loaded profile offers. Inspection alone leaves the ordinary fit decision intact. The controller reads the engine’s `GET /v1/capabilities` response each time it plans. A missing, ambiguous or stale observation leaves the features unknown.
+
+Use `requires` to ask for any combination of `vision`, `speculation` and `graphs`. The chosen profile must report each feature enabled and enough context and slots. A request can also send `generations`, a map from node ID to the generation seen on the last inspection. A reload invalidates the old generation. An observation older than 30 seconds or more than 30 seconds ahead of the controller clock expires. The planner reports the reason on each affected node. The server checks admission when work arrives.
 
 ## Rules the schemas cannot express
 
