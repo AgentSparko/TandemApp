@@ -16,6 +16,7 @@ from proxy.adapters.base import CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES, Adapte
 class OpenAI(Adapter):
     kind = "openai"
     cloud = True
+    default_url = "https://api.openai.com/v1"
 
     def routes(self) -> tuple[str, ...]:
         return (CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES)

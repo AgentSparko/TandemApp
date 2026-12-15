@@ -134,6 +134,9 @@ RETRYABLE = (429, 502, 503)
 class Adapter:
     kind = "generic"
     cloud = False
+    default_url: str | None = None
+    default_inject_usage = True
+    supports_harness = True
     # SRV-877: a kind whose server speaks another protocol than the client (the relay then asks
     # `stream_translator`, `answer` and `dropped`); every other kind copies the bytes
     translates = False
@@ -267,10 +270,7 @@ class Adapter:
 
     def inject_usage(self) -> bool:
         v = self.backend.get("inject_usage")
-        if v is None:
-            from proxy.config import KINDS
-            v = KINDS.get(self.kind, KINDS["generic"])["inject_usage"]
-        return bool(v)
+        return self.default_inject_usage if v is None else bool(v)
 
     def upstream_path(self, pool, route: str) -> str:
         """The path a client route goes to on the backend (the base URL's path + the route)."""

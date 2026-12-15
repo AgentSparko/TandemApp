@@ -54,6 +54,7 @@ class TandemLLM(Generic):
     either, so the engine sees the backend's key or none."""
 
     kind = "tandemllm"
+    default_inject_usage = False
     cards = True
 
     def forward(self, client_headers, key: str | None = None) -> list[tuple[str, str]]:

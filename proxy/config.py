@@ -128,6 +128,7 @@ import sqlite3
 import threading
 import time
 
+from proxy import adapters
 from proxy import presets as presets_mod
 from proxy import schema
 from proxy import secrets as vault_mod
@@ -136,17 +137,10 @@ from proxy.translate import anthropic as anthropic_tr
 SCHEMA_VERSION = 2
 DEFAULT_PATH = "~/.tandemllm/config.sqlite3"
 
-# Per kind: is it a cloud API, its default base URL, and whether a stream is asked for its usage
-# frame by default (our own engine puts usage on the finish chunk unasked)
+# Keep the config API and the adapter factory on the same set of backend kinds.
 KINDS = {
-    "generic": {"cloud": False, "url": None, "inject_usage": True},
-    "tandemllm": {"cloud": False, "url": None, "inject_usage": False},
-    "vllm": {"cloud": False, "url": None, "inject_usage": True},
-    "sglang": {"cloud": False, "url": None, "inject_usage": True},
-    "openai": {"cloud": True, "url": "https://api.openai.com/v1", "inject_usage": True},
-    "deepseek": {"cloud": True, "url": "https://api.deepseek.com/v1", "inject_usage": True},
-    # SRV-877: any Messages API server, by its base URL (with or without its /v1), no default
-    "anthropic": {"cloud": True, "url": None, "inject_usage": False},
+    kind: {"cloud": cls.cloud, "url": cls.default_url, "inject_usage": cls.default_inject_usage}
+    for kind, cls in adapters.KINDS.items()
 }
 # the defaults of a kind anthropic backend's own settings
 ANTHROPIC = anthropic_tr.DEFAULTS
@@ -154,7 +148,7 @@ ANTHROPIC = anthropic_tr.DEFAULTS
 # narrator, the memory writer) speak the OpenAI chat shape straight to the backend, and through
 # the translation they would lose what they rely on (logprobs, greedy sampling, thinking off), so
 # its switches are refused here and held off at run time (proxy/harness.py `switches`).
-NO_HARNESS = frozenset({"anthropic"})
+NO_HARNESS = frozenset(kind for kind, cls in adapters.KINDS.items() if not cls.supports_harness)
 
 
 def harness_refusal(doc: dict) -> tuple[str, str] | None:

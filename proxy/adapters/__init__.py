@@ -8,8 +8,17 @@ from proxy.adapters.deepseek import DeepSeek
 from proxy.adapters.generic import SGLang, VLLM, Generic, TandemLLM
 from proxy.adapters.openai import OpenAI
 
-KINDS = {"generic": Generic, "tandemllm": TandemLLM, "vllm": VLLM, "sglang": SGLang,
-         "openai": OpenAI, "deepseek": DeepSeek, "anthropic": Anthropic}
+
+def _registry(*classes: type[Adapter]) -> dict[str, type[Adapter]]:
+    kinds = {}
+    for cls in classes:
+        if cls.kind in kinds:
+            raise ValueError(f"duplicate backend kind {cls.kind!r}")
+        kinds[cls.kind] = cls
+    return kinds
+
+
+KINDS = _registry(Generic, TandemLLM, VLLM, SGLang, OpenAI, DeepSeek, Anthropic)
 
 
 def make(backend: dict, log=None) -> Adapter:

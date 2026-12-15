@@ -52,6 +52,8 @@ MODELS_PAGE = 1000
 class Anthropic(Adapter):
     kind = "anthropic"
     cloud = True
+    default_inject_usage = False
+    supports_harness = False
     translates = True
 
     def opts(self) -> dict:
