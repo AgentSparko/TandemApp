@@ -906,6 +906,7 @@ export interface DiscoveryRow {
     class: string;
     version: string | null;
     hw: string | null;
+    accelerator?: 'cpu' | 'gpu' | 'unified' | null;
     paired: boolean;
     owner: 'this' | 'other' | null;
     listen: string;

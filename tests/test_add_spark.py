@@ -153,6 +153,7 @@ if "TANDEM-PF %s" in command and st.get("facts") is not None:
 env = {k: v for k, v in os.environ.items()
        if k not in ("TANDEM_SSH_SECRET", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "PYTHONPATH")}
 env.update(HOME=st["home"], PATH=st["path"], TANDEM_NODE_MDNS="off", FAKE_BOX=os.environ["FAKE_BOX"],
+           TANDEM_DMI_DIR=os.path.join(st["home"], "dmi"),
            SSH_CONNECTION="127.0.0.1 50000 127.0.0.1 " + port, TANDEM_MACHINE_ID_FILE=st["machine"])
 sys.exit(subprocess.run(["sh", "-c", command], env=env, cwd=st["home"]).returncode)
 '''
@@ -249,6 +250,13 @@ class Box:
         self.home = os.path.join(self.dir, "home")
         for d in (self.bin, self.rbin, self.home):
             os.makedirs(d)
+        # The fake login and preflight must see the same hardware on every test host.
+        dmi = os.path.join(self.home, "dmi")
+        os.makedirs(dmi)
+        values = (facts or FACTS).get("dmi", "").split("|")
+        for field, value in zip(("sys_vendor", "product_name", "product_family"), values):
+            with open(os.path.join(dmi, field), "w") as f:
+                f.write(value + "\n")
         for where, name, text in ((self.bin, "ssh", FAKE_SSH), (self.bin, "ssh-keyscan",
                                                                  FAKE_KEYSCAN),
                                   (self.rbin, "python3", FAKE_PY),
@@ -257,6 +265,11 @@ class Box:
             with open(p, "w") as f:
                 f.write(text.replace("@PY@", sys.executable))
             os.chmod(p, 0o755)
+        # The simulated Linux host has a checksum tool even on macOS.
+        if not shutil.which("sha256sum", path="/usr/bin:/bin"):
+            tool = shutil.which("gsha256sum") or shutil.which("sha256sum")
+            if tool:
+                os.symlink(tool, os.path.join(self.rbin, "sha256sum"))
         self.pip = os.path.join(self.dir, "fake_pip.py")
         with open(self.pip, "w") as f:
             f.write(FAKE_PIP)

@@ -95,6 +95,25 @@
           "additionalProperties": false
         }
       ]
+    },
+    "requires": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "vision",
+          "graphs",
+          "speculation"
+        ]
+      }
+    },
+    "generations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "inspect_capabilities": {
+      "type": "boolean"
     }
   },
   "required": [

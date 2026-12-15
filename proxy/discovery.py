@@ -972,7 +972,8 @@ def mdns_sighting(svc: dict, run: int) -> dict:
         t = svc.get("txt") or {}
         s["name"] = svc.get("instance")
         s["node"] = {"id": t.get("id"), "class": t.get("class") or "spark",
-                     "accelerator": t.get("accelerator"),
+                     "accelerator": t.get("accelerator") if t.get("accelerator") in
+                     ("cpu", "gpu", "unified") else None,
                      "version": t.get("ver") or None, "hw": t.get("hw") or None,
                      "paired": t.get("paired") == "1", "owner": t.get("owner") or None,
                      "listen": t.get("listen") or "loopback",

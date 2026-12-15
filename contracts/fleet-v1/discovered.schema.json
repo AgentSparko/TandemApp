@@ -118,6 +118,14 @@
             },
             "virtual": {
               "type": "boolean"
+            },
+            "accelerator": {
+              "enum": [
+                "cpu",
+                "gpu",
+                "unified",
+                null
+              ]
             }
           },
           "required": [

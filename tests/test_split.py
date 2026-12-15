@@ -366,6 +366,7 @@ class SNode:
                    "--engine-api", engine_api, "--estimate", estimate])
         self.agent = tna.agent_on(tna.machine(serial), engines=[self.engine],
                                   address="127.0.0.1", virtual=name, addrs=addrs, buf=self.buf)
+        self.agent.weights.free = lambda: 64 << 30
         self.run = tna.Running(self.agent)
         self.url = self.run.url
         self.srv = None
@@ -424,6 +425,8 @@ def test_placement_api():
     try:
         g, r1, r2 = fx.ids["Gold"], fx.ids["R-1"], fx.ids["R-2"]
         for n in fx.nodes.values():
+            # Plan a 16 GiB cache on the fake host regardless of the runner's free space.
+            n.agent.weights.free = lambda: 64 << 30
             n.srv.fake.estimate, n.srv.fake.split = dict(EST), copy.deepcopy(BLOCK)
             n.srv.fake.health = {"engine_api": "1.2"}
         for src in [s for _, s in fx.f.sources()]:

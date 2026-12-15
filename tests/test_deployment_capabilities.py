@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from proxy import capabilities, nodesource, placement
+from tools import contract_check
 from scriptmode import run
 
 
@@ -40,6 +41,11 @@ def test_plan_and_refresh():
     with patch.object(planner, "_estimate", return_value=(est, None, "engine")), \
             patch.object(planner, "_split", return_value={}):
         a, b, old = planner.plan(body, time.time())["nodes"]
+        root = str(Path(__file__).resolve().parents[1] / "contracts/fleet-v1")
+        schema = contract_check.load("placement", root)["properties"]["nodes"]["items"]
+        for node in (a, b, old):
+            assert not contract_check.validate(node, schema, root=root)
+        assert not contract_check.validate(body, contract_check.load("placement-request", root), root=root)
         assert a["fits"] and a["capabilities"]["features"]["vision"]
         assert not b["fits"] and b["reason"] == "vision unavailable"
         assert not old["fits"] and old["capabilities"]["features"]["vision"] is None

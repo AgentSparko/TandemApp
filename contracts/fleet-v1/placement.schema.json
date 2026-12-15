@@ -112,6 +112,68 @@
               ],
               "additionalProperties": false
             }
+          },
+          "capability_reason": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "object",
+            "required": [
+              "generation",
+              "backend",
+              "pool",
+              "features"
+            ],
+            "properties": {
+              "generation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "backend": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pool": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "features": {
+                "type": "object",
+                "required": [
+                  "vision",
+                  "graphs",
+                  "speculation"
+                ],
+                "properties": {
+                  "vision": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "graphs": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "speculation": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": [
