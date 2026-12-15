@@ -14,7 +14,7 @@ import { MockFleet } from '../mock/fleet.ts';
 import { createMockMiddleware } from '../mock/server.ts';
 import { bound, writeOf } from '../mock/setup-relay.ts';
 import type { FleetDeployment, Placement, PlacementNode, SetupConfirm, WeightsCopyJob, WeightsMatrix } from '../src/api/fleet.ts';
-import { basisWord, copyWords, countWords, depActions, depCounts, linkWords, managedWords, MEMBER_WORD, membersFor, memberTone, newDeployment, phaseWords, pickType, placeBar, scoped, setSimpleMode, shortId, simpleMode, sizeWords, SPLIT_MOVE, SPLIT_NO_PLAN, stageBar, tileFigures, weightsCell } from '../src/lib/models.ts';
+import { basisWord, capabilityWords, copyWords, countWords, depActions, depCounts, linkWords, managedWords, MEMBER_WORD, membersFor, memberTone, newDeployment, phaseWords, pickType, placeBar, scoped, setSimpleMode, shortId, simpleMode, sizeWords, SPLIT_MOVE, SPLIT_NO_PLAN, stageBar, tileFigures, weightsCell } from '../src/lib/models.ts';
 import { isCancelled, setConfirmer, setSetupNode, setupApi, setupBase } from '../src/setup/api.ts';
 
 const FDIR = join(__dirname, '..', '..', 'contracts', 'fleet-v1');
@@ -111,6 +111,19 @@ describe('Serve a model: the placement plan', () => {
     ],
     ...o,
   });
+  it('distinguishes an old engine, a missing profile and disabled features', () => {
+    expect(capabilityWords(node({}))).toBe('');
+    const caps = { generation: 'load-1', backend: 'cpu', pool: 'host',
+      features: { vision: false, speculation: null, graphs: true } };
+    expect(capabilityWords(node({ capabilities: { ...caps, generation: null } })))
+      .toBe('Loaded profile capabilities unknown');
+    const words = 'cpu · host · vision off · speculation unknown · graphs on';
+    expect(capabilityWords(node({ capabilities: caps, reason: 'vision unavailable',
+      capability_reason: 'vision unavailable' }))).toBe(words);
+    expect(capabilityWords(node({ capabilities: caps, reason: 'insufficient memory',
+      capability_reason: 'vision unavailable' }))).toBe(words + ' · vision unavailable');
+  });
+
   it('an idle Spark: the OS and the new parts against its budget', () => {
     const b = placeBar(node({}))!;
     expect(b.segs.map((s) => [s.id, s.kind])).toEqual([

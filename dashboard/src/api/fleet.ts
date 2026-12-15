@@ -481,6 +481,7 @@ export interface PlacementRequest {
   split?: boolean | Record<string, unknown>;
 }
 export interface PlacementNode {
+  capability_reason?: string;
   capabilities?: {
     features: Record<'vision' | 'speculation' | 'graphs', boolean | null>;
     generation: string | null;

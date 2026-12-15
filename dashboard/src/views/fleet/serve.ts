@@ -18,7 +18,7 @@ import { fleet, type DeploymentJob, type DeploymentType, type FleetDeployment, t
 import type { SetupModel, SetupModelsList } from '../../api/types';
 import { refreshContext, registerContext, type ContextContent } from '../../lib/context';
 import { onFleet, refreshFleet, sparksOnly, type FleetState } from '../../lib/fleet-state';
-import { membersFor, newDeployment, pickType, placeBar, setSimpleMode, simpleMode, SOURCE_WORD, TYPE_HELP, TYPE_WORD } from '../../lib/models';
+import { capabilityWords, membersFor, newDeployment, pickType, placeBar, setSimpleMode, simpleMode, SOURCE_WORD, TYPE_HELP, TYPE_WORD } from '../../lib/models';
 import { onRoute, parseHash, setParams } from '../../lib/router';
 import { LightElement } from '../../ui/base';
 import { nodeChip } from '../../ui/node-chip';
@@ -293,19 +293,16 @@ export class QseServe extends LightElement {
 
   private bar(n: PlacementNode): TemplateResult {
     const b = placeBar(n);
-    if (!b) return html`<span class="small ${n.reason ? 'err-ink' : 'muted'}">${n.reason ?? 'no estimate'}</span>`;
+    const words = capabilityWords(n);
+    const facts = words ? html`<span class="xs muted" data-capabilities>${words}</span>` : nothing;
+    if (!b) return html`<span class="small ${n.reason ? 'err-ink' : 'muted'}">${n.reason ?? 'no estimate'}</span>${facts}`;
     const tip = b.segs.map((s) => `${s.label} ${s.gib.toFixed(1)} GiB`).join(' · ');
     return html`<span class="pbar ${b.over ? 'is-over' : ''}" role="img" aria-label=${`${n.alias}: ${tip}`} title=${tip}>
         ${b.segs.map((s) => html`<i class="pb-${s.kind} pb-${s.id}" style="width:${(s.f * 100).toFixed(2)}%"></i>`)}
         ${b.budgetAt != null ? html`<span class="pb-budget" style="left:${(b.budgetAt * 100).toFixed(2)}%"></span>` : nothing}
       </span>
       <span class="xs ${b.over ? 'err-ink' : 'muted'} num">${b.text}</span>
-      ${n.capabilities ? html`<span class="xs muted" data-capabilities>
-        ${n.capabilities.generation ? [n.capabilities.backend, n.capabilities.pool,
-          ...Object.entries(n.capabilities.features).map(([name, value]) =>
-            `${name} ${value == null ? 'unknown' : value ? 'on' : 'off'}`)].filter(Boolean).join(' · ')
-          : 'Loaded profile capabilities unknown'}
-      </span>` : nothing}
+      ${facts}
       ${n.reason ? html`<span class="small err-ink" data-reason>✕ ${n.reason}</span>` : nothing}`;
   }
 

@@ -141,6 +141,16 @@ export interface PlaceBar {
 
 const r1 = (v: number) => (Math.round(v * 10) / 10).toFixed(1);
 
+/** Keep a placement refusal visible when the memory estimate has a reason of its own. */
+export function capabilityWords(n: PlacementNode): string {
+  const c = n.capabilities;
+  const detail = c?.generation
+    ? [c.backend, c.pool, ...Object.entries(c.features).map(([name, value]) =>
+      `${name} ${value == null ? 'unknown' : value ? 'on' : 'off'}`)].filter(Boolean).join(' · ')
+    : c ? 'Loaded profile capabilities unknown' : '';
+  return [detail, n.capability_reason !== n.reason ? n.capability_reason : null].filter(Boolean).join(' · ');
+}
+
 /** A node's memory bar from its plan: on a node that serves something, what runs now (its budget
  *  less what is free) and the new engine's own parts beside it; on an idle one the OS and the new
  *  engine's parts; the budget marked. A node without an estimate has no bar, only its reason. */
