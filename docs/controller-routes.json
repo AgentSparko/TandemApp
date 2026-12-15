@@ -225,6 +225,12 @@
       "what": "the model's own memory under a session's address"
     },
     {
+      "prefix": "/v1/capabilities",
+      "owner": "engine",
+      "match": "exact",
+      "what": "effective features, limits and headroom for this load generation"
+    },
+    {
       "prefix": "/v1/tokenize",
       "owner": "engine",
       "match": "exact",

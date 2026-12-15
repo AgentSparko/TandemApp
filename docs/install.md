@@ -143,6 +143,7 @@ controller takes it from loopback only, and a proxy there connects from loopback
 | `/v1/engine` and below | an engine | never | the engine-only screens: deciders, narrator, shadow, disk tier, residency, pairing |
 | `/v1/setup` and below | an engine | never | an engine's Setup Guide; through TandemApp: /v1/fleet/nodes/<id>/setup |
 | `/v1/memory` and below | an engine | never | the model's own memory under a session's address |
+| `/v1/capabilities` | an engine | never | the current model's features, limits and free capacity |
 | `/v1/tokenize` | an engine | never | the engine's tokenizer |
 | `/v1/systemone` | an engine | never | the engine's decision wire |
 | `/v1/replica` and below | an engine | never | a replica's identity |

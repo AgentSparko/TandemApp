@@ -144,6 +144,19 @@ class EngineProbe:
         status, body = self.fetch(self.root + path, self.key, TIMEOUT_S)
         return body if status == 200 else None
 
+    def capabilities(self):
+        """One load generation per request. Never reuse capacity across a reload."""
+        if self.kind != "tandemllm":
+            return None
+        try:
+            raw = self._get("/v1/capabilities")
+            doc = json.loads(raw) if raw else None
+        except (ValueError, OSError, TypeError, RecursionError):
+            return None
+        if not isinstance(doc, dict) or doc.get("version") != "1.0":
+            return None
+        return doc
+
     def points(self, now: float, watched: bool = True) -> list[tuple[float, dict]]:
         """[(t, {tps, req, ttft})]: the engine's figures since the last read, each at its own
         time (None where it gives none). A TandemLLM engine: its one-a-second samples, read at

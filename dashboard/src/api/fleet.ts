@@ -470,6 +470,9 @@ export interface DeploymentPlan {
  *  Split's front node, then its tail's (without it every node is planned); `split` asks for a
  *  Split's plan (true: every default) */
 export interface PlacementRequest {
+  requires?: ('vision' | 'speculation' | 'graphs')[];
+  generations?: Record<string, string>;
+  inspect_capabilities?: boolean;
   model: string;
   pack: string;
   ctx: number;
@@ -478,6 +481,12 @@ export interface PlacementRequest {
   split?: boolean | Record<string, unknown>;
 }
 export interface PlacementNode {
+  capabilities?: {
+    features: Record<'vision' | 'speculation' | 'graphs', boolean | null>;
+    generation: string | null;
+    backend: string | null;
+    pool: string | null;
+  };
   node: string;
   alias: string;
   status: string;

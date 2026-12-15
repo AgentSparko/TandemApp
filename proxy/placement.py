@@ -51,7 +51,7 @@ import math
 import threading
 import time
 
-from proxy import fleetsetup, nodesource, splitplan
+from proxy import capabilities, fleetsetup, nodesource, splitplan
 
 CONTRACT = "1.0"
 FABRIC_TTL_S = 60.0
@@ -229,7 +229,8 @@ class Planner:
         if not isinstance(body, dict):
             raise PlanError(400, "bad_request", "the body is {model, pack, ctx, slots?, nodes?, "
                                                 "split?}")
-        extra = [k for k in body if k not in ("model", "pack", "ctx", "slots", "nodes", "split")]
+        extra = [k for k in body if k not in ("model", "pack", "ctx", "slots", "nodes", "split",
+                                               "requires", "generations", "inspect_capabilities")]
         if extra:
             raise PlanError(400, "bad_request", f"placement: unknown field {extra[0]!r}")
         model, pack, ctx = body.get("model"), body.get("pack"), body.get("ctx")
@@ -260,7 +261,27 @@ class Planner:
         busy = {m for d in f.deployments() if d["status"] in ("serving", "degraded", "starting")
                 for m in d["members"]}
         sel = {"model": model, "profile": pack, "window": ctx, "slots": slots}
+        if type(body.get("inspect_capabilities", False)) is not bool:
+            raise PlanError(400, "bad_request", "inspect_capabilities must be boolean")
+        required = body.get("requires", [])
+        if not isinstance(required, list) or any(k not in capabilities.FEATURES for k in required):
+            raise PlanError(400, "bad_request", "requires must list vision, speculation or graphs")
+        expected = body.get("generations", {})
+        if not isinstance(expected, dict) or any(not isinstance(v, str) for v in expected.values()):
+            raise PlanError(400, "bad_request", "generations must map nodes to load generations")
+        if set(expected) - set(order):
+            raise PlanError(400, "bad_request", "generation specified for an unselected node")
         nodes = [self._node(*srcs[n], sel, busy) for n in order]
+        if required or expected or body.get("inspect_capabilities") is True:
+            for node in nodes:
+                nid = node["node"]
+                if node["status"] == "off":
+                    continue
+                facts, reason = capabilities.resolve(srcs[nid][1], sel, required, time.time(), expected.get(nid))
+                node["capabilities"] = facts
+                if reason and (required or nid in expected):
+                    node["capability_reason"] = reason
+                    node.update(fits=False, reason=node["reason"] or reason)
         types = [self._single(nodes, "single"), self._replicas(nodes),
                  self._single(nodes, "role"),
                  self._split(nodes, srcs, want is not None, sel, ask, opts, asked, busy)]
@@ -383,7 +404,7 @@ class Planner:
         plans, reason = [], None
         for a, b in pairs:
             fa, ta = got[a["node"]], got[b["node"]]
-            why = fa["why"] or ta["why"]
+            why = a.get("capability_reason") or b.get("capability_reason") or fa["why"] or ta["why"]
             if why is None and release(a["version"]) != release(b["version"]):
                 why = (f"{a['alias']} runs {release(a['version']) or '?'}, {b['alias']} "
                        f"{release(b['version']) or '?'}: a Split's stages run one release")

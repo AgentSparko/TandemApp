@@ -873,8 +873,8 @@ def test_additive_1_9():
     def ok(doc, schema):
         return not contract_check.validate(doc, schema, root=CONTRACT)
     health = contract_check.load("health", CONTRACT)
-    old, doc = _ex("compat/1.8/routes.json"), _routes()
-    assert (old["version"], doc["version"]) == ("1.8", "1.9") == ("1.8", engineapi.SPEAKS)
+    old, doc = _ex("compat/1.8/routes.json"), _ex("compat/1.9/routes.json")
+    assert (old["version"], doc["version"]) == ("1.8", "1.9")
     new = [r for r in doc["routes"] if r not in old["routes"]]
     assert [r for r in doc["routes"] if r in old["routes"]] == old["routes"], "every 1.8 route"
     assert sorted((r["method"], r["path"], r["group"], r["since"]) for r in new) == [
@@ -897,6 +897,15 @@ def test_additive_1_9():
     for said in ("1.0", "1.8", "1.9"):
         assert engineapi.read(dict(ex, engine_api=said))["ok"], said
     return f"{len(doc['routes'])} routes, 8 new in group 9, SPEAKS {engineapi.SPEAKS}"
+
+
+def test_additive_1_10():
+    old, doc = _ex("compat/1.9/routes.json"), _routes()
+    assert doc["version"] == engineapi.SPEAKS == "1.10"
+    assert doc["routes"][:-1] == old["routes"]
+    assert doc["routes"][-1]["path"] == "/v1/capabilities"
+    assert engineapi.read({"engine_api": "1.9"})["ok"]
+    assert engineapi.read({"engine_api": "1.10"})["ok"]
 
 
 if __name__ == "__main__":

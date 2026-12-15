@@ -972,6 +972,7 @@ def mdns_sighting(svc: dict, run: int) -> dict:
         t = svc.get("txt") or {}
         s["name"] = svc.get("instance")
         s["node"] = {"id": t.get("id"), "class": t.get("class") or "spark",
+                     "accelerator": t.get("accelerator"),
                      "version": t.get("ver") or None, "hw": t.get("hw") or None,
                      "paired": t.get("paired") == "1", "owner": t.get("owner") or None,
                      "listen": t.get("listen") or "loopback",
@@ -1139,7 +1140,8 @@ def build_row(members: list[dict], own_fp: str | None, fleet_nodes: list) -> dic
         connect = [] if fleet else ["code", "ssh"]
     elif node is not None:
         kind = "host"
-        title = "Linux host, not a Spark"
+        title = {"gpu": "Linux GPU host", "cpu": "Linux CPU host",
+                 "unified": "Unified memory host"}.get(node.get("accelerator"), "Linux host")
         detail = f"TandemLLM {node['version'] or '?'} on {node['hw'] or 'another machine'}"
     elif fleet or (installed and hw is not None and hw["spark"]):
         # paired, or an SSH login found TandemNode there; its version comes with its TXT

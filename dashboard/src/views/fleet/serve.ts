@@ -172,7 +172,8 @@ export class QseServe extends LightElement {
     try {
       // every Spark's row from the plan of all; the types from the plan of the Sparks picked
       // split: true asks the planner for a Split's plan too (the cut, both stages, the link)
-      const body = { model, pack, ctx: this.num('ctx', 32768), slots: this.num('slots', 1), split: true };
+      const body = { model, pack, ctx: this.num('ctx', 32768), slots: this.num('slots', 1),
+        split: true, inspect_capabilities: true };
       const [p, mine] = await Promise.all([fleet.placement(body), this.picked.length ? fleet.placement({ ...body, nodes: this.picked }) : Promise.resolve(null)]);
       if (s !== this.seq) return;
       this.plan = p;
@@ -299,6 +300,12 @@ export class QseServe extends LightElement {
         ${b.budgetAt != null ? html`<span class="pb-budget" style="left:${(b.budgetAt * 100).toFixed(2)}%"></span>` : nothing}
       </span>
       <span class="xs ${b.over ? 'err-ink' : 'muted'} num">${b.text}</span>
+      ${n.capabilities ? html`<span class="xs muted" data-capabilities>
+        ${n.capabilities.generation ? [n.capabilities.backend, n.capabilities.pool,
+          ...Object.entries(n.capabilities.features).map(([name, value]) =>
+            `${name} ${value == null ? 'unknown' : value ? 'on' : 'off'}`)].filter(Boolean).join(' · ')
+          : 'Loaded profile capabilities unknown'}
+      </span>` : nothing}
       ${n.reason ? html`<span class="small err-ink" data-reason>✕ ${n.reason}</span>` : nothing}`;
   }
 

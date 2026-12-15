@@ -161,15 +161,18 @@ def checks(f: dict, fleet_version: str, now: float, *, install: bool = True,
     if not linux:
         out.append(row("os", "OS", "fail", f"{os_name} · {arch}", "TandemNode runs on Linux: "
                        "DGX OS on a DGX Spark or another GB10 box"))
-    elif f.get("dgx") or (ubuntu and arch == "aarch64"):
+    elif f.get("dgx") or (ubuntu and arch in ("aarch64", "x86_64")):
         out.append(row("os", "OS", "ok", f"{os_name} · {arch}"))
     else:
-        out.append(row("os", "OS", "warn", f"{os_name} · {arch}", "Not DGX OS: TandemLLM is "
-                       "built for DGX OS (Ubuntu 24.04, aarch64); this box is best effort"))
+        out.append(row("os", "OS", "warn", f"{os_name} · {arch}",
+                       "Verify this Linux distribution and architecture against the selected runtime."))
     out.append(row("kernel", "Kernel", "ok" if f.get("kernel") else "warn",
                    f.get("kernel") or "not read", "" if f.get("kernel") else
                    "uname -r said nothing"))
     drv = f.get("driver_smi") or f.get("driver")
+    # Discovery is independent of the CUDA requirements of the install package.
+    accelerator = f.get("gpu") or ("NVIDIA GPU" if drv else "No NVIDIA device reported")
+    out.append(row("accelerator", "Detected hardware", "ok", accelerator))
     if drv:
         out.append(row("driver", "NVIDIA driver", "ok", drv + (f" · {f['gpu']}" if f.get("gpu")
                                                                else "")))

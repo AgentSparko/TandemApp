@@ -66,7 +66,7 @@ import time
 
 from proxy import engineapi
 
-RELAY = ("/health", "/v1/models", "/v1/dashboard/live", "/v1/dashboard/system",
+RELAY = ("/health", "/v1/models", "/v1/capabilities", "/v1/dashboard/live", "/v1/dashboard/system",
          "/v1/dashboard/logs", "/metrics", "/v1/replica/identity")
 HEALTH_TIMEOUT_S = 2.0
 STOP_GRACE_S = 30.0
