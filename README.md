@@ -46,16 +46,31 @@ TandemApp runs no model itself. The engine is a separate project,
 OpenAI-compatible server, over HTTP. The engine API it expects is
 [contracts/engine-api-v1](contracts/engine-api-v1/README.md).
 
+## NemoChonk-Nano-95B-A7B setup cards (v0.18.0 + TandemEngine v0.23.0)
+
+`v0.18.0` adds Setup Guide cards, placement planning, and `bracket_args` tool-call parsing for
+Mistral's NemoChonk-Nano-95B-A7B across three public EXL3 packs in
+[one Hugging Face collection](https://huggingface.co/collections/0xBakeer/nemochonk-nano-95b-a7b-exl3-for-tandemllm-6b255072b7c63ab4a5b0a106),
+measured on one NVIDIA DGX Spark (131,072 window, 8 lanes, vision on, thinking on, `T=1.0`):
+
+| profile | Hugging Face pack | GPU load / 64k peak | decode x1 / x4 / x8 (tok/s) | prefill 8k / 32k / 64k | mean KL |
+|-|-|-|-|-|-|
+| `nemochonk-exl3-hybrid-3.14` (default) | [`0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-Hybrid-3.14`](https://huggingface.co/0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-Hybrid-3.14) | 42.7 / 47.9 GB | 72.3 (80.2 code) / 151.5 (160.5 greedy) / 208.4 (247.9 steady) | 2,950 / 2,995 / 2,926 | 0.0437 |
+| `nemochonk-exl3-3.0` (max speed) | [`0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-3.0`](https://huggingface.co/0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-3.0) | 41.1 / 46.3 GB | 74.9 (81.4 greedy) / 159.3 (163.2 greedy) / 214.1 | 2,982 / 3,028 / 2,971 | 0.0489 |
+| `nemochonk-exl3-h2-mxfp4` (quality) | [`0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-H2-MXFP4`](https://huggingface.co/0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-H2-MXFP4) | ~54.0 GB | 70.8 (78.9 code) / 142.2 (147.7 greedy) / 180.6 (226.1 steady) | 3,431 / 3,447 / 3,376 | 0.0182 |
+
+![NemoChonk-Nano-95B-A7B 3 EXL3 quant tiers overview](docs/media/nemochonk-v0230-benchmarks.png)
+
 ## Install
 
 From a release: the archive carries the built page, so the host needs Python alone.
 
-    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.17.0/tandemapp-0.17.0.tar.gz
-    tar -xzf tandemapp-0.17.0.tar.gz && bash tandemapp-0.17.0/packaging/install.sh
+    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.18.0/tandemapp-0.18.0.tar.gz
+    tar -xzf tandemapp-0.18.0.tar.gz && bash tandemapp-0.18.0/packaging/install.sh
 
 A release also has the wheel the engine loads as its extension for the chat mode
-(`tandemapp-0.17.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
-page alone (`tandemapp-dashboard-0.17.0.tar.gz`) and the Helm chart (`tandemapp-0.17.0.tgz`).
+(`tandemapp-0.18.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
+page alone (`tandemapp-dashboard-0.18.0.tar.gz`) and the Helm chart (`tandemapp-0.18.0.tgz`).
 
 From a checkout:
 

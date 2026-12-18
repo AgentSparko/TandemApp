@@ -2,6 +2,15 @@
 
 Releases of TandemApp: the dashboard, the controller (`tandem-app`), Chat (chatd), the conductor and TandemNode. Up to TandemLLM 0.15.4 TandemApp shipped inside the engine's releases; 0.16.0 is its first release of its own, and its first section below is TandemApp's part of the engine's Unreleased section, taken over when the docs were split (ENG-413). Older releases are in the engine's [CHANGELOG.md](https://github.com/TandemLLM/TandemEngine/blob/main/CHANGELOG.md).
 
+## 0.18.0, 2026-12-18
+
+### NemoChonk-Nano-95B-A7B cards and `engine-api 1.10`
+
+- NemoChonk-Nano-95B-A7B Setup Guide model cards (`dashboard/mock/setup/nemochonk-nano-95b-a7b.json`, `dashboard/mock/setup.ts`, `dashboard/mock/deploy.ts`, `dashboard/tests/setup-integration.test.ts`): registers the NemoChonk-Nano-95B-A7B tile paired with TandemEngine `v0.23.0` across all three public EXL3 packs (`nemochonk-exl3-hybrid-3.14` default standalone `45.94 GB` / `42.7 GB` GPU, `nemochonk-exl3-3.0` max-speed standalone `44.33 GB` / `41.1 GB` GPU, and `nemochonk-exl3-h2-mxfp4` `3.27 GB` quality overlay over native MXFP4), 8-lane 1,048,576-token (1M) paged-KV memory estimate at 4,224 bytes per token, and 95B placement planner entry.
+- `bracket_args` tool-call parser (`tandemapp/toolformats/bracket_args.py`, `tests/test_bracket_args_toolformat.py`, `contracts/engine-api-v1/toolcalls/bracket_args.json`, `contracts/engine-api-v1/toolcalls/check.py`): adds batch and streaming `[TOOL_CALLS]{fn}([CALL_ID]{id})?[ARGS]{json}` parsing and contract fixtures for NemoChonk-Nano-95B-A7B.
+- Long-cycle tool and thought loop escape (`tandemapp/conductor/loopescape.py`, `tandemapp/conductor/monitor/toolcheck.py`, `tandemapp/conductor/migrations.py`, `tests/test_loopescape_cycles.py`): extends tool-cycle detection from cycles of length 2..3 up to length 16, adds cross-turn near-verbatim reasoning/response loop escape, and enables `loop_escape` on the `tools` profile.
+- Shared backend descriptors and deployment capabilities (`ENG-674`, `ENG-675`, `ENG-678`, `proxy/capabilities.py`, `proxy/placement.py`, `proxy/adapters/`, `contracts/engine-api-v1` `1.10`, `dashboard/src/views/fleet/serve.ts`): derives backend defaults from the adapter registry, routes OCR requests through the controller, uses deployment capabilities for fleet placement while keeping placement reasons visible beside memory estimates, and pins `contracts/engine-api-v1` to TandemEngine `0.23.0`.
+
 ## 0.17.0, 2026-12-13
 
 ### OCR proxy, metrics, and Multi-Model OCR dashboard
