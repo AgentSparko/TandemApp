@@ -135,7 +135,7 @@ describe('the second model (OPS-97)', () => {
     const ms = new MockSetup();
     const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean; best_speed: unknown }[];
     expect(tiles.map((t) => [t.id, t.recommended])).toEqual([['qwen3.8-27b', true], ['qwen3.8-flash-next', false], ['lfm2.5-24b-a2b', false],
-      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false], ['nemochonk-nano-95b-a7b', false]]);
+      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false], ['nemochonk-nano-95b-a7b', false], ['muse-glimmer-1.5-30b', false]]);
     // its measured row (3.05, the served speculation): the fastest greedy-512 cell, with its pack
     expect(tiles[1].best_speed).toEqual({ tok_s: 82.69, task: 'code', profile: 'flashnext-3.05' });
     const fn = (await call(ms, 'GET', '/v1/setup/models/qwen3.8-flash-next')).body as SetupModel;
@@ -280,6 +280,23 @@ describe('NemoChonk-Nano-95B-A7B tile', () => {
     expect(est.fits).toBe(true);
     expect(est.kv_bytes_per_token).toBe(4_224);
     expect((await call(ms, 'GET', '/v1/setup/models/nemochonk-nano-95b-a7b/current')).body.selection).toEqual({ model: 'nemochonk-nano-95b-a7b' });
+  });
+});
+describe('Muse-Glimmer-1.5-30B tile', () => {
+  it('the mock lists Muse-Glimmer-1.5-30B with NVFP4 profile, DFlash-2 assistant asset, and 8-lane 256k estimate', async () => {
+    const ms = new MockSetup();
+    const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean }[];
+    expect(tiles[10]).toMatchObject({ id: 'muse-glimmer-1.5-30b', recommended: false });
+    const m = (await call(ms, 'GET', '/v1/setup/models/muse-glimmer-1.5-30b')).body as SetupModel;
+    expect(m.profiles.map((p) => p.id)).toEqual(['muse-glimmer-1.5-30b-nvfp4']);
+    expect(m.profiles.find((p) => p.recommended)?.id).toBe('muse-glimmer-1.5-30b-nvfp4');
+    expect(m.profiles[0].hf_repo).toBe('meta-models/Muse-Glimmer-1.5-30B-NVFP4');
+    expect(m.profiles[0].assets_required).toEqual(['muse-glimmer-1.5-30b-nvfp4-assistant']);
+    expect(m.assets.some((a) => a.id === 'muse-glimmer-1.5-30b-nvfp4-assistant' && a.hf_repo === 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant')).toBe(true);
+    const est = (await call(ms, 'POST', '/v1/setup/estimate', { selection: { ...defaults(m), model: m.id } })).body;
+    expect(est.fits).toBe(true);
+    expect(est.kv_bytes_per_token).toBe(13_312);
+    expect((await call(ms, 'GET', '/v1/setup/models/muse-glimmer-1.5-30b/current')).body.selection).toEqual({ model: 'muse-glimmer-1.5-30b' });
   });
 });
 describe('the mock answers as the server does', () => {
