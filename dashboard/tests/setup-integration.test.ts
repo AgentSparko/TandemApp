@@ -135,7 +135,7 @@ describe('the second model (OPS-97)', () => {
     const ms = new MockSetup();
     const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean; best_speed: unknown }[];
     expect(tiles.map((t) => [t.id, t.recommended])).toEqual([['qwen3.8-27b', true], ['qwen3.8-flash-next', false], ['lfm2.5-24b-a2b', false],
-      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false]]);
+      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false], ['nemochonk-nano-95b-a7b', false]]);
     // its measured row (3.05, the served speculation): the fastest greedy-512 cell, with its pack
     expect(tiles[1].best_speed).toEqual({ tok_s: 82.69, task: 'code', profile: 'flashnext-3.05' });
     const fn = (await call(ms, 'GET', '/v1/setup/models/qwen3.8-flash-next')).body as SetupModel;
@@ -260,6 +260,26 @@ describe('HC-Cascade v4.0 Qwen4-35B-A3B tile', () => {
     expect(est.fits).toBe(true);
     expect(est.kv_bytes_per_token).toBe(25_600);
     expect((await call(ms, 'GET', '/v1/setup/models/hc-cascade-qwen4-35b-a3b/current')).body.selection).toEqual({ model: 'hc-cascade-qwen4-35b-a3b' });
+  });
+});
+describe('NemoChonk-Nano-95B-A7B tile', () => {
+  it('the mock lists NemoChonk-Nano-95B-A7B with three EXL3 profiles, standalone Hybrid 3.14 default, H2+MXFP4 overlay asset, and 8-lane 1M estimate', async () => {
+    const ms = new MockSetup();
+    const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean }[];
+    expect(tiles[9]).toMatchObject({ id: 'nemochonk-nano-95b-a7b', recommended: false });
+    const m = (await call(ms, 'GET', '/v1/setup/models/nemochonk-nano-95b-a7b')).body as SetupModel;
+    expect(m.profiles.map((p) => p.id)).toEqual(['nemochonk-exl3-hybrid-3.14', 'nemochonk-exl3-3.0', 'nemochonk-exl3-h2-mxfp4']);
+    expect(m.profiles.find((p) => p.recommended)?.id).toBe('nemochonk-exl3-hybrid-3.14');
+    expect(m.profiles[0].hf_repo).toBe('0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-Hybrid-3.14');
+    expect(m.profiles[0].assets_required).toEqual([]);
+    expect(m.profiles[1].hf_repo).toBe('0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-3.0');
+    expect(m.profiles[2].assets_required).toEqual(['nemochonk-exl3-h2-overlay']);
+    expect(m.assets.some((a) => a.id === 'nemochonk-exl3-h2-overlay' && a.hf_repo === '0xBakeer/TandemLLM-NemoChonk-Nano-95B-A7B-EXL3-H2-MXFP4')).toBe(true);
+    expect(m.profiles.every((p) => p.max_window === 1_048_576)).toBe(true);
+    const est = (await call(ms, 'POST', '/v1/setup/estimate', { selection: { ...defaults(m), model: m.id } })).body;
+    expect(est.fits).toBe(true);
+    expect(est.kv_bytes_per_token).toBe(4_224);
+    expect((await call(ms, 'GET', '/v1/setup/models/nemochonk-nano-95b-a7b/current')).body.selection).toEqual({ model: 'nemochonk-nano-95b-a7b' });
   });
 });
 describe('the mock answers as the server does', () => {
