@@ -13,8 +13,12 @@
  "icon": null,
  "links": [
   {
-   "label": "Collection",
+   "label": "Meta collection",
    "url": "https://huggingface.co/collections/meta-models/muse-glimmer-15"
+  },
+  {
+   "label": "TandemLLM EXL3-SC collection",
+   "url": "https://huggingface.co/collections/0xBakeer/muse-glimmer-15-30b-exl3-sc-for-tandemllm-6b267bceebf8f90a44b796b8"
   },
   {
    "label": "Official NVFP4 checkpoint",
@@ -163,6 +167,7 @@
    "weights_gib": 14.76,
    "drafters_gib": 1.87,
    "hf_repo": "0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-3.25-H5",
+   "hf_revision": "654a5e65669322ce53e13189caab371779cc9671",
    "hf_private": false,
    "made_by": {
     "kind": "ours",
@@ -195,6 +200,7 @@
    "weights_gib": 17.1,
    "drafters_gib": 1.87,
    "hf_repo": "0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-4.00-H6",
+   "hf_revision": "76e973ecbd375a40e4f5fb72fc138c2f1fa0cb5b",
    "hf_private": false,
    "made_by": {
     "kind": "ours",

@@ -2,6 +2,14 @@
 
 Releases of TandemApp: the dashboard, the controller (`tandem-app`), Chat (chatd), the conductor and TandemNode. Up to TandemLLM 0.15.4 TandemApp shipped inside the engine's releases; 0.16.0 is its first release of its own, and its first section below is TandemApp's part of the engine's Unreleased section, taken over when the docs were split (ENG-413). Older releases are in the engine's [CHANGELOG.md](https://github.com/TandemLLM/TandemEngine/blob/main/CHANGELOG.md).
 
+## 0.19.0, 2026-12-19
+
+### Muse-Glimmer-1.5-30B cards and chat composer redesign
+
+- Muse-Glimmer-1.5-30B Setup Guide model cards (`dashboard/mock/setup/muse-glimmer-1.5-30b.json`, `dashboard/mock/setup.ts`, `dashboard/mock/deploy.ts`, `dashboard/tests/setup-integration.test.ts`): registers the Muse-Glimmer-1.5-30B tile paired with TandemEngine `v0.24.0` across three public profiles (`muse-glimmer-1.5-30b-nvfp4` official vendor baseline `17.43 GB` with `91/100` 69-scenario `tool_eval`, `muse-glimmer-1.5-30b-exl3-3.25-h5` fastest standalone EXL3-SC `17.61 GB` / `11.08 GB` decode weights, and `muse-glimmer-1.5-30b-exl3-4.00-h6` high-fidelity standalone EXL3-SC `20.14 GB` / `KL 0.0212` / `94.82 %` Top-1), automatic `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` (`1.87 GB`) DFlash-2 asset, 8-lane `1,048,576`-token (1M) default paged-KV window estimate at `13,312` bytes per token, and 30B placement planner entry.
+- `atem_xml` tool-call parser (`tandemapp/toolformats/atem_xml.py`, `tests/test_atem_xml_toolformat.py`, `contracts/engine-api-v1/toolcalls/atem_xml.json`, `contracts/engine-api-v1/toolcalls/check.py`): adds batch and streaming ATEM XML tool-call parsing and contract fixtures pinned to TandemEngine `0.24.0` (`contracts/engine-api-v1/PIN`).
+- Chat composer height reset and control dock redesign (`dashboard/src/chat/composer.ts`, `dashboard/src/styles/chat.css`, `dashboard/tests/chat-composer-resize.test.ts`): syncs `#ch-input` height in `updated()` and via `ResizeObserver` so clearing, sending, running slash commands, restoring failed sends, or switching drafts resets inline height immediately back to its resting size (`40px`) without reloading the page; splits the composer into a writing canvas and a recessed single-row control dock with compact inline toolbar pills, a hardware-keycap `Enter sends` toggle (`↵` / `⌘↵` / `Ctrl↵`), and a non-shifting `Queue` icon button that highlights cobalt once the input has steering text.
+
 ## 0.18.0, 2026-12-18
 
 ### NemoChonk-Nano-95B-A7B cards and `engine-api 1.10`

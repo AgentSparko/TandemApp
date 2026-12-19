@@ -46,6 +46,20 @@ TandemApp runs no model itself. The engine is a separate project,
 OpenAI-compatible server, over HTTP. The engine API it expects is
 [contracts/engine-api-v1](contracts/engine-api-v1/README.md).
 
+## Muse-Glimmer-1.5-30B setup cards and composer update (v0.19.0 + TandemEngine v0.24.0)
+
+![Muse-Glimmer-1.5-30B in TandemEngine v0.24.0 and TandemApp v0.19.0](docs/media/release-v0.24.0-hero.png)
+
+`v0.19.0` adds Setup Guide cards, 1M-token (`1,048,576`) default window planning, and `atem_xml` tool-call parsing for Meta's Muse-Glimmer-1.5-30B across Meta's official NVFP4 checkpoint and two standalone EXL3-SC packs in [one Hugging Face collection](https://huggingface.co/collections/0xBakeer/muse-glimmer-15-30b-exl3-sc-for-tandemllm-6b267bceebf8f90a44b796b8), all pairing with Meta's 1.87 GB DFlash-2 assistant (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`). It also fixes chat composer height reset when clearing or sending long prompts and updates the composer into a two-zone writing canvas and single-row control dock. Measured on one NVIDIA DGX Spark GB10 (50-layer ViT-G/14 vision on, 67 of 67 bit-exact `self_check`):
+
+| profile | Hugging Face pack | disk / decode weights | quality vs BF16 | decode C=1 / C=4 / C=8 (tok/s) | prefill 8k / 32k / 128k |
+|-|-|-|-|-|-|
+| `muse-glimmer-1.5-30b-nvfp4` (recommended) | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 17.43 / 14.91 GB | `91/100` `tool-eval-bench` (69/69) | 52.4 to 54.3 (83.9 math) / 158.5 (170.3 live) / 244.0 (285.1 live) | 3,322 / 2,954 / 2,102 |
+| `muse-glimmer-1.5-30b-exl3-3.25-h5` (fastest) | [`0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-3.25-H5`](https://huggingface.co/0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-3.25-H5) | 17.61 / 11.08 GB (`-25.7 %`) | PPL `6.7228`, KL `0.0444`, Top-1 `92.23 %` | 73.0 (126.7 math) / 163.7 (202.2 live) / 281.3 (323.3 live) | 2,176 / 2,021 / 1,528 |
+| `muse-glimmer-1.5-30b-exl3-4.00-h6` (closest to BF16) | [`0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-4.00-H6`](https://huggingface.co/0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-4.00-H6) | 20.14 / 13.61 GB (`-8.7 %`) | PPL `6.5944`, KL `0.0212`, Top-1 `94.82 %` | 54.6 (83.7 math) / 160.1 / 249.6 | 2,094 / 1,949 / 1,490 |
+
+![Muse-Glimmer-1.5-30B three quant tiers overview](docs/media/muse-glimmer-v0240-benchmarks.png)
+
 ## NemoChonk-Nano-95B-A7B setup cards (v0.18.0 + TandemEngine v0.23.0)
 
 `v0.18.0` adds Setup Guide cards, placement planning, and `bracket_args` tool-call parsing for
@@ -65,12 +79,12 @@ measured on one NVIDIA DGX Spark (131,072 window, 8 lanes, vision on, thinking o
 
 From a release: the archive carries the built page, so the host needs Python alone.
 
-    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.18.0/tandemapp-0.18.0.tar.gz
-    tar -xzf tandemapp-0.18.0.tar.gz && bash tandemapp-0.18.0/packaging/install.sh
+    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.19.0/tandemapp-0.19.0.tar.gz
+    tar -xzf tandemapp-0.19.0.tar.gz && bash tandemapp-0.19.0/packaging/install.sh
 
 A release also has the wheel the engine loads as its extension for the chat mode
-(`tandemapp-0.18.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
-page alone (`tandemapp-dashboard-0.18.0.tar.gz`) and the Helm chart (`tandemapp-0.18.0.tgz`).
+(`tandemapp-0.19.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
+page alone (`tandemapp-dashboard-0.19.0.tar.gz`) and the Helm chart (`tandemapp-0.19.0.tgz`).
 
 From a checkout:
 
