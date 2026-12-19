@@ -20,6 +20,9 @@ import { deploymentOf, isFleet } from '../lib/where';
 import { placeLine } from '../ui/place';
 
 const MAX_PREVIEW_BYTES = 400_000;
+const MAX_INPUT_HEIGHT = 240;
+const MAX_INPUT_HEIGHT_PHONE = 160;
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
 @customElement('qse-chat-composer')
 export class QseChatComposer extends LightElement {
@@ -58,6 +61,8 @@ export class QseChatComposer extends LightElement {
   /** VIS-254: the fleet, for the deployment a model runs as */
   @state() private fleet: FleetState | null = null;
   private offFleet: (() => void) | null = null;
+  private ro: ResizeObserver | null = null;
+  private lastInputWidth = 0;
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -72,13 +77,45 @@ export class QseChatComposer extends LightElement {
     document.removeEventListener('keydown', this.onDocKey);
     this.mqPhone?.removeEventListener('change', this.onMedia);
     this.offFleet?.();
+    this.ro?.disconnect();
+    this.ro = null;
     super.disconnectedCallback();
+  }
+  firstUpdated(): void {
+    const ta = this.area();
+    if (ta && typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width ?? 0;
+        if (w && w !== this.lastInputWidth) {
+          this.lastInputWidth = w;
+          this.syncHeight();
+        }
+      });
+      this.ro.observe(ta);
+    }
+    this.syncHeight();
   }
   updated(changed: Map<string, unknown>): void {
     if (changed.has('draft') && this.draft !== this.text && !this.text) this.text = this.draft;
+    if (changed.has('text') || changed.has('phone') || changed.has('draft')) this.syncHeight();
     // after every render (a width change on a phone is a rotation, which re-renders through the
     // media query), the strip's edges follow its scroll position
     if (!changed.has('edge')) this.measureStrip();
+  }
+  /** Keep `#ch-input` tightly sized to its text and reset cleanly to resting height when cleared. */
+  syncHeight(): void {
+    const ta = this.area();
+    if (!ta) return;
+    if (!this.text) {
+      ta.style.height = '';
+      ta.style.overflowY = 'hidden';
+      return;
+    }
+    const maxH = this.phone ? MAX_INPUT_HEIGHT_PHONE : MAX_INPUT_HEIGHT;
+    ta.style.height = 'auto';
+    const scrollH = ta.scrollHeight;
+    ta.style.height = Math.min(scrollH, maxH) + 'px';
+    ta.style.overflowY = scrollH > maxH ? 'auto' : 'hidden';
   }
   private measureStrip(): void {
     const strip = this.querySelector<HTMLElement>('.ch-pills');
@@ -180,9 +217,7 @@ export class QseChatComposer extends LightElement {
       const items = this.caps.commands.filter((c) => c.command.startsWith(q)).slice(0, 8);
       this.slash = items.length ? { items, index: 0 } : null;
     } else this.slash = null;
-    const ta = e.target as HTMLTextAreaElement;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 320) + 'px';
+    this.syncHeight();
   }
 
   private onKey(e: KeyboardEvent): void {
@@ -307,7 +342,11 @@ export class QseChatComposer extends LightElement {
     const activeTools = effectiveChatTools(s, this.tools);
     const toolsOn = s ? activeTools.length : 0;
     const mcpOn = s ? s.mcp.length : 0;
-    return html`<form class="ch-composer ${this.dragging ? 'is-drag' : ''} ${this.running ? 'is-running' : ''}" @submit=${(e: Event) => (e.preventDefault(), this.send())}
+    const hasContent = Boolean(this.text.trim() || this.files.length);
+    const enterTitle = this.enterSends
+      ? `Enter sends · Shift+Enter adds a new line (click to send with ${IS_MAC ? '⌘' : 'Ctrl'}+Enter)`
+      : `${IS_MAC ? '⌘' : 'Ctrl'}+Enter sends · Enter adds a new line (click to send on Enter)`;
+    return html`<form class="ch-composer ${this.dragging ? 'is-drag' : ''} ${this.running ? 'is-running' : ''} ${hasContent ? 'has-content' : ''}" @submit=${(e: Event) => (e.preventDefault(), this.send())}
       @dragover=${(e: DragEvent) => (e.preventDefault(), (this.dragging = true))} @dragleave=${(e: DragEvent) => {
         if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) this.dragging = false;
       }} @drop=${(e: DragEvent) => {
@@ -335,9 +374,10 @@ export class QseChatComposer extends LightElement {
           if (inp.files?.length) void this.addFiles(inp.files);
           inp.value = '';
         }} />${icon('plus')}</label>
+        <span class="ch-divider" aria-hidden="true"></span>
         <span class="ch-pills" data-edge=${this.edge} @scroll=${() => this.measureStrip()}>
           <span class="ch-pillwrap">
-            <button type="button" class="ch-pill" aria-haspopup="menu" aria-expanded=${this.pop === 'model'} @click=${() => (this.pop = this.pop === 'model' ? 'none' : 'model')} title="model"><span class="ch-pill-main">${model?.name ?? '…'}</span></button>
+            <button type="button" class="ch-pill ch-pill-model" aria-haspopup="menu" aria-expanded=${this.pop === 'model'} @click=${() => (this.pop = this.pop === 'model' ? 'none' : 'model')} title="model"><span class="ch-pill-main">${model?.name ?? '…'}</span></button>
             ${this.pop === 'model' && caps ? this.renderModelPop(caps, s) : nothing}
           </span>
           <span class="ch-pillwrap">
@@ -345,24 +385,24 @@ export class QseChatComposer extends LightElement {
             ${this.pop === 'effort' && s ? this.renderEffortPop(s, model) : nothing}
           </span>
           <span class="ch-pillwrap ch-pillwrap-wide">
-            <button type="button" class="ch-pill" aria-haspopup="menu" aria-expanded=${this.pop === 'tools'} @click=${() => (this.pop = this.pop === 'tools' ? 'none' : 'tools')} title="tools, skills and MCP servers"><span class="ch-pill-main">${toolsOn} tool${toolsOn === 1 ? '' : 's'}</span>${mcpOn ? html`<span class="ch-pill-sub">${mcpOn} MCP</span>` : nothing}</button>
+            <button type="button" class="ch-pill ch-pill-tools" aria-haspopup="menu" aria-expanded=${this.pop === 'tools'} @click=${() => (this.pop = this.pop === 'tools' ? 'none' : 'tools')} title="tools, skills and MCP servers"><span class="ch-pill-main">${toolsOn} tool${toolsOn === 1 ? '' : 's'}</span>${mcpOn ? html`<span class="ch-pill-sub">${mcpOn} MCP</span>` : nothing}</button>
             ${this.pop === 'tools' && s ? this.renderToolsPop(s) : nothing}
           </span>
           <span class="ch-pillwrap">
-            <button type="button" class="ch-pill ch-pill-mode ${modeOf(s) === 'yolo' ? 'is-yolo' : ''}" aria-haspopup="menu" aria-expanded=${this.pop === 'mode'} ?disabled=${!s} title="permissions: who allows a tool call" @click=${() => (this.pop = this.pop === 'mode' ? 'none' : 'mode')}><span class="ch-pill-main">${modeWord(modeOf(s))}</span></button>
+            <button type="button" class="ch-pill ch-pill-mode ${modeOf(s) === 'yolo' ? 'is-yolo' : ''}" aria-haspopup="menu" aria-expanded=${this.pop === 'mode'} ?disabled=${!s} title="permissions: who allows a tool call" @click=${() => (this.pop = this.pop === 'mode' ? 'none' : 'mode')}>${modeOf(s) === 'yolo' ? html`<span class="ch-pill-dot" aria-hidden="true"></span>` : nothing}<span class="ch-pill-main">${modeWord(modeOf(s))}</span></button>
             ${this.pop === 'mode' && s ? this.renderModePop(s) : nothing}
           </span>
           <span class="ch-pillwrap">
             <button type="button" class="ch-pill ch-pill-agents ${s?.agents ? 'is-on' : ''}" aria-pressed=${!!s?.agents} ?disabled=${!s || model?.capabilities?.tools === false} title=${`Agents: ${AGENTS_HINT.toLowerCase()}`} @click=${() => s && this.toggleAgents(s)}><span class="ch-pill-main">agents</span>${s?.agents ? html`<span class="ch-pill-sub">workers</span>` : nothing}</button>
             ${this.pop === 'agents' && s ? this.renderAgentsPop(s) : nothing}
           </span>
-          <button type="button" class="ch-pill ${s?.plan_mode ? 'is-on' : ''}" aria-pressed=${!!s?.plan_mode} ?disabled=${!s || model?.capabilities?.tools === false} title="Plan mode: the model reads and writes a plan, changes nothing until you approve it" @click=${() => s && this.patch({ plan_mode: !s.plan_mode })}><span class="ch-pill-main">plan</span>${s?.plan_mode ? html`<span class="ch-pill-sub">reads only</span>` : nothing}</button>
+          <button type="button" class="ch-pill ch-pill-plan ${s?.plan_mode ? 'is-on' : ''}" aria-pressed=${!!s?.plan_mode} ?disabled=${!s || model?.capabilities?.tools === false} title="Plan mode: the model reads and writes a plan, changes nothing until you approve it" @click=${() => s && this.patch({ plan_mode: !s.plan_mode })}><span class="ch-pill-main">plan</span>${s?.plan_mode ? html`<span class="ch-pill-sub">reads only</span>` : nothing}</button>
         </span>
         <span class="grow"></span>
-        <label class="switch ch-enter" title="Enter sends; Shift+Enter is a new line. Off: Enter is a new line, Cmd/Ctrl+Enter sends."><input type="checkbox" .checked=${this.enterSends} @change=${(e: Event) => (this.enterSends = (e.target as HTMLInputElement).checked)} /><span>Enter sends</span></label>
+        <label class="ch-enter ${this.enterSends ? 'is-on' : ''}" title=${enterTitle}><input type="checkbox" class="sr-only" .checked=${this.enterSends} @change=${(e: Event) => (this.enterSends = (e.target as HTMLInputElement).checked)} /><kbd class="ch-kbd" aria-hidden="true">${this.enterSends ? '↵' : IS_MAC ? '⌘↵' : 'Ctrl↵'}</kbd><span class="sr-only">Enter sends</span></label>
         ${this.running
-          ? html`<span class="ch-send-group"><button type="submit" class="btn btn-sm ch-queue-btn" ?disabled=${!this.text.trim()} title="Queue: goes in after the current step">${icon('send')} <span class="ch-btn-word">Queue</span></button><button type="button" class="btn ch-stop" aria-label="Stop" title="Stop the run" @click=${() => this.fire('ch-stop')}>${icon('stop')} <span class="ch-btn-word">Stop</span></button></span>`
-          : html`<button type="submit" class="btn btn-primary ch-send" aria-label="Send" ?disabled=${this.disabled || (!this.text.trim() && !this.files.length)}>${icon('send')} <span class="ch-btn-word">Send</span></button>`}
+          ? html`<span class="ch-send-group"><button type="submit" class="btn btn-sm ch-queue-btn ${this.text.trim() ? 'is-ready' : ''}" aria-label="Queue" ?disabled=${!this.text.trim()} title="Queue: goes in after the current step">${icon('send')} <span class="ch-btn-word">Queue</span></button><button type="button" class="btn ch-stop" aria-label="Stop" title="Stop the run" @click=${() => this.fire('ch-stop')}>${icon('stop')} <span class="ch-btn-word">Stop</span></button></span>`
+          : html`<button type="submit" class="btn btn-primary ch-send" aria-label="Send" ?disabled=${this.disabled || !hasContent}>${icon('send')} <span class="ch-btn-word">Send</span></button>`}
       </div>
     </form>`;
   }
