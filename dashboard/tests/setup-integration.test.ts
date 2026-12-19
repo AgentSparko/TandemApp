@@ -283,15 +283,22 @@ describe('NemoChonk-Nano-95B-A7B tile', () => {
   });
 });
 describe('Muse-Glimmer-1.5-30B tile', () => {
-  it('the mock lists Muse-Glimmer-1.5-30B with NVFP4 profile, DFlash-2 assistant asset, and 8-lane 256k estimate', async () => {
+  it('the mock lists Muse-Glimmer-1.5-30B with NVFP4 + EXL3-SC profiles, tool_eval, DFlash-2 assistant asset, and 8-lane 256k estimate', async () => {
     const ms = new MockSetup();
     const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean }[];
     expect(tiles[10]).toMatchObject({ id: 'muse-glimmer-1.5-30b', recommended: false });
     const m = (await call(ms, 'GET', '/v1/setup/models/muse-glimmer-1.5-30b')).body as SetupModel;
-    expect(m.profiles.map((p) => p.id)).toEqual(['muse-glimmer-1.5-30b-nvfp4']);
+    expect(m.profiles.map((p) => p.id)).toEqual([
+      'muse-glimmer-1.5-30b-nvfp4',
+      'muse-glimmer-1.5-30b-exl3-3.25-h5',
+      'muse-glimmer-1.5-30b-exl3-4.00-h6',
+    ]);
     expect(m.profiles.find((p) => p.recommended)?.id).toBe('muse-glimmer-1.5-30b-nvfp4');
     expect(m.profiles[0].hf_repo).toBe('meta-models/Muse-Glimmer-1.5-30B-NVFP4');
-    expect(m.profiles[0].assets_required).toEqual(['muse-glimmer-1.5-30b-nvfp4-assistant']);
+    expect(m.profiles[0].tool_eval).toMatchObject({ score: 91, points: 125, max_points: 138, scenarios: 69 });
+    expect(m.profiles[1].hf_repo).toBe('0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-3.25-H5');
+    expect(m.profiles[2].hf_repo).toBe('0xBakeer/TandemLLM-Muse-Glimmer-1.5-30B-EXL3-4.00-H6');
+    expect(m.profiles.every((p) => p.assets_required.includes('muse-glimmer-1.5-30b-nvfp4-assistant'))).toBe(true);
     expect(m.assets.some((a) => a.id === 'muse-glimmer-1.5-30b-nvfp4-assistant' && a.hf_repo === 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant')).toBe(true);
     const est = (await call(ms, 'POST', '/v1/setup/estimate', { selection: { ...defaults(m), model: m.id } })).body;
     expect(est.fits).toBe(true);
