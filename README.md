@@ -46,6 +46,18 @@ TandemApp runs no model itself. The engine is a separate project,
 OpenAI-compatible server, over HTTP. The engine API it expects is
 [contracts/engine-api-v1](contracts/engine-api-v1/README.md).
 
+## Hy4.1-flash setup card and standalone EXL3 3.56 pack (v0.21.0 + TandemEngine v0.26.0)
+
+![Hy4.1-flash in TandemEngine v0.26.0 and TandemApp v0.21.0](docs/media/release-v0.26.0-hero.png)
+
+`v0.21.0` pairs with [TandemEngine v0.26.0](https://github.com/TandemLLM/TandemEngine/releases/tag/v0.26.0) to add Setup Guide cards and placement planning for Tencent's Hy4.1-flash (~220B total / ~11B active MoE with four SSD Engram tables, 27-layer SigLIP2 vision, two-mode reasoning, and an embedded 5-layer DFly2.1 block-8 drafter requiring no separate drafter download) via our standalone public EXL3 3.56 bpw pack [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5). It also ships measured group decode totals in the Parallel view (`SRV-1020`), one-click TandemApp and per-Spark TandemEngine updaters, and local Spark control and recovery flows. Measured on one NVIDIA DGX Spark GB10 (48 of 48 bit-exact `self_check`, 100 % NIAH up to 127k, 72 stress requests with 0 errors):
+
+| profile | Hugging Face pack | disk / GPU weights | held-out assistant PPL (code / think / prose) | decode B=1 code / B=4 / B=8 (tok/s) | prefill 16k / 66k / 127k |
+|-|-|-|-|-|-|
+| `hy41-3.56` (recommended, 3.56 bpw standalone) | [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5) | 112.40 GB / 68.4 GiB | `1.681` / `1.670` / `3.377` (`8.249` full `chat2048`) | `51.5` (`24.8` plain) / `65.0` / `93.7` E2E (`102.3` steady) | `1,342` / `1,330` / `1,307` (`100 %` NIAH) |
+
+![Hy4.1-flash served decode and DFly2.1 scaling on DGX Spark GB10](docs/media/hy41-v0260-speed-benchmarks.png)
+
 ## Nemotron-Labs-Cascade-3-30B-A3B setup cards, `xml_exact` tools, and conductor hardening (v0.20.0 + TandemEngine v0.25.0)
 
 ![Nemotron-Labs-Cascade-3-30B-A3B in TandemEngine v0.25.0 and TandemApp v0.20.0](docs/media/release-v0.25.0-hero.png)
@@ -92,12 +104,12 @@ measured on one NVIDIA DGX Spark (131,072 window, 8 lanes, vision on, thinking o
 
 From a release: the archive carries the built page, so the host needs Python alone.
 
-    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.20.0/tandemapp-0.20.0.tar.gz
-    tar -xzf tandemapp-0.20.0.tar.gz && bash tandemapp-0.20.0/packaging/install.sh
+    curl -fsSLO https://github.com/TandemLLM/TandemApp/releases/download/v0.21.0/tandemapp-0.21.0.tar.gz
+    tar -xzf tandemapp-0.21.0.tar.gz && bash tandemapp-0.21.0/packaging/install.sh
 
 A release also has the wheel the engine loads as its extension for the chat mode
-(`tandemapp-0.20.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
-page alone (`tandemapp-dashboard-0.20.0.tar.gz`) and the Helm chart (`tandemapp-0.20.0.tgz`).
+(`tandemapp-0.21.0-py3-none-any.whl`, for the engine's `install.sh --with-chat --app-wheel FILE`), the
+page alone (`tandemapp-dashboard-0.21.0.tar.gz`) and the Helm chart (`tandemapp-0.21.0.tgz`).
 
 From a checkout:
 

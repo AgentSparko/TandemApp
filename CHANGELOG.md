@@ -2,6 +2,15 @@
 
 Releases of TandemApp: the dashboard, the controller (`tandem-app`), Chat (chatd), the conductor and TandemNode. Up to TandemLLM 0.15.4 TandemApp shipped inside the engine's releases; 0.16.0 is its first release of its own, and its first section below is TandemApp's part of the engine's Unreleased section, taken over when the docs were split (ENG-413). Older releases are in the engine's [CHANGELOG.md](https://github.com/TandemLLM/TandemEngine/blob/main/CHANGELOG.md).
 
+## 0.21.0, 2026-12-27
+
+### Hy4.1-flash Setup Guide cards, self-updaters, and parallel decode telemetry
+
+- Hy4.1-flash Setup Guide model card (`dashboard/mock/setup/hy4.1-flash.json`, `dashboard/mock/setup.ts`, `dashboard/mock/deploy.ts`, `dashboard/tests/setup-integration.test.ts`): registers the Hy4.1-flash tile paired with TandemEngine `v0.26.0` for our standalone EXL3 3.56 bpw pack [`0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5) (`112.40 GB` disk / `68.4 GiB` GPU weights, cold `2.0 GiB` Engram row cache over `38.11 GiB` SSD tables, 27-layer SigLIP2 vision tower, embedded 5-layer DFly2.1 block-8 drafter with zero separate drafter assets, 8-lane `262,144`-token default paged-KV estimate at `16,896` bytes per token, and `220B` placement planner entry).
+- Live parallel decode metrics (`dashboard/src/lib/parallel.ts`, `dashboard/src/views/parallel.ts`, `dashboard/tests/parallel.test.ts`, `SRV-1020`): displays measured group decode totals across concurrent lanes in the Parallel view and distinguishes unknown request metrics cleanly instead of collapsing them to zero.
+- Fleet management, self-update, and reliability updates since `0.20.0`: adds one-click TandemApp self-update from GitHub releases or `main`, safe per-Spark TandemEngine updating in the Spark detail view, local Spark control with truthful fleet readiness and recovery flows, duplicate deployment resolution and early repetition loop aborts, `TANDEM_ENGINE_*` env prefix alignment, and security/reliability audit hardening across proxy, fleet, chatd, dashboard, setup routes, and packaging (PRs `#5` to `#10`).
+- Pinned `contracts/engine-api-v1/PIN` to TandemEngine `0.26.0`.
+
 ## 0.20.0, 2026-12-20
 
 ### Nemotron-Labs-Cascade-3-30B-A3B cards, `xml_exact` tools, and conductor hardening

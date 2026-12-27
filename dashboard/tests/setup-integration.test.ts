@@ -135,7 +135,7 @@ describe('the second model (OPS-97)', () => {
     const ms = new MockSetup();
     const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean; best_speed: unknown }[];
     expect(tiles.map((t) => [t.id, t.recommended])).toEqual([['qwen3.8-27b', true], ['qwen3.8-flash-next', false], ['lfm2.5-24b-a2b', false],
-      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false], ['nemochonk-nano-95b-a7b', false], ['muse-glimmer-1.5-30b', false], ['nemotron-labs-cascade-3-30b-a3b', false]]);
+      ['nemotron-3.5-bolt-74b-a9b', true], ['nemotron-3.5-super-vl-120b-a12b', false], ['inkling-2-mini', false], ['minicpm5-15b-a2.5b', false], ['qwen4-35b-a3b', false], ['hc-cascade-qwen4-35b-a3b', false], ['nemochonk-nano-95b-a7b', false], ['muse-glimmer-1.5-30b', false], ['nemotron-labs-cascade-3-30b-a3b', false], ['hy4.1-flash', false]]);
     // its measured row (3.05, the served speculation): the fastest greedy-512 cell, with its pack
     expect(tiles[1].best_speed).toEqual({ tok_s: 82.69, task: 'code', profile: 'flashnext-3.05' });
     const fn = (await call(ms, 'GET', '/v1/setup/models/qwen3.8-flash-next')).body as SetupModel;
@@ -369,6 +369,38 @@ describe('Nemotron-Labs-Cascade-3-30B-A3B tile', () => {
       total_gb: 42.78,
     });
     expect((await call(ms, 'GET', '/v1/setup/models/nemotron-labs-cascade-3-30b-a3b/current')).body.selection).toEqual({ model: 'nemotron-labs-cascade-3-30b-a3b' });
+  });
+});
+describe('Hy4.1-flash tile', () => {
+  it('the mock lists Hy4.1-flash with its standalone EXL3 3.56 pack, cold Engram row cache, embedded DFly2.1 (zero extra drafter assets), and 8-lane 262k estimate', async () => {
+    const ms = new MockSetup();
+    const tiles = (await call(ms, 'GET', '/v1/setup/models')).body.models as { id: string; recommended: boolean }[];
+    expect(tiles[12]).toMatchObject({ id: 'hy4.1-flash', recommended: false });
+    const m = (await call(ms, 'GET', '/v1/setup/models/hy4.1-flash')).body as SetupModel;
+    expect(m.id).toBe('hy4.1-flash');
+    expect(m.profiles.map((p) => p.id)).toEqual(['hy41-3.56']);
+    const p = m.profiles[0];
+    expect(p.recommended).toBe(true);
+    expect(p.format).toBe('exl3');
+    expect(p.bpw).toBe(3.56);
+    expect(p.disk_gb).toBe(112.4);
+    expect(p.weights_gib).toBe(68.4);
+    expect(p.hf_repo).toBe('0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5');
+    expect(p.hf_revision).toBe('fbfd275a2d35ede6ee7eec99e8f044f420d9d914');
+    expect(p.hf_private).toBe(false);
+    expect(p.assets_required).toEqual([]);
+    expect(p.max_window).toBe(262_144);
+    expect(p.table).toEqual({ gib: 38.11, policy: 'cold', cache_gib: 2.0 });
+    expect(p.quality).toMatchObject({ ppl: 8.249, kl_vs_bf16: null, top1_pct: null });
+    const def = defaults(m);
+    expect(def.slots).toBe(8);
+    expect(def.window).toBe(262_144);
+    expect(def.floor_gb).toBe(15);
+    const est = (await call(ms, 'POST', '/v1/setup/estimate', { selection: { ...def, model: m.id } })).body;
+    expect(est.fits).toBe(true);
+    expect(est.kv_bytes_per_token).toBe(16_896);
+    expect(est.parts.some((x: { id: string; gb: number }) => x.id === 'table' && x.gb === 2.0)).toBe(true);
+    expect((await call(ms, 'GET', '/v1/setup/models/hy4.1-flash/current')).body.selection).toEqual({ model: 'hy4.1-flash' });
   });
 });
 describe('the mock answers as the server does', () => {

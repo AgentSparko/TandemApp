@@ -1,0 +1,794 @@
+{
+ "schema": 1,
+ "id": "hy4.1-flash",
+ "name": "Hy4.1-flash",
+ "family": "Hy4",
+ "engine": "hy_v4_flash",
+ "params": "~220B (64B of them Engram tables), ~11B active a token",
+ "recommended": false,
+ "order": 23,
+ "pitch": "Tencent's Hy4.1-flash multimodal mixture-of-experts model with Engram n-gram tables on SSD, a 27-layer SigLIP2 vision tower, and an embedded 5-layer DFly2.1 block-8 drafter in one standalone EXL3 pack.",
+ "architecture": "42 layers with latent attention (30 on a sliding window and 12 sparse layers whose indexer picks the key groups each token reads); a dense first layer, then 41 MoE layers with 512 routed experts (16 active plus 1 shared expert per token); 4-stream hyper-connections; four Engram n-gram tables (64B parameters, stored at 5 bits in the pack with target=\"stored\" and read from SSD a row at a time through a 2 GiB cache); a 27-layer SigLIP2 vision tower with 2x2 merger; and an embedded 5-layer DFly2.1 drafter (block size 8, 7 drafted tokens per round, fuse012, sample_from_anchor, and rank-128 logit_correction) that ships inside the pack with no separate drafter download. Uses a two-mode reasoning template (no_think and high).",
+ "license": "The model's license (Tencent Hy License, Version 1.0, derived from Apache 2.0 with added terms for large Model-as-a-Service businesses in Section 10) is in the pack's LICENSE file and on Tencent's Hugging Face page. TandemEngine itself is AGPL-3.0 or commercial.",
+ "icon": null,
+ "links": [
+  {
+   "label": "Model card",
+   "url": "https://huggingface.co/tencent/Hy4.1-flash"
+  },
+  {
+   "label": "EXL3 3.56 bpw pack",
+   "url": "https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"
+  }
+ ],
+ "devices": [
+  {
+   "id": "dgx-spark",
+   "label": "NVIDIA DGX Spark (128 GB unified memory)",
+   "total_gib": 121.63,
+   "reserved_gib": 10.0,
+   "note": "The GPU and CPU share unified memory. MemTotal reads 121.6 GiB of the 128 GB."
+  }
+ ],
+ "assets": [
+  {
+   "id": "qwen3.5-2b",
+   "label": "Qwen3.5-2B (the narrator, and Wren)",
+   "path": "${HOME}/.qwen38-spark-engine/models/qwen3.5-2b/config.json",
+   "also": [],
+   "fetchable": true,
+   "protected": false,
+   "hf_repo": "Qwen/Qwen3.5-2B",
+   "fetch": [
+    {
+     "repo": "Qwen/Qwen3.5-2B",
+     "files": [
+      "*.json",
+      "*.safetensors",
+      "*.jinja",
+      "merges.txt",
+      "LICENSE"
+     ],
+     "to": "${HOME}/.qwen38-spark-engine/models/qwen3.5-2b",
+     "gb": 4.57
+    }
+   ],
+   "source": "Public on Hugging Face; install.sh --setup downloads it for Wren, and the fetch step downloads it when the narrator is on."
+  },
+  {
+   "id": "laya",
+   "label": "Laya decision models",
+   "path": "${HOME}/.qwen38-spark-engine/deciders/laya/model.safetensors",
+   "also": [],
+   "fetchable": true,
+   "protected": false,
+   "hf_repo": "convaiinnovations/laya",
+   "fetch": [
+    {
+     "repo": "convaiinnovations/laya",
+     "files": [
+      "config.json",
+      "rl_agent_config.json",
+      "model.safetensors",
+      "encoder/*",
+      "tokenizer/*",
+      "multilingual/*",
+      "typed-decisions/*"
+     ],
+     "to": "${HOME}/.qwen38-spark-engine/deciders/laya",
+     "gb": 2.35
+    }
+   ],
+   "source": "Public on Hugging Face (no token needed); downloads the three classifiers when Laya is on."
+  }
+ ],
+ "profiles": [
+  {
+   "id": "hy41-3.56",
+   "label": "EXL3 3.56 bpw",
+   "format": "exl3",
+   "bpw": 3.56,
+   "disk_gb": 112.4,
+   "weights_gib": 68.4,
+   "drafters_gib": 0.0,
+   "hf_repo": "0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5",
+   "hf_revision": "fbfd275a2d35ede6ee7eec99e8f044f420d9d914",
+   "hf_private": false,
+   "made_by": {
+    "kind": "ours",
+    "name": "0xBakeer",
+    "github": "0xBakeer"
+   },
+   "recommended": true,
+   "badges": [
+    "recommended"
+   ],
+   "quality": {
+    "kl_vs_bf16": null,
+    "top1_pct": null,
+    "ppl": 8.249,
+    "date": "2026-12-27",
+    "source": "Held-out 5-domain perplexity across 16 x 2,048 rows (32,752 scored positions per domain, quality/ppl5_hy41_356.json) for the EXL3 3.56 bpw pack converted from tencent/Hy4.1-flash at revision 0db36964 with balanced 4-domain calibration (-mae 0.25 -mar 600000; 0/20,992 zero-hit experts, 1,968/1,968 tensors audited): chat2048 full PPL 8.249 (assistant PPL 7.273 / top-1 59.79 %), conv2048 8.496 (assistant 3.377 / 69.80 %), code2048 13.185 (assistant 1.681 / 85.74 %), think2048 2.293 (assistant 1.670 / 86.07 %), and tools2048 242.089 (assistant 2.440 / 77.99 %). End-of-turn token top-1 p=1.0000; 48/48 bit-exact load-time self_check on NVIDIA DGX Spark GB10. Direct BF16-vs-pack KL was not measured."
+   },
+   "assets_required": [],
+   "note": "Standalone EXL3 3.56 bpw pack (112.40 GB disk, 68.4 GiB GPU weights) bundling the 42-layer trunk, four 5-bit Engram tables (target=\"stored\", 40.92 GB), 27-layer SigLIP2 vision tower (0.48 GB), and embedded 5-layer DFly2.1 drafter (block size 8, 7 drafted tokens, fuse012 + rank-128 logit_correction) with no separate drafter download. Measured on NVIDIA DGX Spark GB10 (2026-12-27, 262,144 window, 8 lanes, paged KV pool, 79/81 GiB memory limits): 48/48 bit-exact self_check, 71.3 GiB allocated at load (72.4 GiB after 72 live stress requests, 0.0 GiB over-peak); plain B=1 24.8 tok/s, drafted code 51.5 tok/s (2.08x), 3.7k technical summary 36.0 tok/s median (39.7 tok/s warm), thinking-on summary 38.2 tok/s, <think>-stripped multi-turn T3 58.2 tok/s (9.5x TTFT); concurrent 256-token decode B=2/4/8 51.4 / 65.0 / 93.7 tok/s end-to-end (54.0 / 65.9 / 97.8 decode agg, 102.3 tok/s sustained B=8 steady); cold prefill 1,245 (2.8k), 1,342 (16k), 1,354 (35.7k), 1,330 (66k), and 1,307 tok/s (127.1k) with 100 % NIAH accuracy and 0.21-0.25 s warm follow-ups (105x-416x). See docs/hy4.1-flash.md.",
+   "max_window": 262144,
+   "table": {
+    "gib": 38.11,
+    "policy": "cold",
+    "cache_gib": 2.0
+   }
+  }
+ ],
+ "measurements": {
+  "build": "0.26.0",
+  "date": "2026-12-27",
+  "method": "Live served HTTP certification and bare price-table measurements on NVIDIA DGX Spark GB10 (262,144 window, 8 lanes, paged KV pool, vision on, QSE_RUNNER_PIPE=1, embedded 5-layer DFly2.1 + lookup) recorded in docs/hy4.1-flash.md and ops/prices/hy4-flash/hy41-3.56.dgx-spark.json. Standard tools/parallel_card.py card-v1 3-run table is pending.",
+  "source": "docs/hy4.1-flash.md",
+  "rows": []
+ },
+ "memory": {
+  "parts": [
+   {
+    "id": "engine",
+    "label": "Engine state, the window layers' rings, the draft layers' buffers and graphs",
+    "gib": 1.19,
+    "kind": "fixed",
+    "source": "Hy4 family engine load stages at 262,144 tokens on DGX Spark GB10 (71.27 GiB allocated at load for 68.4 GiB weights plus engine state, window rings, vision tower, and CUDA graphs)."
+   },
+   {
+    "id": "allocator",
+    "label": "Allocator reserve",
+    "gib": 1.3,
+    "kind": "reserve",
+    "source": "Reserved minus allocated after 8-lane load under expandable segments on DGX Spark GB10 (0.60 GiB at idle load, 0.97 GiB after 72 live stress requests up to 127.1k tokens)."
+   }
+  ],
+  "sources": [
+   "Live 8-lane server load and 72-request stress measurements on hy41-3.56 at --max-len 262,144 on DGX Spark GB10 (2026-12-27)"
+  ],
+  "per_window_parts": [
+   {
+    "id": "prefill_workspace",
+    "label": "Prefill workspace (a chunk's activations and the indexer's scores)",
+    "bytes_per_token": 29901,
+    "max_gib": 7.3,
+    "kind": "reserve",
+    "source": "Conservative shared Hy4 prefill workspace cap (actual 127.1k live stress peak reached 75.54 GiB reserved)."
+   }
+  ]
+ },
+ "components": [
+  {
+   "id": "conductor",
+   "label": "Chat (beta)",
+   "group": "features",
+   "what": "On: the Chat tab with its service (chatd) and the conductor, which gives each request the right instructions and helper packages, keeps your memory notes and watches long sessions so they do not get stuck. Off (the default): the engine alone serves its API and the dashboard.",
+   "default": false,
+   "required": false,
+   "memory_gib": 0.0,
+   "memory_max_gib": null,
+   "elastic": false,
+   "disk_gb": 0.1,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "CONDUCTOR": {
+     "on": "on",
+     "off": "raw"
+    },
+    "QSE_CONDUCTOR_CONFIG": {
+     "on": "${HOME}/.qwen38-spark-engine/conductor",
+     "off": "off"
+    },
+    "QSE_MODE": {
+     "on": "chat",
+     "off": "engine"
+    }
+   },
+   "assets": [],
+   "docs": "docs/server.md",
+   "note": "Off (the default), clients talk to the raw engine and the small models below have nothing to do."
+  },
+  {
+   "id": "narrator",
+   "label": "Narrator",
+   "group": "roles",
+   "what": "A small model that writes short status lines while the big model thinks, so you can see what it is doing.",
+   "default": false,
+   "required": false,
+   "memory_gib": 3.6,
+   "memory_max_gib": null,
+   "elastic": true,
+   "disk_gb": 4.3,
+   "depends_on": [
+    "conductor"
+   ],
+   "conflicts": [],
+   "knobs": {
+    "TANDEM_ENGINE_NARRATOR_MODEL": {
+     "on": "qwen3.5-2b",
+     "off": ""
+    },
+    "TANDEM_ENGINE_NARRATOR_DIR": {
+     "on": "${HOME}/.qwen38-spark-engine/models/qwen3.5-2b",
+     "off": ""
+    }
+   },
+   "assets": [
+    "qwen3.5-2b"
+   ],
+   "docs": "docs/server.md",
+   "note": "Qwen3.5-2B, 3.60 GiB in the live memory split. When memory runs short it unloads and loads again later."
+  },
+  {
+   "id": "laya",
+   "label": "Laya decision models",
+   "group": "roles",
+   "what": "Three tiny classifiers that answer the conductor's quick questions, like what kind of request this is, in milliseconds.",
+   "default": false,
+   "with_parent": true,
+   "required": false,
+   "memory_gib": 1.6,
+   "memory_max_gib": null,
+   "elastic": false,
+   "disk_gb": 2.3,
+   "depends_on": [
+    "conductor"
+   ],
+   "conflicts": [],
+   "knobs": {
+    "TANDEM_ENGINE_DECIDER_MODELS": {
+     "on": "laya-english,laya-multilingual,laya-typed-decisions",
+     "off": ""
+    }
+   },
+   "assets": [
+    "laya"
+   ],
+   "docs": "docs/server.md",
+   "note": "Without them every turn falls back to the profile's default level."
+  },
+  {
+   "id": "vision",
+   "label": "Vision",
+   "group": "features",
+   "what": "Lets the model read images you send with a message, and the screenshots its tools take.",
+   "default": true,
+   "required": false,
+   "memory_gib": 0.5,
+   "memory_max_gib": 1.0,
+   "elastic": false,
+   "disk_gb": 0.0,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "VISION": {
+     "on": "on",
+     "off": "off"
+    }
+   },
+   "assets": [],
+   "docs": "docs/hy4.1-flash.md",
+   "note": "The checkpoint's 27-layer SigLIP2 ViT and 2x2 merger ship inside the EXL3 pack at 5 bits (0.48 GB loaded on device), evaluated in fp32 with TF32 off; the extra 0.5 GiB is the cache of encoded images (--image-cache-mb 512)."
+  },
+  {
+   "id": "prompt_cache",
+   "label": "Conversation cache",
+   "group": "caches",
+   "what": "Keeps the conversation the model is in, so the next turn starts where the last one ended instead of reading everything again.",
+   "default": true,
+   "required": false,
+   "memory_gib": 0.0,
+   "memory_max_gib": 2.5,
+   "elastic": true,
+   "disk_gb": 0.0,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "RESIDENT_GB": {
+     "on": "2.5",
+     "off": "0"
+    }
+   },
+   "assets": [],
+   "docs": "docs/caches.md",
+   "note": "Resident prefix with anchors every 4,096 tokens and end-of-turn prompt-pass re-read for exact cache parity."
+  },
+  {
+   "id": "state_store",
+   "label": "State store",
+   "group": "caches",
+   "what": "Saves the model's state after short chats, so the same start a second time costs nothing.",
+   "default": true,
+   "required": false,
+   "memory_gib": 0.0,
+   "memory_max_gib": 2.0,
+   "elastic": true,
+   "disk_gb": 0.0,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "CACHE_GB": {
+     "on": "2",
+     "off": "0"
+    }
+   },
+   "assets": [],
+   "docs": "docs/caches.md",
+   "note": null
+  },
+  {
+   "id": "response_cache",
+   "label": "Response cache",
+   "group": "caches",
+   "what": "Answers an identical greedy request again from memory, without running the model.",
+   "default": false,
+   "required": false,
+   "memory_gib": 0.25,
+   "memory_max_gib": null,
+   "elastic": false,
+   "disk_gb": 0.0,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "RESPONSE_CACHE": {
+     "on": "on",
+     "off": "off"
+    }
+   },
+   "assets": [],
+   "docs": "docs/caches.md",
+   "note": "Off by default. Useful for scripts repeating identical requests; never for benchmarks."
+  },
+  {
+   "id": "disk_tier",
+   "label": "Disk cache",
+   "group": "disk",
+   "what": "Keeps the start of long prompts on the SSD, so a long agent session or a returning chat starts in seconds.",
+   "default": true,
+   "required": false,
+   "memory_gib": 0.0,
+   "memory_max_gib": null,
+   "elastic": false,
+   "disk_gb": 16.0,
+   "depends_on": [],
+   "conflicts": [],
+   "knobs": {
+    "QSE_DISK_CACHE": {
+     "on": null,
+     "off": "off"
+    }
+   },
+   "assets": [],
+   "docs": "docs/caches.md",
+   "note": "Scoped per profile; stale fingerprints are swept automatically."
+  },
+  {
+   "id": "nvme_spill",
+   "label": "Session spill",
+   "group": "disk",
+   "what": "Moves a paused conversation to the SSD instead of dropping it, and brings it back on its next turn.",
+   "default": true,
+   "required": false,
+   "memory_gib": 0.0,
+   "memory_max_gib": null,
+   "elastic": false,
+   "disk_gb": 64.0,
+   "depends_on": [
+    "disk_tier"
+   ],
+   "conflicts": [],
+   "knobs": {
+    "SESSION_SPILL": {
+     "on": "on",
+     "off": "off"
+    }
+   },
+   "assets": [],
+   "docs": "docs/caches.md",
+   "note": "Compressed, up to SESSION_SPILL_GB (64 GB), inside the disk cache's folder."
+  }
+ ],
+ "parallelism": {
+  "slots": {
+   "min": 1,
+   "max": 8,
+   "default": 8,
+   "engine_max": 64,
+   "engine_max_reason": null
+  },
+  "window": {
+   "min": 8192,
+   "max": 262144,
+   "default": 262144,
+   "step": 4096
+  },
+  "kv_pool": {
+   "default": true
+  },
+  "floor_gb": {
+   "min": 10,
+   "max": 40,
+   "default": 15
+  },
+  "kv_hard_floor_gb": 10,
+  "kv_bytes_per_token": 16896,
+  "typical_fill_tokens": 32768,
+  "side_slot_const_gib": 0.0,
+  "knobs": {
+   "slots": "QSE_PARALLEL",
+   "window": "MAX_LEN",
+   "side_window": "QSE_SIDE_MAX_LEN",
+   "kv_pool": "QSE_KV_POOL",
+   "floor_gb": "QSE_PARALLEL_FLOOR_GB"
+  },
+  "fixed": {}
+ },
+ "methods": [
+  {
+   "id": "reasoning_effort",
+   "label": "Thinking effort",
+   "what": "Whether the model thinks before it answers when a client does not say. Hy4.1-flash uses a two-mode template (no_think and high); on the engine alone, default medium thinking runs in mode high with an 8,192-token thinking cap, and xhigh or max also map cleanly to high without an external cap.",
+   "type": "enum",
+   "options": [
+    {
+     "value": "medium",
+     "label": "on (mode high, up to 8,192 thinking tokens)"
+    },
+    {
+     "value": "off",
+     "label": "off"
+    }
+   ],
+   "default": "medium",
+   "recommended": "medium",
+   "knob": "REASONING_EFFORT",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "default_max_tokens",
+   "label": "Default answer length",
+   "what": "The longest answer, in tokens, when a client does not set max_tokens.",
+   "type": "int",
+   "min": 1024,
+   "max": 262144,
+   "default": 32768,
+   "recommended": 32768,
+   "knob": "DEFAULT_MAX_TOKENS",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "request_timeout",
+   "label": "Request time limit",
+   "what": "Seconds one request may run before the engine stops it.",
+   "type": "int",
+   "min": 60,
+   "max": 14400,
+   "default": 3600,
+   "recommended": 3600,
+   "knob": "REQUEST_TIMEOUT",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "max_queue",
+   "label": "Queue length",
+   "what": "How many requests may wait for a free slot before new ones are turned away.",
+   "type": "int",
+   "min": 1,
+   "max": 64,
+   "default": 8,
+   "recommended": 8,
+   "knob": "MAX_QUEUE",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "queue_timeout",
+   "label": "Queue wait",
+   "what": "Seconds a request may wait in the queue before it gets an error.",
+   "type": "int",
+   "min": 10,
+   "max": 3600,
+   "default": 240,
+   "recommended": 240,
+   "knob": "QUEUE_TIMEOUT",
+   "docs": "docs/server.md"
+  }
+ ],
+ "advanced": [
+  {
+   "id": "port",
+   "label": "Port",
+   "what": "The port the API and the dashboard answer on.",
+   "type": "int",
+   "min": 1024,
+   "max": 65535,
+   "default": 8000,
+   "recommended": 8000,
+   "knob": "PORT",
+   "docs": "docs/operations.md"
+  },
+  {
+   "id": "host",
+   "label": "Listen on",
+   "what": "The whole network, or only this machine.",
+   "type": "enum",
+   "options": [
+    {
+     "value": "0.0.0.0",
+     "label": "the whole network"
+    },
+    {
+     "value": "127.0.0.1",
+     "label": "this machine only"
+    }
+   ],
+   "default": "0.0.0.0",
+   "recommended": "0.0.0.0",
+   "knob": "HOST",
+   "docs": "docs/operations.md"
+  },
+  {
+   "id": "served_model",
+   "label": "Raw engine name",
+   "what": "The model name of the raw engine. With the conductor on, clients see TandemLLM and this name is a hidden alias.",
+   "type": "string",
+   "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+   "default": "qwen38-spark-engine",
+   "recommended": "qwen38-spark-engine",
+   "knob": "SERVED_MODEL",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "dashboard_login",
+   "label": "Dashboard login",
+   "what": "With an admin password set, on makes the dashboard ask for it too.",
+   "type": "enum",
+   "options": [
+    {
+     "value": "off",
+     "label": "off"
+    },
+    {
+     "value": "on",
+     "label": "on"
+    }
+   ],
+   "default": "off",
+   "recommended": "off",
+   "knob": "QSE_DASHBOARD_LOGIN",
+   "docs": "docs/server.md"
+  },
+  {
+   "id": "admin_password",
+   "label": "Admin password",
+   "what": "Without one, anyone who reaches the port can change the setup. Generate writes a random one into secrets.env on the box; read it there with cat.",
+   "type": "enum",
+   "options": [
+    {
+     "value": "keep",
+     "label": "keep as it is"
+    },
+    {
+     "value": "generate",
+     "label": "generate one"
+    }
+   ],
+   "default": "keep",
+   "recommended": "keep",
+   "knob": null,
+   "docs": "docs/operations.md"
+  }
+ ],
+ "contract_version": "1.0",
+ "wizard_fields": [
+  {
+   "index": 0,
+   "id": "models",
+   "label": "Models",
+   "fields": []
+  },
+  {
+   "index": 1,
+   "id": "overview",
+   "label": "Model",
+   "fields": []
+  },
+  {
+   "index": 2,
+   "id": "weights",
+   "label": "Weights",
+   "fields": [
+    {
+     "field": "profile",
+     "label": "Weight profile",
+     "type": "enum",
+     "options": [
+      "hy41-3.56"
+     ]
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "id": "components",
+   "label": "Tools",
+   "fields": [
+    {
+     "field": "conductor",
+     "label": "Chat (beta)",
+     "type": "bool"
+    },
+    {
+     "field": "narrator",
+     "label": "Narrator",
+     "type": "bool"
+    },
+    {
+     "field": "laya",
+     "label": "Laya decision models",
+     "type": "bool"
+    },
+    {
+     "field": "vision",
+     "label": "Vision",
+     "type": "bool"
+    },
+    {
+     "field": "prompt_cache",
+     "label": "Conversation cache",
+     "type": "bool"
+    },
+    {
+     "field": "state_store",
+     "label": "State store",
+     "type": "bool"
+    },
+    {
+     "field": "response_cache",
+     "label": "Response cache",
+     "type": "bool"
+    },
+    {
+     "field": "disk_tier",
+     "label": "Disk cache",
+     "type": "bool"
+    },
+    {
+     "field": "nvme_spill",
+     "label": "Session spill",
+     "type": "bool"
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "id": "parallelism",
+   "label": "Parallelism and memory",
+   "fields": [
+    {
+     "field": "slots",
+     "label": "Parallel lanes",
+     "type": "int",
+     "min": 1,
+     "max": 64
+    },
+    {
+     "field": "window",
+     "label": "Context window, every lane",
+     "type": "int",
+     "min": 8192,
+     "max": 262144
+    },
+    {
+     "field": "kv_pool",
+     "label": "Shared KV pool",
+     "type": "bool"
+    },
+    {
+     "field": "floor_gb",
+     "label": "Memory kept free (GiB)",
+     "type": "number",
+     "min": 10,
+     "max": 40
+    }
+   ]
+  },
+  {
+   "index": 5,
+   "id": "methods",
+   "label": "Methods and advanced",
+   "fields": [
+    {
+     "field": "reasoning_effort",
+     "label": "Thinking effort",
+     "type": "enum",
+     "options": [
+      "medium",
+      "off"
+     ]
+    },
+    {
+     "field": "default_max_tokens",
+     "label": "Default answer length",
+     "type": "int",
+     "min": 1024,
+     "max": 262144
+    },
+    {
+     "field": "request_timeout",
+     "label": "Request time limit",
+     "type": "int",
+     "min": 60,
+     "max": 14400
+    },
+    {
+     "field": "max_queue",
+     "label": "Queue length",
+     "type": "int",
+     "min": 1,
+     "max": 64
+    },
+    {
+     "field": "queue_timeout",
+     "label": "Queue wait",
+     "type": "int",
+     "min": 10,
+     "max": 3600
+    },
+    {
+     "field": "port",
+     "label": "Port",
+     "type": "int",
+     "min": 1024,
+     "max": 65535
+    },
+    {
+     "field": "host",
+     "label": "Listen on",
+     "type": "enum",
+     "options": [
+      "0.0.0.0",
+      "127.0.0.1"
+     ]
+    },
+    {
+     "field": "served_model",
+     "label": "Raw engine name",
+     "type": "string",
+     "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+    },
+    {
+     "field": "dashboard_login",
+     "label": "Dashboard login",
+     "type": "enum",
+     "options": [
+      "off",
+      "on"
+     ]
+    },
+    {
+     "field": "admin_password",
+     "label": "Admin password",
+     "type": "enum",
+     "options": [
+      "keep",
+      "generate"
+     ]
+    }
+   ]
+  },
+  {
+   "index": 6,
+   "id": "review",
+   "label": "Review",
+   "fields": []
+  },
+  {
+   "index": 7,
+   "id": "install",
+   "label": "Install",
+   "fields": []
+  }
+ ]
+}
