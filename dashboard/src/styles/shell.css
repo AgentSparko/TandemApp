@@ -1156,6 +1156,8 @@ qse-fleet-page {
 }
 .shell:not([data-w='desk']).has-own-panel .lpanel {
   left: var(--strip-w);
+}
+.shell:not([data-w='desk']):not(.drw-left).has-own-panel .lpanel {
   transform: translateX(calc(-100% - var(--strip-w) - 8px));
 }
 .shell:not([data-w='desk']) .lpanel-in,
@@ -1189,6 +1191,7 @@ qse-fleet-page {
   z-index: 75;
 }
 .shell.drw-left .lpanel,
+.shell:not([data-w='desk']).drw-left .lpanel,
 .shell.drw-right .ctx {
   transform: none;
 }

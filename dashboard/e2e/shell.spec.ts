@@ -179,8 +179,9 @@ test.describe('TandemApp shell (VIS-242)', () => {
     // Expanded menu panel hides the icon strip so icons are never doubled
     expect(await page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
     for (const [id, sel, crumb] of PAGES) {
-      const stripOpen = (await page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)) >= 40;
-      const target = stripOpen ? page.locator(`.istrip a.strip-i[data-section="${id}"]`) : page.locator(`.lpanel .nav-i[data-section="${id}"]`);
+      const hasOwn = (await page.locator('.shell.has-own-panel').count()) > 0;
+      const target = hasOwn ? page.locator(`.istrip a.strip-i[data-section="${id}"]`) : page.locator(`.lpanel .nav-i[data-section="${id}"]`);
+      if (hasOwn) await expect.poll(() => page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(44);
       await target.click();
       await expect(page.locator(sel).first(), id).toBeVisible();
       await expect(page.locator('.istrip a.strip-i.is-on')).toHaveAttribute('data-section', id);

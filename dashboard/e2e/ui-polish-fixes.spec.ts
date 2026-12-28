@@ -197,9 +197,26 @@ test.describe('UI polish & fixes', () => {
     await page.locator('.lpanel .nav-i[data-section="chat"]').click();
     await expect(page.locator('.shell')).toHaveClass(/has-own-panel/);
     await expect.poll(() => page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(44);
-    await expect(page.locator('.lpanel qse-chat-rail')).toBeVisible();
+    await expect(page.locator('.lpanel qse-chat-rail .ch-new')).toBeInViewport();
 
-    // Tablet (820px): opening left drawer on Overview anchors .lpanel at x=0 (covering .istrip)
+    // Tablet (820px) on Chat: opening left drawer slides Chat's conversation history sidebar into viewport
+    await page.setViewportSize({ width: 820, height: 1000 });
+    await expect(page.locator('.shell')).toHaveAttribute('data-w', 'tablet');
+    await page.locator('.side-btn[data-side="left"]').click();
+    await expect(page.locator('.lpanel qse-chat-rail .ch-new')).toBeInViewport();
+    await expect.poll(() => page.locator('.lpanel').evaluate((el) => Math.round(el.getBoundingClientRect().left))).toBeGreaterThanOrEqual(44);
+    await page.keyboard.press('Escape');
+
+    // Phone (375px) on Chat: opening left drawer shows both .istrip and Chat's history rail in viewport
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(page.locator('.shell')).toHaveAttribute('data-w', 'phone');
+    await page.locator('.side-btn[data-side="left"]').click();
+    await expect(page.locator('.istrip')).toBeInViewport();
+    await expect(page.locator('.lpanel qse-chat-rail .ch-new')).toBeInViewport();
+    await expect.poll(() => page.locator('.lpanel').evaluate((el) => Math.round(el.getBoundingClientRect().left))).toBeGreaterThanOrEqual(44);
+    await page.keyboard.press('Escape');
+
+    // Tablet (820px) on Overview: opening left drawer anchors .lpanel at x=0 (covering .istrip)
     await page.setViewportSize({ width: 820, height: 1000 });
     await page.locator('.istrip a.strip-i[data-section="overview"]').click();
     await expect(page.locator('.shell')).toHaveAttribute('data-w', 'tablet');
@@ -208,7 +225,7 @@ test.describe('UI polish & fixes', () => {
     await expect.poll(() => page.locator('.lpanel').evaluate((el) => Math.round(el.getBoundingClientRect().left))).toBe(0);
     await page.keyboard.press('Escape');
 
-    // Phone (375px): opening left drawer on Overview shows ONLY .lpanel at x=0 (.istrip hidden)
+    // Phone (375px) on Overview: opening left drawer shows ONLY .lpanel at x=0 (.istrip hidden)
     await page.setViewportSize({ width: 375, height: 812 });
     await expect(page.locator('.shell')).toHaveAttribute('data-w', 'phone');
     await page.locator('.side-btn[data-side="left"]').click();
