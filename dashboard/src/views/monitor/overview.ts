@@ -7,7 +7,8 @@
 
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { fleet, isSpark, memberHref, membersWord, METRICS, NO_FIGURES, type FleetEvent, type FleetLink, type FleetTopology, type MetricKey, type MetricSeries, type NodeMemory } from '../../api/fleet';
+import { api } from '../../api/client';
+import { fleet, isSpark, memberHref, membersWord, METRICS, NO_FIGURES, type FleetDeployment, type FleetEvent, type FleetLink, type FleetTopology, type MetricKey, type MetricSeries, type NodeMemory } from '../../api/fleet';
 import type { Summary } from '../../api/types';
 import type { ChartEvent } from '../../charts/fleet-chart';
 import '../../charts/fleet-chart';
@@ -19,6 +20,7 @@ import type { View } from '../../lib/router';
 import { scopeSource } from '../../lib/scope';
 import type { Loadable } from '../../ui/base';
 import { nodeChip } from '../../ui/node-chip';
+import '../../ui/model-list';
 import { MonitorPage } from './base';
 import { alertCard, clock, eventRow, fmt, inspector, memBar, members, serves, signInCard, span, sparkline, tile, typeBadge } from './bits';
 import { acknowledge, chartEvents, checkSession, fromFleet, needsSignIn, onSession } from './data';
@@ -45,7 +47,11 @@ export class QseOverview extends MonitorPage {
   @state() private absent = false;
   @state() private acking = '';
   @state() private ackError = '';
+  @state() private showAllDeps = false;
+  @state() private depFilter = '';
   private offSession: (() => void) | null = null;
+  private lastDepProbeAt = 0;
+  private lastDepScopeKey = '';
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -59,6 +65,7 @@ export class QseOverview extends MonitorPage {
   protected scopeChanged(): void {
     this.chart = null;
     this.depScoped = null;
+    this.depFilter = '';
   }
 
   protected async load(isCurrent: () => boolean): Promise<void> {
@@ -69,21 +76,22 @@ export class QseOverview extends MonitorPage {
       if (isCurrent()) this.absent = true;
       return;
     }
-    const nowAns = await Promise.all(NOW_KEYS.map((k) => series(k, '5m').catch(() => null)));
-    const [chart, power, mem, evs, acks, deps] = await Promise.all([
+    // Load the scoped range chart and live node figures first without blocking behind dozens of
+    // per-deployment metric calls (a provider with 70+ cloud models would otherwise stall range switches).
+    const [nowAns, chart, power, mem, evs, acks, scoped] = await Promise.all([
+      Promise.all(NOW_KEYS.map((k) => series(k, '5m').catch(() => null))),
       series('tps', s.range, scopeSource(s)).catch(() => null),
       series('power', '24h').catch(() => null),
       fleet.memory().catch(() => null),
       fleet.events({ limit: 6 }).catch(() => null),
       fleet.events({ type: ['alert'], limit: 30 }).catch(() => null),
-      Promise.all((this.fleetState?.deployments ?? []).map((d) => series('tps', '5m', `deployment:${d.id}`).then((m) => [d.id, m.series.reduce((a, x) => a + (lastValue(x.values) ?? 0), 0)] as const).catch(() => [d.id, null] as const))),
+      s.kind === 'deployment' && s.id
+        ? Promise.all([series('tps', '5m', `deployment:${s.id}`).catch(() => null), series('req', '5m', `deployment:${s.id}`).catch(() => null)]).then(([t, r]) => {
+            const sum = (m: MetricSeries | null) => (m ? aggregateNow(m.series.map((x) => ({ v: lastValue(x.values) })), 'sum') : null);
+            return { tps: sum(t), req: sum(r) };
+          })
+        : Promise.resolve(null),
     ]);
-    let scoped: { tps: number | null; req: number | null } | null = null;
-    if (s.kind === 'deployment' && s.id) {
-      const [t, r] = await Promise.all([series('tps', '5m', `deployment:${s.id}`).catch(() => null), series('req', '5m', `deployment:${s.id}`).catch(() => null)]);
-      const sum = (m: MetricSeries | null) => (m ? aggregateNow(m.series.map((x) => ({ v: lastValue(x.values) })), 'sum') : null);
-      scoped = { tps: sum(t), req: sum(r) };
-    }
     const marks = chart ? await chartEvents(chart.t0).catch(() => []) : [];
     if (!isCurrent()) return;
     this.absent = false;
@@ -100,7 +108,6 @@ export class QseOverview extends MonitorPage {
     if (mem) this.memory = mem.nodes;
     if (evs) this.events = evs.events;
     if (acks) this.alertEvents = acks.events;
-    this.depRate = Object.fromEntries(deps);
     this.depScoped = scoped;
     if (power) {
       const from = midnight(Date.now() / 1000);
@@ -108,6 +115,72 @@ export class QseOverview extends MonitorPage {
       const per = power.series.map((x) => [x.node, energyKWh(x.values, power.t0, power.step_s, from, Math.max(from, to))] as const);
       this.energy = { kwh: Object.fromEntries(per.map(([n, e]) => [n, e.kwh])), covered: per.length ? Math.max(...per.map(([, e]) => e.covered)) : 0 };
     }
+    refreshContext();
+
+    // Secondary non-blocking pass: fetch 5m per-deployment rates bounded cleanly so large cloud
+    // catalogs (70-100+ models) never trigger an N-request storm on load or time-range switches.
+    const allDeps = this.fleetState?.deployments ?? [];
+    const scopeKey = `${s.kind}:${s.id ?? ''}:${allDeps.length}`;
+    if (scopeKey === this.lastDepScopeKey && Date.now() - this.lastDepProbeAt < 9000) return;
+
+    const nodeTps = now.tps ?? this.fleetState?.tps ?? {};
+    const depsByNode = new Map<string, FleetDeployment[]>();
+    for (const d of allDeps) {
+      for (const m of d.members) {
+        const list = depsByNode.get(m);
+        if (list) list.push(d);
+        else depsByNode.set(m, [d]);
+      }
+    }
+    const LARGE_NODE = 12;
+    const MAX_PROBES = 12;
+    const largeActiveNodes = new Set<string>();
+    for (const [nid, list] of depsByNode) {
+      if (list.length > LARGE_NODE && (nodeTps[nid] ?? 0) > 0) largeActiveNodes.add(nid);
+    }
+    const toProbe = (allDeps.length <= 10
+      ? allDeps
+      : allDeps.filter(
+          (d) =>
+            d.status === 'serving' &&
+            d.members.some((m) => (nodeTps[m] ?? 0) > 0 && !largeActiveNodes.has(m)),
+        )
+    ).slice(0, MAX_PROBES);
+    const probeSet = new Set(toProbe.map((d) => d.id));
+    const rates: Record<string, number | null> = {};
+    for (const d of allDeps) {
+      if (!probeSet.has(d.id)) rates[d.id] = d.status === 'serving' ? 0 : null;
+    }
+    const [probed, par] = await Promise.all([
+      toProbe.length
+        ? Promise.all(
+            toProbe.map((d) =>
+              series('tps', '5m', `deployment:${d.id}`)
+                .then((m) => [d.id, m.series.reduce((a, x) => a + (lastValue(x.values) ?? 0), 0)] as const)
+                .catch(() => [d.id, null] as const),
+            ),
+          )
+        : Promise.resolve([] as readonly (readonly [string, number | null])[]),
+      largeActiveNodes.size ? api.parallel().catch(() => null) : Promise.resolve(null),
+    ]);
+    if (!isCurrent()) return;
+    this.lastDepScopeKey = scopeKey;
+    this.lastDepProbeAt = Date.now();
+    for (const [id, r] of probed) rates[id] = r;
+    if (par && largeActiveNodes.size) {
+      // Single-request attribution for large cloud nodes (e.g., 75+ catalog models) using live lanes
+      const modelRates = new Map<string, number>();
+      for (const lane of par.lanes ?? []) {
+        const tps = lane.decode_now ?? lane.decode_avg ?? (lane.state !== 'done' ? 1 : 0);
+        if (tps > 0 && lane.model) modelRates.set(lane.model, (modelRates.get(lane.model) ?? 0) + tps);
+      }
+      for (const d of allDeps) {
+        if (!d.members.some((m) => largeActiveNodes.has(m))) continue;
+        const hit = modelRates.get(d.api_id) ?? modelRates.get(d.model) ?? modelRates.get(d.name);
+        if (hit && hit > 0) rates[d.id] = hit;
+      }
+    }
+    this.depRate = rates;
     refreshContext();
   }
 
@@ -138,9 +211,19 @@ export class QseOverview extends MonitorPage {
         ${sec('Latest events', this.events.length ? html`<div class="ev-list is-compact">${this.events.slice(0, 5).map((e) => eventRow(e, f.nodes, f.deployments, this.topo?.host.name))}</div>` : html`<p class="muted small">No events yet.</p>`)}
         ${sec(
           'Sparks',
-          html`<div class="ctx-nodes">${f.nodes.map(
-            (n) => html`<a class="mini-now" href=${memberHref(n)} data-node=${n.id}><span>${nodeChip(n)}<span class="mini-dep">${f.deployments.filter((d) => d.members.includes(n.id)).map((d) => d.name).join(' · ')}</span></span><span class="num small">${fmt(this.now.tps?.[n.id] ?? f.tps[n.id])} <span class="muted">tok/s</span></span></a>`,
-          )}</div>`,
+          html`<div class="ctx-nodes">${f.nodes.map((n) => {
+            const items = f.deployments
+              .filter((d) => d.members.includes(n.id))
+              .sort((a, b) => (this.depRate[b.id] ?? 0) - (this.depRate[a.id] ?? 0))
+              .map((d) => ({ name: d.name, active: (this.depRate[d.id] ?? 0) > 0 }));
+            return html`<div class="mini-now" data-node=${n.id}>
+              <a class="mini-now-h" href=${memberHref(n)}>
+                ${nodeChip(n)}
+                <span class="num small mini-now-rate">${fmt(this.now.tps?.[n.id] ?? f.tps[n.id])} <span class="muted">tok/s</span></span>
+              </a>
+              ${items.length ? html`<div class="mini-dep"><qse-model-list .items=${items} .limit=${3} compact .maxHeight=${150}></qse-model-list></div>` : nothing}
+            </div>`;
+          })}</div>`,
         )}`,
     };
   }
@@ -293,38 +376,85 @@ export class QseOverview extends MonitorPage {
           const v = (k: MetricKey) => this.nowOf(k)[n.id] ?? null;
           const alert = n.status === 'alert';
           const be = !isSpark(n);
-          return html`<a class="ncard ${alert ? 'is-alert' : ''} ${n.status === 'off' ? 'is-off' : ''}" href=${memberHref(n)} style=${`--nc:var(--n${((n.colour - 1) % 4) + 1})`} data-node=${n.id}>
-            <div class="ncard-h">${nodeChip(n, { lg: true })}<span class="small ${alert ? 'warn-ink' : n.status === 'off' ? 'err-ink' : 'muted'}">${n.status === 'up' ? 'up' : n.status_text}</span></div>
-            <div class="ncard-serves small">${serves(n, f.deployments)}</div>
+          const href = memberHref(n);
+          const onCardClick = (e: Event) => {
+            if ((e.target as HTMLElement).closest('a,button,input,qse-model-list')) return;
+            location.hash = href;
+          };
+          return html`<article class="ncard ${alert ? 'is-alert' : ''} ${n.status === 'off' ? 'is-off' : ''}" style=${`--nc:var(--n${((n.colour - 1) % 4) + 1})`} data-node=${n.id} @click=${onCardClick}>
+            <div class="ncard-h">${nodeChip(n, { lg: true, href })}<span class="small ${alert ? 'warn-ink' : n.status === 'off' ? 'err-ink' : 'muted'}">${n.status === 'up' ? 'up' : n.status_text}</span></div>
+            <div class="ncard-serves small">${serves(n, f.deployments, this.depRate)}</div>
             ${be ? html`<p class="xs muted" data-no-figures>${NO_FIGURES}</p>` : memBar(this.memory.find((m) => m.node === n.id), true)}
             <div class="ncard-nums"><span>tok/s<b class="num" data-num="tps">${fmt(v('tps'))}</b></span><span>GPU °C<b class="num ${(v('temp') ?? 0) >= 85 ? 'warn-ink' : ''}" data-num="temp">${fmt(v('temp'))}</b></span><span>W<b class="num" data-num="power">${fmt(v('power'))}</b></span></div>
             ${sparkline(this.spark[n.id] ?? [], n.colour, 30, `${n.alias} decode, last 3 minutes`)}
             <div class="ncard-foot xs muted"><span>${be ? `${n.hw} · ${n.address}` : n.owned ? `owned · ${n.address}` : `rented${n.lease_end ? ` · lease ${span(n.lease_end - Date.now() / 1000)}` : ''}`}</span><span class="num">${be ? '' : `v${n.version || '—'}`}</span></div>
             ${alert ? html`<div class="alert-line small"><span aria-hidden="true">⚠</span><span>${n.status_text}</span></div>` : nothing}
-          </a>`;
+          </article>`;
         })}
       </div>
     </section>`;
   }
 
+  private isDepActive(d: FleetDeployment): boolean {
+    if ((this.depRate[d.id] ?? 0) > 0) return true;
+    return d.status === 'degraded' || d.status === 'starting' || d.status === 'down';
+  }
+
   private deployments(): TemplateResult {
     const f = this.fleetState!;
     const ids = new Set(this.inScope.map((n) => n.id));
-    const deps = f.deployments.filter((d) => d.members.some((m) => ids.has(m)));
+    const allDeps = f.deployments
+      .filter((d) => d.members.some((m) => ids.has(m)))
+      .sort((a, b) => {
+        const ra = this.depRate[a.id] ?? -1;
+        const rb = this.depRate[b.id] ?? -1;
+        if (rb !== ra) return rb - ra;
+        const oa = this.isDepActive(a) ? 0 : a.status === 'serving' ? 1 : 2;
+        const ob = this.isDepActive(b) ? 0 : b.status === 'serving' ? 1 : 2;
+        return oa - ob || a.name.localeCompare(b.name);
+      });
+    const activeDeps = allDeps.filter((d) => this.isDepActive(d));
+    const idleCount = allDeps.length - activeDeps.length;
+    const base = this.showAllDeps ? allDeps : activeDeps;
+    const showSearch = this.showAllDeps && allDeps.length > 8;
+    const q = showSearch ? this.depFilter.trim().toLowerCase() : '';
+    const shown = q ? base.filter((d) => d.name.toLowerCase().includes(q) || d.api_id.toLowerCase().includes(q)) : base;
     const glyph = { serving: '●', starting: '◐', degraded: '◐', down: '○', stopped: '○' } as const;
     return html`<section class="panel" data-panel="deployments">
-      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Deployments</h2><p class="panel-sub">One API; each deployment is routed to its Sparks</p></div><div class="panel-tools"><a class="btn btn-ghost btn-sm" href="#/models">Models</a></div></header>
-      ${deps.length
-        ? deps.map(
-            (d) => html`<div class="dep-row" data-dep=${d.id}>
+      <header class="panel-head">
+        <div class="panel-titles">
+          <h2 class="panel-title">Deployments</h2>
+          <p class="panel-sub">${this.showAllDeps ? `All ${allDeps.length} deployments in scope` : `${activeDeps.length} active${idleCount ? ` · ${idleCount} idle hidden` : ''} · One API routed to its Sparks`}</p>
+        </div>
+        <div class="panel-tools">
+          ${allDeps.length > 0
+            ? html`<div class="seg" role="group" aria-label="Deployment filter">
+                <button type="button" class="seg-btn ${!this.showAllDeps ? 'is-on' : ''}" aria-pressed=${!this.showAllDeps} data-dep-filter="active" @click=${() => ((this.showAllDeps = false), (this.depFilter = ''))}>Active <span class="num">${activeDeps.length}</span></button>
+                <button type="button" class="seg-btn ${this.showAllDeps ? 'is-on' : ''}" aria-pressed=${this.showAllDeps} data-dep-filter="all" @click=${() => (this.showAllDeps = true)}>All <span class="num">${allDeps.length}</span></button>
+              </div>`
+            : nothing}
+          <a class="btn btn-ghost btn-sm" href="#/models">Models</a>
+        </div>
+      </header>
+      ${this.showAllDeps && allDeps.length > 8
+        ? html`<div class="dep-search-bar"><input type="search" class="ml-search" placeholder=${`Filter ${allDeps.length} deployments`} aria-label="Filter deployments" .value=${this.depFilter} @input=${(e: Event) => (this.depFilter = (e.target as HTMLInputElement).value)} /></div>`
+        : nothing}
+      ${shown.length
+        ? html`<div class=${this.showAllDeps && shown.length > 8 ? 'dep-list dep-list-scroll' : 'dep-list'}>${shown.map(
+            (d) => html`<div class="dep-row ${(this.depRate[d.id] ?? 0) > 0 ? 'is-active' : ''}" data-dep=${d.id}>
               <div class="dep-id"><b>${d.name}</b><div class="xs muted num">${[d.pack, d.api_id, d.role_of ? `role for ${f.deployments.find((x) => x.id === d.role_of)?.name ?? d.role_of}` : ''].filter(Boolean).join(' · ')}</div></div>
               ${typeBadge(d.type)}
               ${members(d, f.nodes)}
-              <span class="small ${d.status === 'serving' ? 'ok-ink' : d.status === 'starting' ? 'muted' : 'warn-ink'}" title=${d.status_text}><span aria-hidden="true">${glyph[d.status]}</span> ${d.status === 'serving' ? `${fmt(this.depRate[d.id])} tok/s` : d.status_text}</span>
+              <span class="small ${d.status === 'serving' ? ((this.depRate[d.id] ?? 0) > 0 ? 'ok-ink' : 'muted') : d.status === 'starting' ? 'muted' : 'warn-ink'}" title=${d.status_text}><span aria-hidden="true">${glyph[d.status]}</span> ${d.status === 'serving' ? `${fmt(this.depRate[d.id])} tok/s` : d.status_text}</span>
               <a class="btn btn-ghost btn-sm" href="#/models">Open</a>
             </div>`,
-          )
-        : html`<p class="muted small">Nothing deployed in this scope.</p>`}
+          )}</div>`
+        : allDeps.length && !this.showAllDeps
+          ? html`<div class="dep-empty">
+              <span class="muted small">No models actively decoding right now (${allDeps.length} idle in scope).</span>
+              <button type="button" class="btn btn-ghost btn-sm" data-dep-show-all @click=${() => (this.showAllDeps = true)}>Show all (${allDeps.length})</button>
+            </div>`
+          : html`<p class="muted small">${q ? `No deployments match “${this.depFilter}”.` : 'Nothing deployed in this scope.'}</p>`}
     </section>`;
   }
 

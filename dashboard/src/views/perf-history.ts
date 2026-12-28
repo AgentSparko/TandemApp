@@ -7,12 +7,14 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { api, describeError } from '../api/client';
+import type { Range } from '../api/fleet';
 import type { BackendRef, Usage } from '../api/types';
 import { compact, ms } from '../lib/format';
 import { onFleet, type FleetState } from '../lib/fleet-state';
 import { backendName, relayedBackends } from '../lib/relayed';
 import { poll, type Poller } from '../lib/poll';
-import { setParams } from '../lib/router';
+import { parseHash, setParams } from '../lib/router';
+import { onScope } from '../lib/scope';
 import { addDays, browserTz, todayKey } from '../lib/time';
 import { isFleet } from '../lib/where';
 import { LightElement, type Loadable } from '../ui/base';
@@ -31,15 +33,19 @@ export class QsePerfHistory extends LightElement {
   /** each relayed backend's history (a cloud model), drawn beside the engine's, never pooled */
   @state() private relayedHistory: { ref: BackendRef; usage: Usage }[] = [];
   @state() private fleet: FleetState | null = null;
+  @state() private pickedScopeRange: Range | null = (parseHash().params.get('range') as Range | null) ?? null;
   private tz = browserTz();
   private histPoll: Poller | null = null;
-  private offFleet: (() => void) | null = null;
+  private unsub: (() => void)[] = [];
   private lastKey = '';
 
-  /** the ledger's period; `range` is the scope bar's (5 min to 7 days) */
+  /** the ledger's period; follows `?period=` when set, else mirrors the scope bar's range (24h or 7d) */
   private get range(): HRange {
-    const r = this.params.get('period');
-    return r === '24h' || r === '30d' || r === '365d' ? r : '7d';
+    const p = this.params.get('period');
+    if (p === '24h' || p === '7d' || p === '30d' || p === '365d') return p;
+    const sr = this.pickedScopeRange ?? (this.params.get('range') as Range | null);
+    if (sr === '5m' || sr === '1h' || sr === '6h' || sr === '24h') return '24h';
+    return '7d';
   }
   /** with a fleet, the ledger's part says whose it is */
   private get ledgerTitle(): string {
@@ -56,15 +62,27 @@ export class QsePerfHistory extends LightElement {
     super.connectedCallback();
     this.histPoll = poll((isCurrent) => this.loadHistory(isCurrent), 60_000);
     this.histPoll.start();
-    this.offFleet = onFleet((f) => (this.fleet = f));
+    const onPick = (e: Event) => {
+      const r = (e as CustomEvent<Range>).detail;
+      if (r) this.pickedScopeRange = r;
+    };
+    window.addEventListener('qse:range-pick', onPick);
+    this.unsub.push(
+      () => window.removeEventListener('qse:range-pick', onPick),
+      onFleet((f) => (this.fleet = f)),
+      onScope((s) => {
+        if (this.pickedScopeRange !== s.range) this.pickedScopeRange = s.range;
+      }),
+    );
   }
   disconnectedCallback(): void {
     this.histPoll?.stop();
-    this.offFleet?.();
+    this.unsub.forEach((u) => u());
+    this.unsub = [];
     super.disconnectedCallback();
   }
   updated(changed: Map<string, unknown>): void {
-    if (changed.has('params')) {
+    if (changed.has('params') || changed.has('pickedScopeRange')) {
       const key = `${this.range}|${this.model}|${this.client}`;
       if (key !== this.lastKey) {
         this.lastKey = key;
@@ -110,7 +128,7 @@ export class QsePerfHistory extends LightElement {
   private renderHistory(): TemplateResult {
     const h = this.history;
     const rangeBtns = html`<div class="seg" role="radiogroup" aria-label="history range">
-      ${(['24h', '7d', '30d', '365d'] as HRange[]).map((r) => html`<button role="radio" aria-checked=${this.range === r} class="seg-btn ${this.range === r ? 'is-on' : ''}" @click=${() => setParams({ period: r === '7d' ? null : r })}>${r.replace(/(\d+)([hd])/, '$1 $2')}</button>`)}
+      ${(['24h', '7d', '30d', '365d'] as HRange[]).map((r) => html`<button role="radio" aria-checked=${this.range === r} class="seg-btn ${this.range === r ? 'is-on' : ''}" @click=${() => setParams({ period: r })}>${r.replace(/(\d+)([hd])/, '$1 $2')}</button>`)}
     </div>`;
     const dims = h.state === 'ready' ? h.data.dimensions : { models: [], clients: [] };
     const toolbar = html`<div class="toolbar">

@@ -247,6 +247,9 @@ export class QseBackends extends LightElement {
   /** Add a backend: the provider picked, and its Connect in flight or refused */
   @state() private pick: ProviderPick | null = null;
   @state() private connecting: { busy: boolean; error: string | null; confirm: boolean } = { busy: false, error: null, confirm: false };
+  @state() private showAllModels = false;
+  @state() private modelQuery = '';
+  private lastBackend: string | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   connectedCallback(): void {
@@ -257,6 +260,16 @@ export class QseBackends extends LightElement {
   disconnectedCallback(): void {
     if (this.timer) clearInterval(this.timer);
     super.disconnectedCallback();
+  }
+  updated(changed: Map<string, unknown>): void {
+    if (changed.has('params')) {
+      const sel = this.selected;
+      if (sel !== this.lastBackend) {
+        this.lastBackend = sel;
+        this.showAllModels = false;
+        this.modelQuery = '';
+      }
+    }
   }
 
   private get screen(): Screen {
@@ -840,14 +853,36 @@ export class QseBackends extends LightElement {
     void this.loadSeed();
     if (!rows.length) return panel('Models', emptyState('No models yet', b.models_mode === 'discover' ? 'The first health check lists them; Test runs one now.' : 'Add model ids in Edit.'), { id: 'models' });
     const groups = d.feature_groups;
+    const CAP = 10;
+    const many = rows.length > CAP;
+    const q = many ? this.modelQuery.trim().toLowerCase() : '';
+    const filtered = q ? rows.filter((m) => m.model.toLowerCase().includes(q) || (m.public_id ?? '').toLowerCase().includes(q)) : rows;
+    const openModel = this.params.get('model');
+    const shown = !many || this.showAllModels || q
+      ? filtered
+      : (() => {
+          const head = filtered.slice(0, CAP);
+          if (openModel && !head.some((m) => m.model === openModel)) {
+            const hit = filtered.find((m) => m.model === openModel);
+            if (hit) head[CAP - 1] = hit;
+          }
+          return head;
+        })();
+    const tools = many
+      ? html`<input type="search" class="ml-search bk-models-q" placeholder=${`Filter ${rows.length} models`} aria-label="Filter models" .value=${this.modelQuery} @input=${(e: Event) => (this.modelQuery = (e.target as HTMLInputElement).value)} />
+          <button type="button" class="btn btn-ghost btn-sm" data-model-toggle aria-expanded=${this.showAllModels} @click=${() => (this.showAllModels = !this.showAllModels)}>${this.showAllModels ? 'Show fewer' : `Show all (${rows.length})`}</button>`
+      : undefined;
     return panel(
       'Models',
-      html`<div class="table-scroll"><table class="table bk-models">
+      html`<div class="table-scroll ${many && (this.showAllModels || q) ? 'bk-models-scroll' : ''}"><table class="table bk-models">
           <thead><tr><th>model</th><th>public id</th><th class="num-col">context</th><th class="num-col" title="the largest max_tokens a request gets; empty: the provider's list, else none">max output</th><th class="num-col" title="USD per million tokens">input</th><th class="num-col">cached</th><th class="num-col">output</th><th>on</th><th></th></tr></thead>
-          <tbody>${rows.map((m) => this.renderModelRow(b, m, groups))}</tbody>
+          <tbody>${shown.length ? shown.map((m) => this.renderModelRow(b, m, groups)) : html`<tr><td colspan="9" class="muted small">No models match “${this.modelQuery}”.</td></tr>`}</tbody>
         </table></div>
+        ${many && !this.showAllModels && !q
+          ? html`<div class="ml-foot"><button type="button" class="ml-toggle" data-model-toggle @click=${() => (this.showAllModels = true)}>Show all ${rows.length} models</button><span class="xs faint num">+${rows.length - CAP} more</span></div>`
+          : nothing}
         <p class="panel-foot">Prices are USD per million tokens, applied to a row when it is written, so a later change does not rewrite history. ${this.seed?.as_of ? html`The fill button uses the public list prices of ${this.seed.as_of} shipped with this release; nothing is fetched and nothing is applied without a click.` : nothing} The feature switches act on chat completions while the backend’s harness is shadow or on (off relays every byte unchanged); each says what it resolves to, what it costs or loses on this backend, and what its extra requests cost over the last 24 hours.</p>`,
-      { sub: `${rows.filter((m) => m.present).length} listed by the backend`, id: 'models' },
+      { sub: `${rows.filter((m) => m.present).length} listed by the backend`, id: 'models', tools },
     );
   }
 

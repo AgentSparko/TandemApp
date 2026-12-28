@@ -20,18 +20,25 @@ import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { repeat } from 'lit/directives/repeat.js';
 import { api, describeError } from '../api/client';
+import { fleet, RANGES, type MetricSeries } from '../api/fleet';
 import { colorVar } from '../charts/chart-base';
+import '../charts/fleet-chart';
+import type { ChartEvent } from '../charts/fleet-chart';
+import type { NodeSeries } from '../charts/modes';
 import '../charts/stack';
 import { compact, exact, money, ms, pct } from '../lib/format';
 import { barScale, backendOrder, Colors, groupDecodeRate, inFlightWords, jointWords, kindLabel, mergeSeries, Slots, slotWord, sourceWord, stallLine, stateLine, stateTone, tokenBar, windowWord, type BackendRow, type EngineSlots, type Lane, type Parallel, type Sample, type Slot } from '../lib/parallel';
 import { poll, type Poller } from '../lib/poll';
 import { LightElement } from '../ui/base';
 import { errorState, skeleton } from '../ui/bits';
+import '../ui/model-list';
 import { onFleet, type FleetState } from '../lib/fleet-state';
-import { currentScope, onScope, resolveScope, type Scope } from '../lib/scope';
+import { currentScope, onScope, resolveScope, scopeSource, type Scope } from '../lib/scope';
+import { parseHash } from '../lib/router';
 import { groupByPlace, inScope, isFleet, whereOf, type FleetView } from '../lib/where';
 import { nodeChip } from '../ui/node-chip';
 import { typeBadge } from '../ui/scope-bar';
+import { chartEvents } from './monitor/data';
 import type { Where } from '../api/types';
 
 const NR = 'not reported';
@@ -51,27 +58,108 @@ export class QseParallel extends LightElement {
   @state() private bytes = 0;
   @state() private fleet: FleetState | null = null;
   @state() private scope: Scope = currentScope();
+  @state() private rangeSeries: MetricSeries | null = null;
+  @state() private rangeMarks: ChartEvent[] = [];
+  @state() private rangeError: { endpoint: string; message: string } | null = null;
+  @state() private rangePicked = parseHash().params.has('range');
+  private lastRangeKey = '';
   private unsub: (() => void)[] = [];
   private slots = new Slots();
   private colors = new Colors();
   private scale = 0;
   private span = 300;
   private poller: Poller | null = null;
+  private rangePoller: Poller | null = null;
 
   connectedCallback(): void {
     super.connectedCallback();
     this.poller = poll(() => this.load(), 1000);
-    this.poller.start();
+    this.rangePoller = poll((cur) => this.loadRange(cur), 15_000);
+    this.syncPollers();
+    const onPick = (e: Event) => {
+      const r = (e as CustomEvent<string>).detail;
+      if (!r) return;
+      const next = currentScope();
+      const nextPicked = r !== '5m';
+      const nextKey = `${scopeSource(next)}|${next.range}|${nextPicked}`;
+      this.scope = next;
+      this.rangePicked = nextPicked;
+      if (nextKey !== this.lastRangeKey) {
+        this.lastRangeKey = nextKey;
+        this.rangeSeries = null;
+        this.rangeError = null;
+        this.syncPollers();
+      }
+    };
+    window.addEventListener('qse:range-pick', onPick);
     this.unsub.push(
-      onFleet((f) => (this.fleet = f)),
-      onScope((s) => (this.scope = s)),
+      () => window.removeEventListener('qse:range-pick', onPick),
+      onFleet((f) => {
+        const first = !this.fleet && !!f;
+        this.fleet = f;
+        if (first && this.useRangeChart) void this.rangePoller?.refresh();
+      }),
+      onScope((s) => {
+        const nextPicked = s.range !== this.scope.range ? s.range !== '5m' : this.rangePicked;
+        const nextKey = `${scopeSource(s)}|${s.range}|${nextPicked}`;
+        const liveChanged = s.live !== this.scope.live;
+        this.scope = s;
+        this.rangePicked = nextPicked;
+        if (nextKey !== this.lastRangeKey || liveChanged) {
+          this.lastRangeKey = nextKey;
+          if (nextKey !== '') {
+            this.rangeSeries = null;
+            this.rangeError = null;
+          }
+          this.syncPollers();
+        }
+      }),
     );
   }
   disconnectedCallback(): void {
     this.poller?.stop();
+    this.rangePoller?.stop();
     this.unsub.forEach((u) => u());
     this.unsub = [];
     super.disconnectedCallback();
+  }
+
+  private get useRangeChart(): boolean {
+    return this.rangePicked && this.scope.range !== '5m' && !!this.fleet;
+  }
+
+  private syncPollers(): void {
+    this.poller?.stop();
+    this.rangePoller?.stop();
+    if (this.scope.live) {
+      this.poller?.start();
+      if (this.rangePicked && this.scope.range !== '5m') this.rangePoller?.start();
+    } else {
+      void this.poller?.refresh();
+      if (this.rangePicked && this.scope.range !== '5m') void this.rangePoller?.refresh();
+    }
+  }
+
+  private async loadRange(isCurrent: () => boolean): Promise<void> {
+    const f = this.fleet;
+    if (!f || !this.rangePicked || this.scope.range === '5m') {
+      this.rangeSeries = null;
+      this.rangeError = null;
+      return;
+    }
+    const s = resolveScope(this.scope, f);
+    try {
+      const m = await fleet.metrics({ source: scopeSource(s), metric: 'tps', range: s.range });
+      const marks = await chartEvents(m.t0).catch(() => []);
+      if (!isCurrent()) return;
+      this.rangeSeries = m;
+      this.rangeMarks = marks;
+      this.rangeError = null;
+    } catch (e) {
+      if (!isCurrent()) return;
+      const x = describeError(e);
+      this.rangeError = { endpoint: x.endpoint || '/v1/fleet/metrics', message: x.message };
+    }
   }
 
   /** the fleet when there is one to group by (two Sparks or more) */
@@ -152,13 +240,33 @@ export class QseParallel extends LightElement {
         </div>
       </div>
       <div class="par-hero-chart">
-        <qse-stack .series=${this.series} .order=${order} .color=${(id: string) => this.colors.of(id)} .label=${(id: string) => id} .now=${d.at} .span=${this.span} height="196"></qse-stack>
-        <div class="par-legend">
-          ${order.map((id) => {
-            const b = byId.get(id);
-            return html`<span class="par-legend-item" data-backend=${id}><span class="swatch" style="background:${colorVar(this.colors.of(id))}"></span>${id}<span class="num">${b?.decode_tps != null ? `${rate(b.decode_tps)} tok/s` : b?.decoding ? NR : b?.in_flight ? 'waiting' : 'idle'}</span></span>`;
-          })}
-        </div>
+        ${this.useRangeChart
+          ? this.rangeSeries
+            ? html`<qse-fleet-chart
+                chart-id="par-range-tps"
+                .series=${this.rangeSeries.series.map((x): NodeSeries => {
+                  const n = this.fleet?.nodes.find((k) => k.id === x.node);
+                  return { id: x.node, alias: n?.alias ?? x.node, colour: n?.colour ?? 1, values: x.values };
+                })}
+                agg="sum"
+                unit="tok/s"
+                .t0=${this.rangeSeries.t0}
+                .step=${this.rangeSeries.step_s}
+                .events=${this.rangeMarks}
+                mode="stacked"
+                .height=${196}
+                aria-label=${`Fleet decode tok/s over ${RANGES[this.scope.range].label}`}
+              ></qse-fleet-chart>`
+            : this.rangeError
+              ? html`${errorState(this.rangeError.endpoint, this.rangeError.message, () => this.rangePoller?.refresh())}<div class="ml-foot"><button type="button" class="ml-toggle" @click=${() => ((this.rangePicked = false), (this.rangeError = null), (this.lastRangeKey = ''), this.syncPollers())}>Show live 5 m stream</button></div>`
+              : html`<div class="skeleton" style="height:196px"></div>`
+          : html`<qse-stack .series=${this.series} .order=${order} .color=${(id: string) => this.colors.of(id)} .label=${(id: string) => id} .now=${d.at} .span=${this.span} height="196"></qse-stack>
+              <div class="par-legend">
+                ${order.map((id) => {
+                  const b = byId.get(id);
+                  return html`<span class="par-legend-item" data-backend=${id}><span class="swatch" style="background:${colorVar(this.colors.of(id))}"></span>${id}<span class="num">${b?.decode_tps != null ? `${rate(b.decode_tps)} tok/s` : b?.decoding ? NR : b?.in_flight ? 'waiting' : 'idle'}</span></span>`;
+                })}
+              </div>`}
       </div>
     </section>`;
   }
@@ -237,7 +345,7 @@ export class QseParallel extends LightElement {
         <span class="par-kind">${kindLabel(b.kind)}</span>
         ${this.cardNode(b)}
       </header>
-      <div class="par-bk-models" title=${b.models.join(', ')}>${b.models.join(', ') || html`<span class="ink-3">idle</span>`}</div>
+      <div class="par-bk-models"><qse-model-list .items=${b.models.map((m) => ({ name: m }))} .limit=${3} compact empty="idle" .maxHeight=${140}></qse-model-list></div>
       <div class="par-bk-rate ${b.decode_tps == null && b.decoding ? 'is-na' : ''}">
         <span class="num">${b.decode_tps != null ? rate(b.decode_tps) : b.decoding ? NR : '0'}</span><span class="par-bk-unit">tok/s</span>
       </div>

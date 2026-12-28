@@ -36,6 +36,8 @@ export class QseScopeBar extends LightElement {
   @state() private sheet = false;
   /** when the charts were paused here (a reload keeps the pause, not the moment) */
   @state() private pausedAt: number | null = null;
+  @state() private showAllDeps = false;
+  @state() private depFilter = '';
   private off: (() => void) | null = null;
 
   connectedCallback(): void {
@@ -52,13 +54,19 @@ export class QseScopeBar extends LightElement {
   }
 
   private onOutside = (e: Event) => {
-    if (this.open && !(e.target as Element).closest?.('.scope-dd')) this.open = false;
+    if (this.open && !(e.target as Element).closest?.('.scope-dd')) {
+      this.open = false;
+      this.showAllDeps = false;
+      this.depFilter = '';
+    }
   };
   private onKey = (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || (!this.open && !this.sheet)) return;
     e.stopPropagation();
     const was = this.sheet ? '.scope-chip' : '.scope-dd-btn';
     this.open = this.sheet = false;
+    this.showAllDeps = false;
+    this.depFilter = '';
     this.querySelector<HTMLElement>(was)?.focus();
   };
 
@@ -78,10 +86,16 @@ export class QseScopeBar extends LightElement {
   }
   private openMenu(): void {
     this.open = !this.open;
-    if (this.open) this.updateComplete.then(() => this.querySelector<HTMLElement>('.scope-opt.is-on, .scope-opt')?.focus());
+    if (this.open) {
+      this.showAllDeps = false;
+      this.depFilter = '';
+      this.updateComplete.then(() => this.querySelector<HTMLElement>('.scope-opt.is-on, .scope-opt')?.focus());
+    }
   }
   private openSheet(): void {
     this.sheet = true;
+    this.showAllDeps = false;
+    this.depFilter = '';
     this.updateComplete.then(() => this.querySelector<HTMLElement>('.scope-sheet .scope-opt.is-on, .scope-sheet .scope-opt')?.focus());
   }
 
@@ -99,24 +113,67 @@ export class QseScopeBar extends LightElement {
   }
 
   private options(): TemplateResult {
+    const choices = scopeChoices(this, this.scope);
+    const nonDeps = choices.filter((c) => c.group !== 'Deployments');
+    const deps = choices.filter((c) => c.group === 'Deployments');
+    const DEP_CAP = 6;
+    const manyDeps = deps.length > DEP_CAP;
+    const needle = this.depFilter.trim().toLowerCase();
+    const filteredDeps = manyDeps && this.showAllDeps && needle
+      ? deps.filter((c) => {
+          const d = this.deployments.find((x) => x.id === c.id);
+          return (d?.name ?? c.id ?? '').toLowerCase().includes(needle);
+        })
+      : deps;
+    const visibleDeps = !manyDeps || this.showAllDeps
+      ? filteredDeps
+      : (() => {
+          const head = deps.slice(0, DEP_CAP);
+          const sel = deps.find((c) => c.on);
+          if (sel && !head.includes(sel)) head[DEP_CAP - 1] = sel;
+          return head;
+        })();
     let group: string | null = null;
-    return html`${scopeChoices(this, this.scope).map((c) => {
+    const renderOpt = (c: (typeof choices)[number], showHead: boolean) => {
       const n = c.scope.kind === 'node' ? this.nodes.find((x) => x.id === c.id) : undefined;
       const d = c.group === 'Deployments' ? this.deployments.find((x) => x.id === c.id) : undefined;
-      const head = c.group !== group ? html`<div class="scope-sec eyebrow">${c.group}</div>` : nothing;
-      group = c.group;
+      const head = showHead && c.group !== group ? html`<div class="scope-sec eyebrow">${c.group}</div>` : nothing;
+      if (showHead) group = c.group;
       const body = n ? nodeChip(n, { status: false }) : d ? html`${typeBadge(d)} <span class="scope-dep">${d.name}</span>` : html`<b>All ${membersWord(this.nodes, 2)}</b>`;
       const meta = n ? statusWords(n) : d ? d.members.map((m) => this.nodes.find((x) => x.id === m)?.alias ?? m).join(' + ') : `${this.nodes.length} nodes`;
       return html`${head}<button type="button" class="scope-opt ${c.on ? 'is-on' : ''}" role="option" aria-selected=${c.on} data-scope=${c.id ?? 'all'} @click=${() => {
           this.sheet = false;
+          this.depFilter = '';
           this.pick(c.scope);
         }}><span class="scope-check" aria-hidden="true">${c.on ? '✓' : ''}</span>${body}<span class="scope-meta">${meta}</span></button>`;
-    })}`;
+    };
+    return html`${nonDeps.map((c) => renderOpt(c, true))}
+      ${deps.length
+        ? html`<div class="scope-sec eyebrow scope-sec-row"><span>Deployments</span><span class="num">${deps.length}</span></div>
+            ${manyDeps && this.showAllDeps
+              ? html`<div class="scope-dep-filter"><input type="search" class="ml-search" placeholder=${`Filter ${deps.length} deployments`} aria-label="Filter deployments" .value=${this.depFilter} @click=${(e: Event) => e.stopPropagation()} @input=${(e: Event) => (this.depFilter = (e.target as HTMLInputElement).value)} /></div>`
+              : nothing}
+            <div class=${manyDeps && this.showAllDeps ? 'scope-dep-scroll' : ''}>
+              ${visibleDeps.length ? visibleDeps.map((c) => renderOpt(c, false)) : html`<div class="xs muted scope-dep-empty">No deployments match</div>`}
+            </div>
+            ${manyDeps
+              ? html`<button type="button" class="ml-toggle scope-dep-more" data-scope-deps-toggle aria-expanded=${this.showAllDeps} @click=${(e: Event) => {
+                  e.stopPropagation();
+                  this.showAllDeps = !this.showAllDeps;
+                  if (!this.showAllDeps) this.depFilter = '';
+                }}>${this.showAllDeps ? 'Show fewer deployments' : `Show all deployments (${deps.length})`}</button>`
+              : nothing}`
+        : nothing}`;
   }
 
   private ranges(): TemplateResult {
     return html`<div class="seg scope-range" role="group" aria-label="Time range">
-      ${RANGE_KEYS.map((k: Range) => html`<button type="button" class="seg-btn ${this.shown.range === k ? 'is-on' : ''}" aria-pressed=${this.shown.range === k} @click=${() => this.pick({ range: k })}>${k}</button>`)}
+      ${RANGE_KEYS.map(
+        (k: Range) => html`<button type="button" class="seg-btn ${this.shown.range === k ? 'is-on' : ''}" aria-pressed=${this.shown.range === k} @click=${() => {
+          this.pick({ range: k });
+          window.dispatchEvent(new CustomEvent('qse:range-pick', { detail: k }));
+        }}>${k}</button>`,
+      )}
     </div>`;
   }
 

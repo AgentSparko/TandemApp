@@ -5,7 +5,7 @@
 // server's; a server without TandemApp's controller gets the box's own and says what is missing.
 
 import { html, nothing, type TemplateResult } from 'lit';
-import { fleet, type FleetAlert, type FleetDeployment } from '../api/fleet';
+import { fleet, memberHref, type FleetAlert, type FleetDeployment } from '../api/fleet';
 import type { Summary } from '../api/types';
 import type { ContextContent } from '../lib/context';
 import { activeAlerts, refreshFleet, type FleetState } from '../lib/fleet-state';
@@ -15,6 +15,7 @@ import type { Route } from '../lib/router';
 import type { Theme } from '../lib/theme';
 import { resetAll } from '../lib/workspace';
 import { icon } from './bits';
+import './model-list';
 import { nodeChip } from './node-chip';
 
 export interface PageData {
@@ -32,16 +33,20 @@ const sec = (title: string | TemplateResult, body: TemplateResult | typeof nothi
 
 const NO_FLEET = html`<p class="muted small">The fleet shows here once TandemApp’s controller answers on this server.</p>`;
 
-/** every Spark with what it serves and its rate now */
+/** every Spark or backend with what it serves (compact + expandable) and its rate now */
 function sparks(f: FleetState | null): TemplateResult {
   if (!f) return NO_FLEET;
   return html`<div class="ctx-nodes">
-    ${f.nodes.map(
-      (n) => html`<a class="mini-now" href=${`#/sparks/${encodeURIComponent(n.id)}`} data-node=${n.id}>
-        <span>${nodeChip(n, { status: true })}<span class="mini-dep">${f.deployments.filter((d) => d.members.includes(n.id)).map((d) => d.name).join(' · ')}</span></span>
-        <span class="num small">${f.tps[n.id] != null ? Math.round(f.tps[n.id]) : '—'} <span class="muted">tok/s</span></span>
-      </a>`,
-    )}
+    ${f.nodes.map((n) => {
+      const items = f.deployments.filter((d) => d.members.includes(n.id)).map((d) => ({ name: d.name }));
+      return html`<div class="mini-now" data-node=${n.id}>
+        <a class="mini-now-h" href=${memberHref(n)}>
+          ${nodeChip(n, { status: true })}
+          <span class="num small mini-now-rate">${f.tps[n.id] != null ? Math.round(f.tps[n.id]) : '—'} <span class="muted">tok/s</span></span>
+        </a>
+        ${items.length ? html`<div class="mini-dep"><qse-model-list .items=${items} .limit=${3} compact .maxHeight=${150}></qse-model-list></div>` : nothing}
+      </div>`;
+    })}
   </div>`;
 }
 
@@ -69,6 +74,9 @@ function alertCard(a: FleetAlert, f: FleetState): TemplateResult {
 }
 
 function deployments(list: FleetDeployment[], f: FleetState): TemplateResult {
+  if (list.length > 8) {
+    return html`<qse-model-list .items=${list.map((d) => ({ name: d.name, type: d.type }))} .limit=${5} compact .maxHeight=${240}></qse-model-list>`;
+  }
   return html`<div class="ctx-deps">${list.map(
     (d) => html`<div class="ctx-dep" data-dep=${d.id}>
       <div class="ctx-dep-h"><b class="small">${d.name}</b><span class="tag">${d.type}</span></div>
@@ -79,6 +87,13 @@ function deployments(list: FleetDeployment[], f: FleetState): TemplateResult {
       <div class="small ${d.status === 'serving' ? 'muted' : 'warn-ink'}">${d.status_text}</div>
     </div>`,
   )}</div>`;
+}
+
+function modelIdList(list: FleetDeployment[]): TemplateResult {
+  if (list.length > 8) {
+    return html`<qse-model-list .items=${list.map((x) => ({ name: x.api_id }))} .limit=${5} compact .maxHeight=${220}></qse-model-list>`;
+  }
+  return html`<dl class="kv">${list.map((x) => html`<div><dt>${x.name}</dt><dd><code class="small">${x.api_id}</code></dd></div>`)}</dl>`;
 }
 
 const endpoint = () => `${location.origin}/v1`;
@@ -144,13 +159,13 @@ export function pageContext(section: Section, d: PageData): ContextContent {
         body: html`${sec('Multi-Model Compose', copyField(`${endpoint()}/ocr/compose`))}${sec('Single-Model OCR', copyField(`${endpoint()}/ocr`))}${sec('Sections', html`<div class="ctx-links"><a class="small" href="#/ocr">Metrics</a><a class="small" href="#/ocr?tab=compose">Multi-Model OCR</a><a class="small" href="#/ocr?tab=pool">Models &amp; Pool</a><a class="small" href="#/ocr?tab=config">Configuration</a><a class="small" href="#/ocr?tab=test">Quick Test</a></div>`)}`,
       };
     case 'api':
-      return { title: 'Gateway', body: html`${sec('Endpoint', copyField(endpoint()))}${f ? sec('Model ids', html`<dl class="kv">${f.deployments.map((x) => html`<div><dt>${x.name}</dt><dd><code class="small">${x.api_id}</code></dd></div>`)}</dl>`) : nothing}` };
+      return { title: 'Gateway', body: html`${sec('Endpoint', copyField(endpoint()))}${f ? sec('Model ids', modelIdList(f.deployments)) : nothing}` };
     case 'conductor': {
       const c = d.summary?.live.conductor;
       return { title: 'Conductor', body: html`${sec('Session monitor', c ? html`<dl class="kv"><div><dt>mode</dt><dd>${c.mode}</dd></div></dl>` : html`<p class="muted small">The session monitor is off on this server.</p>`)}${sec('Screens', html`<div class="ctx-links">${['overview', 'routing', 'monitor', 'profiles', 'packages', 'deciders', 'sessions', 'memory', 'compare'].map((s) => html`<a class="small" href=${`#/conductor?screen=${s}`}>${s[0].toUpperCase() + s.slice(1)}</a>`)}</div>`)}` };
     }
     case 'playground':
-      return { title: 'Targets', body: html`${sec('Endpoint', copyField(`${endpoint()}/chat/completions`))}${sec('Models', f ? html`<dl class="kv">${f.deployments.map((x) => html`<div><dt>${x.name}</dt><dd><code class="small">${x.api_id}</code></dd></div>`)}</dl>` : html`<p class="small"><code>TandemLLM</code>, the model this box serves.</p>`)}` };
+      return { title: 'Targets', body: html`${sec('Endpoint', copyField(`${endpoint()}/chat/completions`))}${sec('Models', f ? modelIdList(f.deployments) : html`<p class="small"><code>TandemLLM</code>, the model this box serves.</p>`)}` };
     case 'dev':
       return { title: 'This box', body: html`${sec('Engine', box(d))}${sec('Today', today(d.summary))}` };
     case 'add-engine':

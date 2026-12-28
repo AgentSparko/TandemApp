@@ -851,6 +851,15 @@ class Relay:
             u = adapter.reconcile(hx.total_usage() or adapter.read_usage(None, path), st)
         else:
             u = adapter.reconcile(adapter.read_usage(_usage(st), path), st)
+        # Fallback when an upstream (e.g., native TEngine) streams reasoning_content frames 1:1
+        # with tokens yet omits completion_tokens_details.reasoning_tokens from its usage JSON.
+        if (u.get("reasoning_tokens") is None and st.reasoning
+                and rec.frames_reasoning > 0 and u.get("completion_tokens") is not None):
+            comp = int(u["completion_tokens"])
+            if comp > 0 and backend.get("kind") == "tandemllm" and rec.frames > 0:
+                tol = min(max(1, comp // 4), max(4, int(0.05 * comp)))
+                if abs(rec.frames - comp) <= tol and (comp <= 3 or rec.frames >= 2):
+                    u = dict(u, reasoning_tokens=min(rec.frames_reasoning, comp))
         rec.set_usage(u)
         rec.cost_micros = adapter.price(u, self.svc.price_of(backend["id"], rec.backend_model
                                                               or rec.public_model), rec.ts)

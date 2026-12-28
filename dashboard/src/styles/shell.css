@@ -16,18 +16,17 @@
   position: relative;
   isolation: isolate;
 }
-/* the aurora behind everything, faint */
+/* subtle atmospheric tint at the top edge only */
 .shell::before {
   content: '';
   position: fixed;
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  opacity: 0.55;
+  opacity: 0.18;
   background:
-    radial-gradient(1200px 520px at 12% -10%, var(--aurora-1), transparent 60%),
-    radial-gradient(900px 480px at 92% -20%, var(--aurora-2), transparent 62%),
-    radial-gradient(700px 400px at 60% 120%, var(--aurora-3), transparent 60%);
+    radial-gradient(1100px 420px at 14% -12%, var(--aurora-1), transparent 62%),
+    radial-gradient(840px 380px at 88% -18%, var(--aurora-2), transparent 64%);
 }
 .eyebrow {
   font-family: var(--font-mono);
@@ -64,7 +63,7 @@
   height: 1px;
   pointer-events: none;
   background: var(--signal);
-  opacity: 0.3;
+  opacity: 0.16;
 }
 /* The setup guide scrolls long forms under a sticky memory bar: there the top bar is solid, so
    no button or row shows faintly through the glass above the bar. */
@@ -102,20 +101,12 @@
 }
 .brand-mark i:first-child {
   left: 0;
-  background: linear-gradient(160deg, var(--cobalt-hi), var(--cobalt));
-  box-shadow: 0 0 12px var(--cobalt);
+  background: var(--cobalt);
 }
 .brand-mark i:last-child {
   left: 9px;
-  background: linear-gradient(160deg, var(--orange-hi), var(--orange));
+  background: var(--orange);
   mix-blend-mode: screen;
-  box-shadow: 0 0 12px var(--orange);
-  animation: breathe 3.2s ease-in-out infinite;
-}
-@keyframes breathe {
-  50% {
-    box-shadow: 0 0 18px var(--orange), 0 0 4px var(--orange-hi);
-  }
 }
 .crumb {
   display: flex;
@@ -303,7 +294,8 @@
   border-right: 1px solid var(--rule);
   background: color-mix(in srgb, var(--bg) 70%, transparent);
 }
-/* the icon strip: always there; the indicator slides to the page you are on */
+/* the icon strip: shown when the menu panel is collapsed or when a view owns the panel (Chat).
+   Never doubled beside the expanded menu panel. */
 .istrip {
   position: relative;
   width: var(--strip-w);
@@ -316,6 +308,15 @@
   overflow-y: auto;
   scrollbar-width: none;
   border-right: 1px solid var(--rule);
+  transition: width var(--dur-2) var(--ease-out), opacity var(--dur-1) ease;
+}
+.shell[data-w='desk']:not(.rail-closed):not(.has-own-panel) .istrip {
+  width: 0;
+  min-width: 0;
+  border-right: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
 }
 .istrip::-webkit-scrollbar {
   display: none;
@@ -342,11 +343,11 @@
 .strip-i.is-on {
   color: var(--ink);
   background: var(--cobalt-wash);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cobalt) 40%, transparent), 0 0 18px -6px var(--cobalt);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cobalt) 35%, transparent);
 }
 .strip-i .icon {
-  width: 19px;
-  height: 19px;
+  width: 18px;
+  height: 18px;
 }
 .strip-i.is-off,
 .nav-i.is-off,
@@ -363,8 +364,7 @@
   height: 38px;
   border-radius: 0 3px 3px 0;
   background: var(--cobalt);
-  box-shadow: 0 0 10px var(--cobalt);
-  transition: transform var(--dur-3) var(--ease-spring);
+  transition: transform var(--dur-2) var(--ease-out);
   pointer-events: none;
 }
 .gsep {
@@ -425,17 +425,21 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 10px 14px;
+  padding: 8px 12px 16px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
 }
 .nav-g {
-  padding: 14px 8px 4px;
+  padding: 18px 8px 6px;
 }
 .nav-i {
   position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 9px;
+  min-height: 34px;
+  padding: 6px 10px;
+  margin-bottom: 2px;
   border-radius: var(--radius);
   color: var(--ink-2);
   font-weight: 500;
@@ -449,23 +453,28 @@
 .nav-i.is-on {
   color: var(--ink);
   font-weight: 600;
-  background: linear-gradient(90deg, var(--cobalt-wash), transparent);
+  background: var(--cobalt-wash);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cobalt) 26%, transparent);
 }
 .nav-i.is-on::before {
   content: '';
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
   background: var(--cobalt);
-  box-shadow: 0 0 8px var(--cobalt);
 }
 .nav-i .icon {
   width: 17px;
   height: 17px;
   flex: none;
+  opacity: 0.85;
+}
+.nav-i.is-on .icon {
+  color: var(--cobalt-hi);
+  opacity: 1;
 }
 .nav-i:first-child {
   margin-top: 6px;
@@ -836,14 +845,13 @@
 .ctx-nodes {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .mini-now {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 4px 10px;
-  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
   border-radius: var(--radius);
   border: 1px solid var(--rule);
   background: var(--bg-inset);
@@ -851,14 +859,196 @@
   transition: border-color var(--dur-1);
 }
 .mini-now:hover {
-  text-decoration: none;
   border-color: var(--rule-strong);
+}
+.mini-now-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink);
+  min-width: 0;
+}
+.mini-now-h:hover {
+  text-decoration: none;
+}
+.mini-now-rate {
+  flex: none;
+  white-space: nowrap;
 }
 .mini-dep {
   display: block;
-  margin-top: 3px;
   color: var(--ink-2);
   font-size: var(--fs-xs);
+  min-width: 0;
+}
+
+/* ---- compact collapsible + scrollable model lists (<qse-model-list>) -------------------------- */
+qse-model-list {
+  display: block;
+  min-width: 0;
+}
+.ml {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ml-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ml.is-compact .ml-list {
+  gap: 2px;
+}
+.ml-scroll,
+.dep-list-scroll,
+.scope-dep-scroll,
+.bk-models-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+}
+.ml-scroll {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+.ml-scroll::-webkit-scrollbar,
+.dep-list-scroll::-webkit-scrollbar,
+.scope-dep-scroll::-webkit-scrollbar,
+.bk-models-scroll::-webkit-scrollbar,
+.lp-scroll::-webkit-scrollbar,
+.ctx-b::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ml-scroll::-webkit-scrollbar-thumb,
+.dep-list-scroll::-webkit-scrollbar-thumb,
+.scope-dep-scroll::-webkit-scrollbar-thumb,
+.bk-models-scroll::-webkit-scrollbar-thumb,
+.lp-scroll::-webkit-scrollbar-thumb,
+.ctx-b::-webkit-scrollbar-thumb {
+  background: var(--rule-strong);
+  border-radius: 999px;
+}
+.ml-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.4;
+}
+.ml-item.is-active .ml-name {
+  color: var(--ink);
+  font-weight: 600;
+}
+.ml-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.ml.is-open .ml-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ml-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.ml-toggle {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--cobalt-hi);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-1), border-color var(--dur-1), color var(--dur-1);
+}
+.ml-toggle:hover {
+  background: var(--cobalt-wash);
+  border-color: color-mix(in srgb, var(--cobalt) 50%, var(--rule-strong));
+  color: var(--ink);
+}
+.ml-search {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--ink);
+  font-size: var(--fs-xs);
+}
+.ml-empty {
+  padding: 6px 2px;
+}
+.scope-sec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.scope-dep-filter {
+  padding: 2px 6px 6px;
+}
+.scope-dep-scroll {
+  max-height: 240px;
+}
+.scope-sheet .scope-dep-scroll {
+  max-height: 38vh;
+}
+.scope-dep-more {
+  margin: 6px 8px 4px;
+}
+.scope-dep-empty {
+  padding: 8px 10px;
+}
+.dep-search-bar {
+  margin-bottom: 10px;
+}
+.dep-list-scroll {
+  max-height: 360px;
+  padding-right: 4px;
+}
+.dep-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+}
+.bk-models-q {
+  max-width: 220px;
+}
+.bk-models-scroll {
+  max-height: 520px;
+}
+.bk-models-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-2);
 }
 
 /* ---- motion: a new page's blocks rise in, 45 ms after the one above (first paint only) -------- */
@@ -955,15 +1145,18 @@ qse-fleet-page {
   position: fixed;
   top: var(--topbar-h);
   bottom: 0;
-  left: var(--strip-w);
+  left: 0;
   z-index: 70;
   width: min(320px, 84vw);
   background: var(--bg-2);
   border-right: 1px solid var(--rule-strong);
   box-shadow: var(--shadow-pop);
-  /* it starts beside the strip: out of view means its width and the strip's */
-  transform: translateX(calc(-100% - var(--strip-w) - 8px));
+  transform: translateX(calc(-100% - 8px));
   transition: transform var(--dur-2) var(--ease-out);
+}
+.shell:not([data-w='desk']).has-own-panel .lpanel {
+  left: var(--strip-w);
+  transform: translateX(calc(-100% - var(--strip-w) - 8px));
 }
 .shell:not([data-w='desk']) .lpanel-in,
 .shell:not([data-w='desk']) .ctx-in {
@@ -1063,12 +1256,26 @@ qse-fleet-page {
   transform: translateX(-110%);
   transition: transform var(--dur-2) var(--ease-out);
 }
-.shell[data-w='phone'].drw-left .istrip {
+.shell[data-w='phone']:not(.has-own-panel) .istrip {
+  display: none;
+}
+.shell[data-w='phone'].drw-left.has-own-panel .istrip {
   transform: none;
 }
 .shell[data-w='phone'] .lpanel {
-  width: min(300px, calc(100vw - var(--strip-w) - 20px));
+  width: min(304px, 86vw);
   pointer-events: auto;
+}
+.shell[data-w='phone'].has-own-panel .lpanel {
+  width: min(300px, calc(100vw - var(--strip-w) - 20px));
+}
+.shell[data-w='phone'] .ml-toggle {
+  min-height: 34px;
+  padding: 4px 12px;
+}
+.shell[data-w='phone'] .ml-search {
+  min-height: 36px;
+  font-size: 14px;
 }
 .shell[data-w='phone'] .scopebar {
   min-height: 0;

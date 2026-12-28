@@ -533,25 +533,33 @@ export class QseUsage extends LightElement {
     if (this.range === 'custom' && c && c.state !== 'ready') {
       return html`<div class="grid-2">${panel('Tokens per day', c.state === 'loading' ? skeleton(3) : c.state === 'error' ? errorState(c.endpoint, c.message) : nothing)}</div>`;
     }
+    const activeUsage = this.range === 'custom' && c && c.state === 'ready' ? c.data : u.data;
     const { buckets, note } = this.chartBuckets(u.data);
     const labels = buckets.map((b) => {
       const d = bucketDayKey(b);
       return buckets.length > 120 ? d.slice(0, 7) : d.slice(5);
     });
     const spl = buckets.map((b) => split(b));
+    const thinkingReqs = activeUsage.totals.thinking_requests ?? 0;
+    const totalReasoningTok = activeUsage.totals.reasoning_tokens ?? 0;
+    const unsplitReasoning = thinkingReqs > 0 && (totalReasoningTok === 0 || (thinkingReqs >= 5 && totalReasoningTok < thinkingReqs));
+    const reasoningWindow = this.range === 'custom' ? 'in this range' : 'in the last 365 days';
     const fmtTok = (v: number) => compact(v);
     return html`
       <div class="grid-2">
         ${panel(
           'Tokens per day',
           html`<qse-bars
-            .series=${SPLIT.map((s) => ({ name: s.name, color: s.color as never, values: spl.map((x) => x[s.key]) }))}
-            .labels=${labels}
-            .format=${fmtTok}
-            unit="tok"
-            .height=${220}
-            aria-label="tokens per day, split by input, cached input, output and reasoning"
-          ></qse-bars>`,
+              .series=${SPLIT.map((s) => ({ name: s.name, color: s.color as never, values: spl.map((x) => x[s.key]) }))}
+              .labels=${labels}
+              .format=${fmtTok}
+              unit="tok"
+              .height=${220}
+              aria-label="tokens per day, split by input, cached input, output and reasoning"
+            ></qse-bars>
+            ${unsplitReasoning
+              ? html`<p class="panel-foot xs muted" data-unsplit-reasoning>${exact(thinkingReqs)} thinking request${thinkingReqs === 1 ? '' : 's'} ran ${reasoningWindow}, but the upstream usage payload omitted <code>completion_tokens_details.reasoning_tokens</code> — reasoning tokens are included in output.</p>`
+              : nothing}`,
           { sub: note, id: 'chart-tokens' },
         )}
         ${panel(

@@ -9,7 +9,7 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { describeError } from '../../api/client';
-import { EVENT_TYPES, fleet, type EventType, type FleetEvent, type FleetRule } from '../../api/fleet';
+import { EVENT_TYPES, fleet, RANGES, type EventType, type FleetEvent, type FleetRule } from '../../api/fleet';
 import { forgetRules, permission, setSystemOn, systemOn } from '../../lib/alert-notify';
 import { refreshContext, type ContextContent } from '../../lib/context';
 import { activeAlerts, refreshFleet } from '../../lib/fleet-state';
@@ -49,6 +49,7 @@ export class QseEvents extends MonitorPage {
   @state() private notify = systemOn();
   @state() private perm = permission();
   @state() private hostName = 'controller host';
+  @state() private widened = false;
   /** the filter the list was read with: a change starts it again */
   private listed = '';
   private offSession: (() => void) | null = null;
@@ -65,7 +66,12 @@ export class QseEvents extends MonitorPage {
     super.disconnectedCallback();
   }
   protected scopeChanged(): void {
-    if (this.scope.kind === 'node' && this.scope.id) this.setFilter(this.scope.id, this.type);
+    const nextNode = this.scope.kind === 'node' && this.scope.id ? this.scope.id : 'all';
+    if (nextNode !== this.node) this.node = nextNode;
+    this.events = [];
+    this.more = false;
+    this.widened = false;
+    this.listed = '';
   }
 
   private query() {
@@ -73,16 +79,18 @@ export class QseEvents extends MonitorPage {
   }
 
   protected async load(isCurrent: () => boolean): Promise<void> {
-    const key = `${this.node}|${this.type}`;
+    const range = this.scope.range;
+    const key = `${this.node}|${this.type}|${range}`;
     const fresh = key !== this.listed || !this.events.length;
-    const since = fresh ? undefined : (newerCursor(this.events) ?? undefined);
+    const rangeSince = Math.floor(Date.now() / 1000 - RANGES[range].span);
+    const since = fresh ? rangeSince : (newerCursor(this.events) ?? rangeSince);
     const [page, acks, rules, topo] = await Promise.all([
       fleet.events({ ...this.query(), since, limit: fresh ? PAGE : 200 }).catch(() => null),
       fleet.events({ type: ['alert'], limit: 50 }).catch(() => null),
       this.rules.length && !fresh ? Promise.resolve(null) : fleet.rules().catch(() => null),
       this.hostName === 'controller host' ? fleet.topology().catch(() => null) : Promise.resolve(null),
     ]);
-    if (!isCurrent() || key !== `${this.node}|${this.type}`) return;
+    if (!isCurrent() || key !== `${this.node}|${this.type}|${this.scope.range}`) return;
     if (page) {
       this.events = fresh ? page.events : mergeEvents(page.events, this.events);
       if (fresh) this.more = mayHaveMore(page.events, PAGE);
@@ -100,6 +108,7 @@ export class QseEvents extends MonitorPage {
     this.type = type;
     this.events = [];
     this.more = false;
+    this.widened = false;
     this.reload();
   }
 
@@ -112,6 +121,7 @@ export class QseEvents extends MonitorPage {
     this.older = false;
     if (!page || key !== this.listed) return;
     this.events = mergeEvents(this.events, page.events);
+    this.widened = true;
     this.more = mayHaveMore(page.events, PAGE);
   }
 
@@ -143,7 +153,7 @@ export class QseEvents extends MonitorPage {
     const nodeOpts: [string, TemplateResult | string][] = [['all', 'All'], ...f.nodes.map((n): [string, TemplateResult] => [n.id, nodeChip(n, { status: false })]), ['host', 'Controller']];
     return html`<section class="panel" data-panel="timeline">
       <header class="panel-head">
-        <div class="panel-titles"><h2 class="panel-title">Timeline</h2><p class="panel-sub">${this.events.length} event${this.events.length === 1 ? '' : 's'} shown${this.more ? ' · older ones a page at a time' : ''} · newest first</p></div>
+        <div class="panel-titles"><h2 class="panel-title">Timeline</h2><p class="panel-sub">${this.events.length} event${this.events.length === 1 ? '' : 's'} shown · ${this.widened ? 'including older events' : `last ${RANGES[this.scope.range].label}`}${this.more ? ' · older ones a page at a time' : ''} · newest first</p></div>
         <div class="panel-tools ev-filters">
           <div class="seg" role="group" aria-label="Spark">${nodeOpts.map(([v, l]) => html`<button type="button" class="seg-btn ${this.node === v ? 'is-on' : ''}" aria-pressed=${this.node === v} data-ev-node=${v} @click=${() => this.setFilter(v, this.type)}>${l}</button>`)}</div>
           <select class="wm-in" aria-label="Type" data-ev-type @change=${(e: Event) => this.setFilter(this.node, (e.target as HTMLSelectElement).value as EventType | 'all')}>
@@ -155,7 +165,7 @@ export class QseEvents extends MonitorPage {
       <div class="ev-list" data-timeline>
         ${days.length
           ? days.map(([day, evs]) => html`<div class="timeline-day">${day}</div>${evs.map((e) => eventRow(e, f.nodes, f.deployments, this.hostName))}`)
-          : html`<p class="muted small ev-none">${this.listed ? 'No events match these filters.' : 'Reading the timeline…'}</p>`}
+          : html`<p class="muted small ev-none">${this.listed ? `No events in the last ${RANGES[this.scope.range].label} match these filters.` : 'Reading the timeline…'}</p>`}
       </div>
       ${this.more ? html`<div class="ev-more"><button type="button" class="btn btn-sm" ?disabled=${this.older} data-ev-older @click=${() => void this.loadOlder()}>${this.older ? 'Reading…' : 'Older events'}</button></div>` : nothing}
     </section>`;

@@ -85,8 +85,7 @@ qse-topology {
   position: absolute;
   inset: 0 auto 0 0;
   width: 3px;
-  background: linear-gradient(180deg, var(--ok), var(--cobalt));
-  box-shadow: 0 0 10px var(--cobalt);
+  background: var(--ok);
 }
 .health-strip a {
   text-decoration: none;
@@ -207,25 +206,23 @@ qse-topology {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 .ncard {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
   min-width: 0;
-  padding: 12px 14px;
+  padding: 14px 16px;
   overflow: hidden;
   color: var(--ink);
-  text-decoration: none;
+  cursor: pointer;
   border: 1px solid var(--rule);
   border-radius: var(--radius-lg);
-  background: radial-gradient(120% 60% at 0% 0%, color-mix(in srgb, var(--nc) 13%, transparent), transparent 60%), var(--glass), var(--bg-2);
+  background: var(--bg-2);
   box-shadow: var(--shadow-1);
-  transition:
-    transform 0.2s var(--ease-out),
-    box-shadow 0.2s var(--ease-out),
-    border-color 0.18s;
+  transition: border-color var(--dur-1), background var(--dur-1), box-shadow var(--dur-2);
 }
 .ncard::after {
   content: '';
@@ -233,20 +230,17 @@ qse-topology {
   inset: 0 0 auto;
   height: 2px;
   background: var(--nc);
-  box-shadow: 0 0 12px var(--nc);
 }
 .ncard:hover {
-  transform: translateY(-3px);
-  text-decoration: none;
-  border-color: color-mix(in srgb, var(--nc) 45%, var(--rule));
-  box-shadow: var(--shadow-lift), 0 0 30px -14px var(--nc);
+  border-color: color-mix(in srgb, var(--nc) 50%, var(--rule-strong));
+  background: color-mix(in srgb, var(--bg-3) 45%, var(--bg-2));
+  box-shadow: var(--shadow-lift);
 }
 .ncard.is-alert {
   border-color: color-mix(in srgb, var(--warn) 50%, transparent);
 }
 .ncard.is-alert::after {
   background: var(--warn);
-  box-shadow: 0 0 12px var(--warn);
 }
 .ncard.is-off {
   opacity: 0.72;
@@ -258,19 +252,29 @@ qse-topology {
   align-items: center;
   gap: 8px;
 }
+.ncard-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
 .ncard-serves {
-  min-height: 2.9em;
+  min-height: 2.6em;
   color: var(--ink-2);
 }
 .ncard-nums {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+  border: 1px solid var(--rule);
   font-size: var(--fs-xs);
-  color: var(--ink-2);
+  color: var(--ink-3);
 }
 .ncard-nums b {
   display: block;
+  margin-top: 2px;
   color: var(--ink);
   font: 600 var(--fs-md) var(--font-mono);
 }
@@ -429,8 +433,16 @@ qse-topology {
   grid-template-columns: minmax(0, 2.2fr) auto minmax(0, 1.6fr) auto auto;
   gap: 12px;
   align-items: center;
-  padding: 10px 0;
+  padding: 10px 8px;
+  border-radius: var(--radius-sm);
   border-bottom: 1px solid var(--rule);
+  transition: background var(--dur-1);
+}
+.dep-row:hover {
+  background: color-mix(in srgb, var(--bg-3) 55%, transparent);
+}
+.dep-row.is-active {
+  background: color-mix(in srgb, var(--ok-wash) 45%, transparent);
 }
 .dep-row:last-child {
   border-bottom: 0;

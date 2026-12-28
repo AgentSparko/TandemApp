@@ -176,8 +176,12 @@ test.describe('TandemApp shell (VIS-242)', () => {
 
   test('every item of the icon strip opens its page, marked in the strip, the panel and the crumb', async ({ page }) => {
     await login(page, '#/overview');
+    // Expanded menu panel hides the icon strip so icons are never doubled
+    expect(await page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
     for (const [id, sel, crumb] of PAGES) {
-      await page.locator(`.istrip a.strip-i[data-section="${id}"]`).click();
+      const stripOpen = (await page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)) >= 40;
+      const target = stripOpen ? page.locator(`.istrip a.strip-i[data-section="${id}"]`) : page.locator(`.lpanel .nav-i[data-section="${id}"]`);
+      await target.click();
       await expect(page.locator(sel).first(), id).toBeVisible();
       await expect(page.locator('.istrip a.strip-i.is-on')).toHaveAttribute('data-section', id);
       // on Chat the panel holds the list of chats (VIS-256), elsewhere the menu
@@ -185,7 +189,9 @@ test.describe('TandemApp shell (VIS-242)', () => {
       else await expect(page.locator('.lpanel .nav-i.is-on')).toHaveAttribute('data-section', id);
       await expect(page.locator('.crumb')).toHaveText(crumb);
     }
-    // the indicator stands on the item that is on
+    // Collapsing the left panel reveals the icon strip with its indicator aligned on the active item
+    await page.locator('.side-btn[data-side="left"]').click();
+    await expect.poll(() => page.locator('.istrip').evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(44);
     const off = () => page.evaluate(() => Math.abs(document.querySelector('.istrip .ind')!.getBoundingClientRect().top - document.querySelector('.istrip a.is-on')!.getBoundingClientRect().top));
     await expect.poll(off).toBeLessThan(2);
   });
@@ -290,11 +296,11 @@ test.describe('TandemApp shell (VIS-242)', () => {
     await expect(ctx.locator('.ctx-vt')).toHaveText('Fleet now');
     await expect.poll(() => ctx.evaluate((el) => el.getBoundingClientRect().width)).toBe(44);
     for (const id of ['usage', 'dev', 'conductor', 'events']) {
-      await page.locator(`.istrip a.strip-i[data-section="${id}"]`).click();
+      await page.locator(`.lpanel .nav-i[data-section="${id}"]`).click();
       await expect(ctx.locator('.ctx-vt'), id).toBeVisible();
     }
     // each page keeps its own open state (VIS-256): Overview's
-    await page.locator('.istrip a.strip-i[data-section="overview"]').click();
+    await page.locator('.lpanel .nav-i[data-section="overview"]').click();
     await ctx.locator('.ctx-vt').click();
     await expect(page.locator('.shell')).not.toHaveClass(/ctx-closed/);
     await expect(ctx.locator('.ctx-t')).toHaveText('Fleet now');
@@ -345,7 +351,7 @@ test.describe('TandemApp shell (VIS-242)', () => {
     await expect(page.locator('.shell')).toHaveClass(/ctx-closed/);
     await page.locator('.side-btn[data-side="right"]').click();
     await expect(page.locator('.shell')).not.toHaveClass(/ctx-closed/);
-    await page.locator('.istrip a.strip-i[data-section="chat"]').click();
+    await page.locator('.lpanel .nav-i[data-section="chat"]').click();
     await expect(page.locator('.shell')).toHaveClass(/ctx-closed/);
     await expect(page.locator('.shell')).not.toHaveClass(/rail-closed/);
   });
@@ -426,13 +432,13 @@ test.describe('TandemApp shell on a phone (VIS-242)', () => {
     await expect(page.locator('.bottombar')).toBeVisible();
     await expect(page.locator('.bb-i.is-on')).toHaveAttribute('data-section', 'overview');
     await expect(page.locator('.istrip')).not.toBeInViewport();
-    // the left drawer: the strip and the panel
+    // the left drawer: single menu panel on non-Chat pages (no doubled icon strip)
     const menu = page.locator('.side-btn[data-side="left"]');
     await menu.click();
-    await expect(page.locator('.istrip')).toBeInViewport();
     await expect(page.locator('.lpanel')).toBeInViewport();
+    await expect(page.locator('.istrip')).toBeHidden();
     await page.keyboard.press('Escape');
-    await expect(page.locator('.istrip')).not.toBeInViewport();
+    await expect(page.locator('.lpanel')).not.toBeInViewport();
     await expect(menu).toBeFocused();
     // the right drawer
     await page.locator('.side-btn[data-side="right"]').click();

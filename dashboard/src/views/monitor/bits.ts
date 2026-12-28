@@ -8,6 +8,8 @@ import { linear, monotonePath, type Pt } from '../../charts/svg';
 import { ackInfo, aggregateNow, eventGlyph, eventTone, NOT_EXPOSED, shareSegments, shareTip, type SharePart } from '../../lib/monitor';
 import { openWindow } from '../../ui/workspace';
 import { icon } from '../../ui/bits';
+import '../../ui/model-list';
+import type { ModelListItem } from '../../ui/model-list';
 import { nodeChip, nodeColour, isHollow, statusWords } from '../../ui/node-chip';
 import '../../setup/signin';
 
@@ -131,15 +133,19 @@ export function members(d: FleetDeployment, nodes: FleetNode[]): TemplateResult 
   return html`<span class="dep-members">${d.members.map((m, i) => html`${i && d.type === 'split' ? html`<span class="faint num" aria-label="then">→</span>` : nothing}${chip(m)}`)}</span>`;
 }
 
-/** What a Spark serves, one line per deployment: its type, name and place in it. */
-export function serves(n: FleetNode, deps: FleetDeployment[]): TemplateResult {
+/** What a Spark or backend serves, capped cleanly with Show all + scroll for long model catalogs. */
+export function serves(n: FleetNode, deps: FleetDeployment[], rates?: Record<string, number | null>, limit = 3): TemplateResult {
   const mine = deps.filter((d) => d.members.includes(n.id));
   if (!mine.length) return html`<span class="muted">serves nothing</span>`;
-  return html`${mine.map((d) => {
+  const sorted = rates
+    ? [...mine].sort((a, b) => (rates[b.id] ?? -1) - (rates[a.id] ?? -1))
+    : mine;
+  const items: ModelListItem[] = sorted.map((d) => {
     const i = d.members.indexOf(n.id);
-    const where = d.type === 'split' ? `stage ${i + 1}/${d.members.length}` : d.type === 'replicas' ? `${i + 1} of ${d.members.length}` : '';
-    return html`<div>${typeBadge(d.type)} ${d.name}${where ? html` <span class="faint dep-where">${where}</span>` : nothing}</div>`;
-  })}`;
+    const where = d.type === 'split' ? `stage ${i + 1}/${d.members.length}` : d.type === 'replicas' ? `${i + 1} of ${d.members.length}` : undefined;
+    return { name: d.name, type: d.type, where, active: rates ? (rates[d.id] ?? 0) > 0 : false };
+  });
+  return html`<qse-model-list .items=${items} .limit=${limit} .maxHeight=${180}></qse-model-list>`;
 }
 
 // ---- events and alerts ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { api, describeError } from '../api/client';
-import { memberHref, membersWord, fleet, METRICS, type FleetNode, type MetricKey, type MetricSeries } from '../api/fleet';
+import { memberHref, membersWord, fleet, METRICS, RANGES, type FleetNode, type MetricKey, type MetricSeries } from '../api/fleet';
 import type { Usage } from '../api/types';
 import type { ChartEvent } from '../charts/fleet-chart';
 import '../charts/fleet-chart';
@@ -34,7 +34,8 @@ import { dayStart } from '../lib/time';
 import { scopeNodes } from '../lib/where';
 import { LightElement } from '../ui/base';
 import { nodeChip } from '../ui/node-chip';
-import { fmt, sparkline, tile, typeBadge } from './monitor/bits';
+import { fmt, sparkline, tile } from './monitor/bits';
+import '../ui/model-list';
 import { chartEvents } from './monitor/data';
 import '../styles/monitor.css';
 import '../styles/fleet-scope.css';
@@ -56,7 +57,9 @@ abstract class ScopedPart extends LightElement {
         if (first) this.reload();
       }),
       onScope((s) => {
+        const rangeChanged = s.range !== this.scope.range;
         this.scope = s;
+        this.scopeChanged(rangeChanged);
         this.restart();
       }),
     );
@@ -75,15 +78,19 @@ abstract class ScopedPart extends LightElement {
   protected get nodes(): FleetNode[] {
     return this.fleetState ? scopeNodes(this.fleetState, this.resolved) : [];
   }
+  protected pollMs(): number {
+    return this.every;
+  }
   protected restart(): void {
     this.poller?.stop();
-    this.poller = poll((cur) => this.load(cur), this.every);
+    this.poller = poll((cur) => this.load(cur), this.pollMs());
     if (this.scope.live) this.poller.start();
     else void this.poller.refresh();
   }
   protected reload(): void {
     void this.poller?.refresh();
   }
+  protected scopeChanged(_rangeChanged: boolean): void {}
   protected abstract load(isCurrent: () => boolean): Promise<void>;
 
   protected series(m: MetricSeries | null): NodeSeries[] {
@@ -105,19 +112,36 @@ const mean = (xs: (number | null)[]) => {
 
 @customElement('qse-fleet-live')
 export class QseFleetLive extends ScopedPart {
-  protected every = 2000;
+  protected pollMs(): number {
+    return this.scope.range === '5m' ? 2000 : 15_000;
+  }
   @state() private m: Partial<Record<'tps' | 'req' | 'ttft', MetricSeries>> = {};
+  /** instantaneous 5m series for live "now" tiles when the scope range is wider than 5m */
+  @state() private liveNow: Partial<Record<'tps' | 'req', MetricSeries>> = {};
   @state() private marks: ChartEvent[] = [];
   @state() private error = '';
 
+  protected scopeChanged(rangeChanged: boolean): void {
+    if (rangeChanged) this.m = {};
+  }
+
   protected async load(isCurrent: () => boolean): Promise<void> {
     if (!this.fleetState) return;
-    const source = scopeSource(this.resolved);
+    const s = this.resolved;
+    const source = scopeSource(s);
+    const range = s.range;
     try {
-      const [tps, req, ttft] = await Promise.all((['tps', 'req', 'ttft'] as const).map((metric) => fleet.metrics({ source, metric, range: '5m' })));
+      const [tps, req, ttft, nowTps, nowReq] = await Promise.all([
+        fleet.metrics({ source, metric: 'tps', range }),
+        fleet.metrics({ source, metric: 'req', range }),
+        fleet.metrics({ source, metric: 'ttft', range }),
+        range === '5m' ? Promise.resolve(null) : fleet.metrics({ source, metric: 'tps', range: '5m' }).catch(() => null),
+        range === '5m' ? Promise.resolve(null) : fleet.metrics({ source, metric: 'req', range: '5m' }).catch(() => null),
+      ]);
       const marks = await chartEvents(tps.t0).catch(() => []);
       if (!isCurrent()) return;
       this.m = { tps, req, ttft };
+      this.liveNow = range === '5m' ? { tps, req } : { tps: nowTps ?? tps, req: nowReq ?? req };
       this.marks = marks;
       this.error = '';
     } catch (e) {
@@ -127,10 +151,10 @@ export class QseFleetLive extends ScopedPart {
 
   /** each Spark's value now; none for one that is off */
   private now(k: 'tps' | 'req' | 'ttft'): Record<string, number | null> {
-    const m = this.m[k];
+    const m = k === 'tps' || k === 'req' ? (this.liveNow[k] ?? this.m[k]) : this.m[k];
     return liveValues(Object.fromEntries((m?.series ?? []).map((s) => [s.node, lastValue(s.values)])), this.fleetState?.nodes ?? []);
   }
-  /** each Spark's mean over the 5 minutes */
+  /** each Spark's mean over the selected scope range */
   private avg(k: 'tps' | 'req' | 'ttft'): Record<string, number | null> {
     return Object.fromEntries((this.m[k]?.series ?? []).map((s) => [s.node, mean(s.values)]));
   }
@@ -146,37 +170,39 @@ export class QseFleetLive extends ScopedPart {
     const inFlight = sum(nodes.map((n) => nowReq[n.id]));
     const decoding = nodes.filter((n) => (nowTps[n.id] ?? 0) > 0.5).length;
     const s = this.resolved;
+    const rangeLabel = RANGES[s.range].label;
     const what = s.kind === 'deployment' ? f.deployments.find((d) => d.id === s.id)?.name ?? s.id : null;
-    return html`<div class="fl-scope fl-live" data-fleet-live>
+    return html`<div class="fl-scope fl-live" data-fleet-live data-range=${s.range}>
       <section class="panel fl-now" data-fleet-now>
         <div class="fl-now-num">
           <div class="eyebrow">Decode now · Σ ${nodes.length} ${membersWord(nodes)}${what ? ` · ${what}` : ''}</div>
           <div class="fl-big num" data-fleet-total>${fmt(total)}<span class="u">tok/s</span></div>
-          <p class="small muted fl-now-sub"><b class="num">${fmt(inFlight)}</b> in flight · <b class="num">${decoding}</b> of ${nodes.length} decoding${this.error ? html` · <span class="warn-ink">${this.error}</span>` : nothing}</p>
+          <p class="small muted fl-now-sub"><b class="num">${fmt(inFlight)}</b> in flight · <b class="num">${decoding}</b> of ${nodes.length} decoding · chart ${rangeLabel}${this.error ? html` · <span class="warn-ink">${this.error}</span>` : nothing}</p>
           <p class="xs faint">The fleet store's samples: every request each engine served, through this endpoint or not. A Split's tokens count once.</p>
         </div>
         <div class="fl-now-chart">
-          ${tps ? html`<qse-fleet-chart chart-id="perf-now" .series=${this.series(tps)} agg="sum" unit="tok/s" .t0=${tps.t0} .step=${tps.step_s} .events=${this.marks} mode="total" .height=${170} aria-label="Decode tok/s, last 5 minutes"></qse-fleet-chart>` : html`<div class="skeleton" style="height:170px"></div>`}
+          ${tps ? html`<qse-fleet-chart chart-id="perf-now" .series=${this.series(tps)} agg="sum" unit="tok/s" .t0=${tps.t0} .step=${tps.step_s} .events=${this.marks} mode="total" .height=${170} aria-label=${`Decode tok/s, last ${rangeLabel}`}></qse-fleet-chart>` : html`<div class="skeleton" style="height:170px"></div>`}
         </div>
       </section>
       <section class="panel fl-strips" data-fleet-strips>
-        <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Per Spark</h2><p class="panel-sub">One strip per Spark in scope: what it serves, its decode over the last 5 minutes, its requests in flight</p></div></header>
-        ${nodes.map((n) => this.strip(n, nowTps[n.id] ?? null, nowReq[n.id] ?? null))}
+        <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Per Spark</h2><p class="panel-sub">One strip per Spark in scope: what it serves, its decode over the last ${rangeLabel}, its requests in flight</p></div></header>
+        ${nodes.map((n) => this.strip(n, nowTps[n.id] ?? null, nowReq[n.id] ?? null, rangeLabel))}
       </section>
-      ${this.tiles(nodes)}
+      ${this.tiles(nodes, rangeLabel)}
     </div>`;
   }
 
-  private strip(n: FleetNode, tps: number | null, req: number | null): TemplateResult {
+  private strip(n: FleetNode, tps: number | null, req: number | null, rangeLabel: string): TemplateResult {
     const deps = (this.fleetState?.deployments ?? []).filter((d) => d.members.includes(n.id));
     const values = this.m.tps?.series.find((x) => x.node === n.id)?.values ?? [];
     const k = Math.max(0, Math.round(req ?? 0));
+    const items = deps.map((d) => ({ name: d.name, type: d.type }));
     return html`<div class="fl-strip ${n.status === 'off' ? 'is-off' : ''}" data-strip=${n.id}>
       <div class="fl-strip-who">
         ${nodeChip(n, { href: memberHref(n) })}
-        <div class="fl-strip-deps xs">${deps.length ? deps.map((d) => html`<span>${typeBadge(d.type)} ${d.name}</span>`) : html`<span class="faint">serves nothing</span>`}</div>
+        <div class="fl-strip-deps xs"><qse-model-list .items=${items} .limit=${3} compact .maxHeight=${140}></qse-model-list></div>
       </div>
-      <div class="fl-strip-chart">${sparkline(values, n.colour, 40, `${n.alias} decode, last 5 minutes`)}</div>
+      <div class="fl-strip-chart">${sparkline(values, n.colour, 40, `${n.alias} decode, last ${rangeLabel}`)}</div>
       <div class="fl-strip-lanes" aria-label=${`${k} in flight on ${n.alias}`}>
         <span class="fl-dots" aria-hidden="true">${Array.from({ length: Math.min(k, 12) }, () => html`<i style="--c:var(--n${((n.colour - 1) % 4) + 1})"></i>`)}${k > 12 ? html`<b class="xs">+${k - 12}</b>` : nothing}</span>
         <span class="xs muted num">${n.status === 'off' ? n.status_text : `${k} in flight`}</span>
@@ -185,14 +211,14 @@ export class QseFleetLive extends ScopedPart {
     </div>`;
   }
 
-  private tiles(nodes: FleetNode[]): TemplateResult {
+  private tiles(nodes: FleetNode[], rangeLabel: string): TemplateResult {
     const tp = shareParts(nodes, this.avg('tps'));
     const tt = shareParts(nodes, this.avg('ttft'));
     const rq = shareParts(nodes, this.avg('req'));
     return html`<div class="mtiles is-3" data-fleet-tiles>
-      ${tile({ id: 'decode-5m', label: 'Decode, 5-min mean', agg: 'sum', value: fmt(aggregateNow(tp, 'sum')), unit: 'tok/s', parts: tp, sub: tp.map((p) => `${p.alias} ${fmt(p.v)}`).join(' · ') })}
-      ${tile({ id: 'ttft-5m', label: 'TTFT p50', agg: 'mean', value: fmt(aggregateNow(tt, 'mean')), unit: 'ms', parts: tt, sub: tt.map((p) => `${p.alias} ${p.v == null ? '—' : ms(p.v)}`).join(' · ') })}
-      ${tile({ id: 'req-5m', label: 'In flight, 5-min mean', agg: 'sum', value: fmt(aggregateNow(rq, 'sum'), 1), parts: rq, fmt: (v) => fmt(v, 1), sub: rq.map((p) => `${p.alias} ${fmt(p.v, 1)}`).join(' · ') })}
+      ${tile({ id: 'decode-5m', label: `Decode, ${rangeLabel} mean`, agg: 'sum', value: fmt(aggregateNow(tp, 'sum')), unit: 'tok/s', parts: tp, sub: tp.map((p) => `${p.alias} ${fmt(p.v)}`).join(' · ') })}
+      ${tile({ id: 'ttft-5m', label: `TTFT p50, ${rangeLabel}`, agg: 'mean', value: fmt(aggregateNow(tt, 'mean')), unit: 'ms', parts: tt, sub: tt.map((p) => `${p.alias} ${p.v == null ? '—' : ms(p.v)}`).join(' · ') })}
+      ${tile({ id: 'req-5m', label: `In flight, ${rangeLabel} mean`, agg: 'sum', value: fmt(aggregateNow(rq, 'sum'), 1), parts: rq, fmt: (v) => fmt(v, 1), sub: rq.map((p) => `${p.alias} ${fmt(p.v, 1)}`).join(' · ') })}
     </div>`;
   }
 }
@@ -211,6 +237,10 @@ export class QseFleetHistory extends ScopedPart {
   @state() private m: Partial<Record<MetricKey, MetricSeries>> = {};
   @state() private marks: ChartEvent[] = [];
   @state() private error = '';
+
+  protected scopeChanged(rangeChanged: boolean): void {
+    if (rangeChanged) this.m = {};
+  }
 
   protected async load(isCurrent: () => boolean): Promise<void> {
     if (!this.fleetState) return;
@@ -356,7 +386,7 @@ export class QseUsageFleet extends ScopedPart {
             ${rows.map(
               (r) => html`<tr data-node=${r.node.id}>
                 <td>${nodeChip(r.node, { href: memberHref(r.node) })}</td>
-                <td class="cell-wrap small">${f.deployments.filter((d) => d.members.includes(r.node.id)).map((d) => d.name).join(', ') || html`<span class="muted">nothing</span>`}</td>
+                <td class="cell-wrap small"><qse-model-list .items=${f.deployments.filter((d) => d.members.includes(r.node.id)).map((d) => ({ name: d.name }))} .limit=${3} compact empty="nothing" .maxHeight=${150}></qse-model-list></td>
                 <td class="num-col num">${exact(r.usage.totals.requests)}</td>
                 <td class="num-col num" title=${exact(r.usage.totals.total_tokens)}>${compact(r.usage.totals.total_tokens)}</td>
                 <td class="num-col num">${tokens ? `${Math.round((100 * r.usage.totals.total_tokens) / tokens)} %` : '—'}</td>

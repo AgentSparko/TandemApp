@@ -487,5 +487,47 @@ def test_config_api_add_test_lock_delete():
     srv.shutdown()
 
 
+def test_tandemllm_reasoning_tokens_frame_fallback():
+    """When a native tandemllm engine omits completion_tokens_details.reasoning_tokens while
+    streaming 1:1 token frames, Relay._finish falls back to frames_reasoning. Never overrides
+    an explicit upstream count and never applies to non-1:1 or non-tandemllm backends."""
+    from types import SimpleNamespace
+    from proxy import adapters, measure, relay as relay_mod
+
+    svc = SimpleNamespace(price_of=lambda *_a: None)
+    rel = relay_mod.Relay(svc)
+
+    def run_case(kind, usage, frames, frames_reasoning, reasoning=True):
+        backend = {"id": "engine", "kind": kind}
+        ad = adapters.make(backend)
+        st = adapters.Stamps()
+        st.usage = usage
+        st.reasoning = reasoning
+        rec = measure.RelayRecord("r-test", "chat", True)
+        rec.frames = frames
+        rec.frames_reasoning = frames_reasoning
+        rel._finish(st, ad, "/v1/chat/completions", backend, rec)
+        return rec.reasoning_tokens
+
+    # 1:1 tandemllm stream omitting reasoning_tokens -> recovered from frames_reasoning
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 120}, 120, 85) == 85
+    # frames_reasoning > completion_tokens clamped to completion_tokens
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 120}, 122, 122) == 120
+    # explicit reasoning_tokens from upstream -> preserved untouched
+    assert run_case("tandemllm", {
+        "prompt_tokens": 100, "completion_tokens": 120,
+        "completion_tokens_details": {"reasoning_tokens": 40},
+    }, 120, 85) == 40
+    # non-tandemllm backend -> stays None
+    assert run_case("generic", {"prompt_tokens": 100, "completion_tokens": 120}, 120, 85) is None
+    # multi-token frames (not 1:1) -> stays None, including small single-chunk answers
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 120}, 20, 15) is None
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 5}, 1, 1) is None
+    # non-streaming (frames == 0) or zero/negative completion_tokens -> stays None
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 120}, 0, 0) is None
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": 0}, 2, 2) is None
+    assert run_case("tandemllm", {"prompt_tokens": 100, "completion_tokens": -1}, 2, 2) is None
+
+
 if __name__ == "__main__":
     run(globals())

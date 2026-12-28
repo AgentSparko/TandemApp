@@ -17,6 +17,7 @@ import type { NodeSeries } from '../charts/modes';
 import { onFleet, sparksOnly, type FleetState } from '../lib/fleet-state';
 import { currentScope, onScope, resolveScope, scopeSource, type Scope } from '../lib/scope';
 import { copyButton, icon } from '../ui/bits';
+import '../ui/model-list';
 import { nodeChip, statusWords } from '../ui/node-chip';
 import { chartEvents } from '../views/monitor/data';
 import { Feed, WindowBody } from './base';
@@ -337,7 +338,7 @@ export class QseWinInspector extends FleetBody {
           ? html`<div class="wm-insp-mem"><div class="small muted">Unified memory <span class="num">${used.toFixed(1)} of ${m.usable} GiB</span></div><div class="meter"><span class="meter-fill" style=${`width:${Math.min(100, (used / m.usable) * 100)}%`}></span></div></div>`
           : nothing}
         <dl class="kv">
-          <dt>serves</dt><dd>${deps.length ? deps.map((d) => d.name).join(', ') : 'nothing'}</dd>
+          <dt>serves</dt><dd><qse-model-list .items=${deps.map((d) => ({ name: d.name }))} .limit=${3} compact empty="nothing" .maxHeight=${150}></qse-model-list></dd>
           <dt>reach</dt><dd>${n.transport === 'tunnel' ? 'SSH tunnel' : 'LAN'} · <span class="num">${n.address}</span></dd>
           <dt>hardware</dt><dd>${n.hw}</dd>
           <dt>version</dt><dd>${n.version}</dd>

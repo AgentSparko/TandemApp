@@ -56,6 +56,9 @@ test.describe('Monitor pages', () => {
       for (const i of topo.infra) await expect(g.locator(i.kind === 'host' ? '[data-host]' : `[data-infra="${i.id}"]`)).toHaveCount(1);
       for (const l of topo.links) await expect(g.locator(`.link-g[data-link="${l.id}"]`)).toHaveCount(1);
       await expect(page.locator('.ncard')).toHaveCount(topo.nodes.length);
+      // Deployments defaults to active-only; switching to All shows every deployment in scope
+      const allBtn = page.locator('[data-panel="deployments"] [data-dep-filter="all"]');
+      if (await allBtn.count()) await allBtn.click();
       await expect(page.locator('.dep-row')).toHaveCount(deps.deployments.length);
       await expect(page.locator('[data-panel="decode"] qse-fleet-chart')).toBeVisible();
       expect(await noSideScroll(page)).toBe(true);
@@ -79,6 +82,7 @@ test.describe('Monitor pages', () => {
   test('VIS-245 fleet4: four Sparks, three deployments and the thermal alert', async ({ page }) => {
     await open(page, 'fleet4', '#/overview');
     await expect(page.locator('.ncard')).toHaveCount(4);
+    await page.locator('[data-panel="deployments"] [data-dep-filter="all"]').click();
     await expect(page.locator('.dep-row')).toHaveCount(3);
     await expect(page.locator('.ncard[data-node="r3"]')).toHaveClass(/is-alert/);
     await expect(page.locator('qse-topology [data-hull="dsv41"] .hull')).toHaveCount(1);

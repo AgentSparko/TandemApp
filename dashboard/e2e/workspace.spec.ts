@@ -72,8 +72,17 @@ test.describe('workspace on a desk (VIS-256)', () => {
   test('both sidebars on every page over 1100 px, each page with its own context', async ({ page }) => {
     await login(page, '#/overview', '?chat=mock');
     for (const [id, title] of PAGES) {
-      await page.locator(`.istrip a.strip-i[data-section="${id}"]`).click();
-      await expect(page.locator('.istrip'), id).toBeVisible();
+      const link = (await page.locator('.shell.has-own-panel').count())
+        ? page.locator(`.istrip a.strip-i[data-section="${id}"]`)
+        : page.locator(`.lpanel .nav-i[data-section="${id}"]`);
+      await link.click();
+      // wait for the route to land before inspecting its context sidebar state
+      if (id === 'chat') {
+        await expect(page.locator('.istrip'), id).toBeVisible();
+        await expect(page.locator('.lpanel qse-chat-rail')).toBeVisible();
+      } else {
+        await expect(page.locator('.lpanel .nav-i.is-on'), id).toHaveAttribute('data-section', id);
+      }
       await expect(page.locator('aside.ctx'), id).toBeVisible();
       if (await page.locator('.shell.ctx-closed').count()) {
         await expect(page.locator('aside.ctx .ctx-vt'), id).toHaveText(title);
@@ -81,9 +90,6 @@ test.describe('workspace on a desk (VIS-256)', () => {
       }
       await expect(page.locator('aside.ctx .ctx-t'), id).toHaveText(title);
       await expect(page.locator('aside.ctx .ctx-b > *').first(), id).toBeVisible();
-      // the left panel: the menu, or Chat's list of chats
-      if (id === 'chat') await expect(page.locator('.lpanel qse-chat-rail')).toBeVisible();
-      else await expect(page.locator('.lpanel .nav-i.is-on'), id).toHaveAttribute('data-section', id);
     }
   });
 
@@ -183,7 +189,7 @@ test.describe('workspace on a desk (VIS-256)', () => {
     await expect(shown(bottom(page)).locator('select[aria-label="Terminal on"]')).toHaveValue('r1');
     await expect(shown(right(page)).locator('select[aria-label="Spark"]')).toHaveValue('r3');
     // another page keeps its own
-    await page.locator('.istrip a.strip-i[data-section="usage"]').click();
+    await page.locator('.lpanel .nav-i[data-section="usage"]').click();
     await expect(page.locator('.wm-dock')).toHaveCount(0);
   });
 

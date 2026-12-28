@@ -11,7 +11,7 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { fleet, membersWord, sparksOf, type FleetDeployment, type MetricSeries, type NodeMemory } from '../../api/fleet';
-import { openSelection, type ContextContent } from '../../lib/context';
+import { openSelection, refreshContext, type ContextContent } from '../../lib/context';
 import { lastValue, shareParts } from '../../lib/monitor';
 import { countWords, depActions, ink, depCounts, managedWords, MEMBER_WORD, memberStateWords, memberTone, scoped, setSimpleMode, simpleMode, SPLIT_NO_PLAN, STATUS_GLYPH, statusTone, tileFigures, TYPE_HELP, TYPE_WORD, type DepActionId } from '../../lib/models';
 import type { View } from '../../lib/router';
@@ -51,6 +51,9 @@ export class QseModels extends MonitorPage {
   @state() private figs: Record<string, Figures> = {};
   @state() private memory: NodeMemory[] = [];
   @state() private simple = simpleMode();
+  @state() private depFilter = '';
+  @state() private activeOnly = false;
+  @state() private showAllCards = false;
   private offSession: (() => void) | null = null;
   private get dialog(): QseDeployAction | null {
     return this.querySelector('qse-deploy-action');
@@ -65,6 +68,11 @@ export class QseModels extends MonitorPage {
     this.offSession?.();
     super.disconnectedCallback();
   }
+  protected scopeChanged(): void {
+    this.depFilter = '';
+    this.activeOnly = false;
+    this.showAllCards = false;
+  }
 
   private get deps(): FleetDeployment[] {
     return this.fleetState ? scoped(this.fleetState.deployments, this.resolved) : [];
@@ -73,9 +81,12 @@ export class QseModels extends MonitorPage {
   protected async load(isCurrent: () => boolean): Promise<void> {
     const deps = this.deps;
     const range = this.scope.range;
+    const nodeTps = this.fleetState?.tps ?? {};
+    // Avoid flooding HTTP/1.1 with 150+ concurrent requests when a cloud backend exposes 70+ idle models.
+    const toProbe = deps.length <= 12 ? deps : deps.filter((d) => d.record !== false || d.status !== 'serving' || d.members.some((m) => (nodeTps[m] ?? 0) > 0)).slice(0, 20);
     const [mem, ...rows] = await Promise.all([
       fleet.memory().catch(() => null),
-      ...deps.map((d) =>
+      ...toProbe.map((d) =>
         Promise.all([
           fleet.metrics({ source: `deployment:${d.id}`, metric: 'tps', range }).catch(() => null),
           fleet.metrics({ source: `deployment:${d.id}`, metric: 'ttft', range: '5m' }).catch(() => null),
@@ -84,7 +95,7 @@ export class QseModels extends MonitorPage {
     ]);
     if (!isCurrent()) return;
     const figs: Record<string, Figures> = {};
-    deps.forEach((d, i) => {
+    toProbe.forEach((d, i) => {
       const [tps, ttft] = rows[i] as [MetricSeries | null, MetricSeries | null];
       const serving = new Set((d.member_states ?? []).filter((m) => m.state === 'serving').map((m) => m.node));
       const now = (m: MetricSeries | null) =>
@@ -107,12 +118,15 @@ export class QseModels extends MonitorPage {
     if (!f) return { title: 'Models', body: html`<p class="muted small">The deployments show here once TandemApp’s controller answers on this server.</p>` };
     const sec = (t: string, body: TemplateResult) => html`<section class="csec"><div class="csec-h"><span class="eyebrow">${t}</span></div>${body}</section>`;
     const deps = this.deps;
+    const ctxCap = 8;
+    const ctxShown = deps.length > ctxCap && !this.showAllCards ? deps.slice(0, ctxCap) : deps;
     return {
       title: 'Models',
       body: html`${sec(
         'Deployments in scope',
         deps.length
-          ? html`<ul class="sp-ctx-list small">${deps.map((d) => html`<li><button type="button" class="link-btn" @click=${() => this.detail(d)}>${d.name}</button> <span class="${ink(statusTone(d.status))}">${STATUS_GLYPH[d.status]} ${d.status}</span></li>`)}</ul>`
+          ? html`<ul class="sp-ctx-list small ${deps.length > ctxCap ? 'ml-scroll' : ''}" style=${deps.length > ctxCap ? 'max-height:220px' : nothing}>${ctxShown.map((d) => html`<li><button type="button" class="link-btn" @click=${() => this.detail(d)}>${d.name}</button> <span class="${ink(statusTone(d.status))}">${STATUS_GLYPH[d.status]} ${d.status}</span></li>`)}</ul>
+              ${deps.length > ctxCap ? html`<div class="ml-foot"><button type="button" class="ml-toggle" data-model-toggle @click=${() => ((this.showAllCards = !this.showAllCards), refreshContext())}>${this.showAllCards ? 'Show less' : `Show all (${deps.length})`}</button>${!this.showAllCards ? html`<span class="xs faint num">+${deps.length - ctxCap} more</span>` : nothing}</div>` : nothing}`
           : html`<p class="small muted">Nothing in this scope.</p>`,
       )}
       ${sec('One API', html`<p class="small">Clients call TandemApp once; <code>/v1/models</code> lists each deployment once under its model id, and each answer names the Spark that served it (<code>X-Tandem-Node</code>, <code>X-Tandem-Deployment</code>).</p>`)}
@@ -220,11 +234,40 @@ export class QseModels extends MonitorPage {
     const deps = this.deps;
     const head = html`<header class="page-head sp-head" data-page="models"><div><div class="eyebrow">Fleet</div><h1>Models</h1>${f ? html`<p class="page-sub">${countWords(depCounts(deps))} Each is Single, Replicas, Split or Role.</p>` : nothing}</div><div class="sp-head-acts">${f && deps.some((d) => d.split) ? modeSwitch(this.simple, (on) => (setSimpleMode(on), (this.simple = on))) : nothing}<a class="btn btn-primary" href="#/models/place">Serve a model</a></div></header>${modelTabs('deployments')}`;
     if (!f) return html`${head}<div class="skeleton" style="height:240px"></div>`;
+    const rateOf = (d: FleetDeployment) => {
+      const fig = this.figs[d.id];
+      return fig ? Object.values(fig.tps).reduce<number>((a, v) => a + (v ?? 0), 0) : 0;
+    };
+    const isAct = (d: FleetDeployment) => rateOf(d) > 0 || d.status === 'degraded' || d.status === 'starting' || d.status === 'down';
+    const sorted = [...deps].sort((a, b) => rateOf(b) - rateOf(a));
+    const many = sorted.length > 12;
+    const showBar = many || !!this.depFilter || this.activeOnly;
+    const q = showBar ? this.depFilter.trim().toLowerCase() : '';
+    const filtered = sorted.filter((d) => {
+      if (showBar && this.activeOnly && !isAct(d)) return false;
+      if (q && !d.name.toLowerCase().includes(q) && !d.api_id.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const CAP = 12;
+    const shown = !many || this.showAllCards || q || this.activeOnly ? filtered : filtered.slice(0, CAP);
+    const activeCount = sorted.filter(isAct).length;
     return html`${head}${this.tiles()}
       ${needsSignIn() ? signInCard('Deployments', false) : nothing}
-      ${deps.length
-        ? html`<div class="dcards">${deps.map((d) => this.card(d))}</div>`
-        : html`<section class="panel"><p class="small muted">${f.deployments.length ? 'No deployment in this scope.' : 'Nothing is deployed yet.'} <a href="#/models/place">Serve a model</a> plans where it fits and starts it.</p></section>`}
+      ${showBar
+        ? html`<div class="sp-filters models-bar">
+            <input type="search" class="ml-search" placeholder=${`Filter ${sorted.length} deployments`} aria-label="Filter deployments" .value=${this.depFilter} @input=${(e: Event) => (this.depFilter = (e.target as HTMLInputElement).value)} />
+            <div class="seg" role="group" aria-label="Filter deployments">
+              <button type="button" class="seg-btn ${!this.activeOnly ? 'is-on' : ''}" @click=${() => (this.activeOnly = false)}>All <span class="num">${sorted.length}</span></button>
+              <button type="button" class="seg-btn ${this.activeOnly ? 'is-on' : ''}" @click=${() => (this.activeOnly = true)}>Active <span class="num">${activeCount}</span></button>
+            </div>
+          </div>`
+        : nothing}
+      ${shown.length
+        ? html`<div class="dcards">${shown.map((d) => this.card(d))}</div>
+            ${many && !this.showAllCards && !q && !this.activeOnly && filtered.length > CAP
+              ? html`<div class="models-more"><button type="button" class="btn btn-sm" data-model-toggle @click=${() => (this.showAllCards = true)}>Show all ${filtered.length} deployments</button><span class="xs muted num">+${filtered.length - CAP} more</span></div>`
+              : nothing}`
+        : html`<section class="panel"><p class="small muted">${f.deployments.length ? (this.activeOnly || q ? 'No deployments match this filter.' : 'No deployment in this scope.') : 'Nothing is deployed yet.'} <a href="#/models/place">Serve a model</a> plans where it fits and starts it.</p></section>`}
       <p class="xs faint mon-foot">read ${clock(Date.now() / 1000)} · every 10 s while live</p>
       <qse-deploy-action @qse-deploy-changed=${() => this.reload()}></qse-deploy-action>`;
   }

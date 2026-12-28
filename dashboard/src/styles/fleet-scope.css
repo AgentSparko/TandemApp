@@ -44,7 +44,6 @@
   font: 650 var(--fs-hero) / 0.95 var(--font-disp);
   letter-spacing: -0.04em;
   white-space: nowrap;
-  text-shadow: 0 0 28px color-mix(in srgb, var(--orange) 40%, transparent);
 }
 .fl-big .u {
   font-size: var(--fs-md);

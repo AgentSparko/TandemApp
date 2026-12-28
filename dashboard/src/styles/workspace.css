@@ -33,7 +33,7 @@ qse-workspace {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--bg-2) 94%, transparent);
+  background: var(--bg-2);
   animation: wmDockIn var(--dur-3) var(--ease-out);
 }
 @keyframes wmDockIn {

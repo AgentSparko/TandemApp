@@ -11,11 +11,13 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { api, describeError } from '../api/client';
+import { RANGES } from '../api/fleet';
 import type { RequestRow } from '../api/types';
 import { compact, exact, fixed, money, ms, NOT_REPORTED, pct, tps, dateTimeShort } from '../lib/format';
 import { backendName, scatterGroup } from '../lib/relayed';
 import { onFleet, type FleetState } from '../lib/fleet-state';
 import { currentScope, onScope, resolveScope, setScope, type Scope } from '../lib/scope';
+import { parseHash } from '../lib/router';
 import { hereNode, isFleet, scopeNodes } from '../lib/where';
 import { nodeChip } from '../ui/node-chip';
 import { loadFleetScope } from './perf-history';
@@ -39,6 +41,7 @@ export class QsePerformance extends LightElement {
   @state() private recent: Loadable<RequestRow[]> = { state: 'loading' };
   @state() private fleet: FleetState | null = null;
   @state() private scope: Scope = currentScope();
+  @state() private rangePicked = parseHash().params.has('range');
   @state() private showReplays = false;
   @state() private selected: RequestRow | null = null;
   private livePoll: Poller | null = null;
@@ -53,15 +56,37 @@ export class QsePerformance extends LightElement {
     return this.params.get('client');
   }
 
+  private syncPollers(): void {
+    this.livePoll?.stop();
+    this.recentPoll?.stop();
+    if (this.scope.live) {
+      this.livePoll?.start();
+      this.recentPoll?.start();
+    } else {
+      void this.livePoll?.refresh();
+      void this.recentPoll?.refresh();
+    }
+  }
+
   connectedCallback(): void {
     super.connectedCallback();
     this.livePoll = poll(() => this.scrape(), 5000);
     this.recentPoll = poll(() => this.loadRecent(), 30_000);   // zero-arg fn: supersede by params, not by generation
-    this.livePoll.start();
-    this.recentPoll.start();
+    this.syncPollers();
+    const onPick = () => {
+      this.scope = currentScope();
+      this.rangePicked = true;
+    };
+    window.addEventListener('qse:range-pick', onPick);
     this.unsub.push(
+      () => window.removeEventListener('qse:range-pick', onPick),
       onFleet((f) => (this.fleet = f)),
-      onScope((s) => (this.scope = s)),
+      onScope((s) => {
+        const liveChanged = s.live !== this.scope.live;
+        if (s.range !== this.scope.range) this.rangePicked = true;
+        this.scope = s;
+        if (liveChanged) this.syncPollers();
+      }),
     );
   }
   disconnectedCallback(): void {
@@ -199,9 +224,17 @@ export class QsePerformance extends LightElement {
       if (r.state === 'empty') return emptyState('No requests yet');
       // a replay (the response cache, a summary written ahead) decoded nothing, and a side-lane
       // request is a short plain decode beside a turn: neither is a point on the decode chart
-      const replays = r.data.filter((x) => isReplay(x.cache_source));
-      const laned = r.data.filter((x) => x.lane && !isReplay(x.cache_source) && x.decode_tps != null).length;
-      const rows = r.data.filter((x) => x.decode_tps != null && x.prompt_tokens != null && !isReplay(x.cache_source) && !x.lane);
+      const explicitRange = this.params.get('range');
+      const useScope = this.rangePicked || (explicitRange != null && explicitRange in RANGES);
+      const rangeSpanMs = useScope ? RANGES[this.scope.range].span * 1000 : null;
+      const nowMs = Date.now();
+      const inWindow = rangeSpanMs != null ? r.data.filter((x) => {
+        const t = Date.parse(x.ts);
+        return Number.isFinite(t) && nowMs - t <= rangeSpanMs && t <= nowMs + 60_000;
+      }) : r.data;
+      const replays = inWindow.filter((x) => isReplay(x.cache_source));
+      const laned = inWindow.filter((x) => x.lane && !isReplay(x.cache_source) && x.decode_tps != null).length;
+      const rows = inWindow.filter((x) => x.decode_tps != null && x.prompt_tokens != null && !isReplay(x.cache_source) && !x.lane);
       const pts: ScatterPoint[] = rows.map((x) => ({
         id: x.id,
         x: Math.max(1, x.prompt_tokens as number),
@@ -227,7 +260,7 @@ export class QsePerformance extends LightElement {
           .height=${280}
           @select=${(e: CustomEvent<number>) => (this.selected = r.data.find((x) => x.id === e.detail) ?? null)}
         ></qse-scatter>
-        <p class="panel-foot">${pts.length} of the last ${r.data.length} requests${notes.length ? `; ${notes.join('; ')}` : ''}. Click a dot for its timing.</p>
+        <p class="panel-foot">${pts.length} of ${rangeSpanMs != null ? `${inWindow.length} requests in the last ${RANGES[this.scope.range].label}` : `the last ${r.data.length} requests`}${notes.length ? `; ${notes.join('; ')}` : ''}. Click a dot for its timing.</p>
         ${this.showReplays && replays.length
           ? html`<ul class="scatter-replays" aria-label="replays: TTFT only, no decode">
               ${replays.map(
@@ -282,9 +315,13 @@ export class QsePerformance extends LightElement {
     return panel('Timing breakdown', body, { id: 'timing', sub: 'the selected request' });
   }
 
-  // ---- where the prompts came from, the last hour ------------------------------------------
+  // ---- where the prompts came from, over the active range (default: last hour) -------------
   private renderCacheSources(): TemplateResult {
     const r = this.recent;
+    const explicitRange = this.params.get('range');
+    const useScope = this.rangePicked || (explicitRange != null && explicitRange in RANGES);
+    const windowMs = useScope ? RANGES[this.scope.range].span * 1000 : 3_600_000;
+    const rangeWords = useScope && this.scope.range !== '1h' ? `last ${RANGES[this.scope.range].label}` : 'last hour';
     const body = (() => {
       if (r.state === 'loading') return skeleton(2);
       if (r.state === 'error') return errorState(r.endpoint, r.message, () => this.recentPoll?.refresh());
@@ -292,8 +329,8 @@ export class QsePerformance extends LightElement {
       // a relayed request's cache is the backend's own (DeepSeek's), never one of the engine's tiers
       const own = r.data.filter((x) => !x.backend);
       const relayed = r.data.length - own.length;
-      const sum = cacheSummary(own, Date.now());
-      if (!sum.requests) return emptyState('No request in the last hour');
+      const sum = cacheSummary(own, Date.now(), windowMs);
+      if (!sum.requests) return emptyState(`No request in the ${rangeWords}`);
       const total = sum.reused + sum.forwarded;
       return html`<div class="cache-sum-bar" role="img" aria-label="prompt tokens by source">
           ${sum.rows.map((x) => html`<span class="tier-${x.tier}" style="width:${total ? ((x.reused + x.forwarded) / total) * 100 : 0}%" title="${x.label}: ${exact(x.reused + x.forwarded)} prompt tokens"></span>`)}
@@ -312,7 +349,7 @@ export class QsePerformance extends LightElement {
         </table>
         <p class="panel-foot">${exact(sum.requests)} requests${r.data.length >= 500 ? ' (of the newest 500)' : ''}; ${sum.reusedShare == null ? '—' : pct(sum.reusedShare)} of their prompt tokens came out of a cache. Reused: resumed without a forward; forwarded: prefilled.${relayed ? ` The ${relayed} relayed requests (a cloud model's cache is its provider's) are left out.` : ''}</p>`;
     })();
-    return panel('Cache sources, last hour', body, { id: 'cache-sources', sub: 'where each prompt came from: RAM (rows in place, the end anchor, the state store), the NVMe, or cold' });
+    return panel(`Cache sources, ${rangeWords}`, body, { id: 'cache-sources', sub: 'where each prompt came from: RAM (rows in place, the end anchor, the state store), the NVMe, or cold' });
   }
 
 }

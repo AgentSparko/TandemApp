@@ -65,6 +65,8 @@ export class QseSparkNode extends MonitorPage {
   @state() private engPlanErr = '';
   @state() private engWhen: EngineUpgradeWhen = 'idle';
   @state() private engSignIn = false;
+  @state() private showAllServes = false;
+  @state() private servesFilter = '';
   private get dialog(): QseNodeAction | null {
     return this.querySelector('qse-node-action');
   }
@@ -108,6 +110,8 @@ export class QseSparkNode extends MonitorPage {
     if (ch.has('nodeId') && ch.get('nodeId') !== undefined) {
       this.edit = null;
       this.charts = {};
+      this.showAllServes = false;
+      this.servesFilter = '';
       this.stopEngPoll();
       this.engViewSeq++;
       this.engCheckSeq++;
@@ -350,15 +354,25 @@ export class QseSparkNode extends MonitorPage {
   private servesPanel(n: FleetNode): TemplateResult {
     const f = this.fleetState!;
     const deps = f.deployments.filter((d) => d.members.includes(n.id));
+    const cap = 5;
+    const many = deps.length > cap;
+    const q = many && this.showAllServes ? this.servesFilter.trim().toLowerCase() : '';
+    const list = !many || this.showAllServes ? (q ? deps.filter((d) => d.name.toLowerCase().includes(q)) : deps) : deps.slice(0, cap);
     return html`<section class="panel" data-panel="serves">
-      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Serves</h2></div><div class="panel-tools"><a class="btn btn-ghost btn-sm" href="#/models">Models</a></div></header>
+      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Serves${many ? html` <span class="xs muted num">${deps.length}</span>` : nothing}</h2></div><div class="panel-tools"><a class="btn btn-ghost btn-sm" href="#/models">Models</a></div></header>
+      ${many && this.showAllServes
+        ? html`<div class="dep-search-bar"><input type="search" class="ml-search" placeholder=${`Filter ${deps.length} models`} aria-label="Filter models" .value=${this.servesFilter} @input=${(e: Event) => (this.servesFilter = (e.target as HTMLInputElement).value)} /></div>`
+        : nothing}
       ${deps.length
-        ? deps.map((d) => {
+        ? html`<div class=${many && this.showAllServes ? 'dep-list-scroll' : ''}>${list.map((d) => {
             const i = d.members.indexOf(n.id);
             const others = d.members.filter((m) => m !== n.id).map((m) => f.nodes.find((x) => x.id === m)?.alias ?? m);
             const where = d.type === 'split' ? `stage ${i + 1} of ${d.members.length}${d.stages?.[i] ? ` · ${d.stages[i].layers} · ${d.stages[i].gib} GiB` : ''}` : d.type === 'replicas' ? `member ${i + 1} of ${d.members.length}, with ${others.join(', ')}` : d.type === 'role' ? (d.role ?? 'a role') : 'on this Spark alone';
             return html`<div class="sp-dep" data-dep=${d.id}><div class="row">${typeBadge(d.type)}<b>${d.name}</b></div><div class="xs muted">${where} · ${d.pack || d.model} · <span class=${d.status === 'serving' ? 'ok-ink' : 'warn-ink'}>${d.status_text}</span></div></div>`;
-          })
+          })}</div>
+          ${many
+            ? html`<div class="ml-foot"><button type="button" class="ml-toggle" data-model-toggle aria-expanded=${this.showAllServes} @click=${() => ((this.showAllServes = !this.showAllServes), (this.servesFilter = ''))}>${this.showAllServes ? 'Show less' : `Show all (${deps.length})`}</button>${!this.showAllServes ? html`<span class="xs faint num">+${deps.length - cap} more</span>` : nothing}</div>`
+            : nothing}`
         : html`<p class="small muted">${n.alias} serves nothing.</p>`}
     </section>`;
   }

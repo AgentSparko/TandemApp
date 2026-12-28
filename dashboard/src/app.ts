@@ -689,6 +689,7 @@ export class QseApp extends LightElement {
     });
     const section = sectionOf(this.route.view);
     const desk = this.wclass === 'desk';
+    const ownPanel = !!panelFor(this.route.view);
     void this.wsTick;
     const layout = shownLayout();
     const railOpen = desk ? layout.rail.open : this.drawer === 'left';
@@ -700,6 +701,7 @@ export class QseApp extends LightElement {
       this.drawer ? `drw-${this.drawer}` : '',
       railOpen ? '' : 'rail-closed',
       ctxOpen ? '' : 'ctx-closed',
+      ownPanel ? 'has-own-panel' : '',
       trayOpen() && this.wclass === 'phone' ? 'is-tray' : '',
     ]
       .filter(Boolean)
@@ -794,8 +796,9 @@ export class QseApp extends LightElement {
     const subs = subPages(this.route, sparksOf(this.fleet?.nodes));
     const leftInert = this.wclass === 'phone' && this.drawer !== 'left';
     const panelInert = this.wclass !== 'desk' ? this.drawer !== 'left' : !shownLayout().rail.open;
+    const stripInert = !own && ((this.wclass === 'desk' && shownLayout().rail.open) || (this.wclass !== 'desk' && this.drawer === 'left'));
     return html`<nav class="lnav" aria-label="Main" ?inert=${leftInert}>
-      <div class="istrip">
+      <div class="istrip" ?inert=${stripInert}>
         <i class="ind" aria-hidden="true"></i>
         ${menuNow().map((g, i) => html`${i ? html`<span class="gsep" aria-hidden="true"></span>` : nothing}${g.items.map((it) => this.link(it, 'strip-i', section))}`)}
       </div>

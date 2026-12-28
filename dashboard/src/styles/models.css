@@ -22,6 +22,19 @@ qse-models .link-btn {
 }
 
 /* ---- deployment cards --------------------------------------------------------------------------- */
+.models-bar {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+}
+.models-bar .ml-search {
+  flex: 1 1 220px;
+}
+.models-more {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 .dcards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
