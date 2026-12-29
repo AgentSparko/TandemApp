@@ -134,6 +134,7 @@ controller takes it from loopback only, and a proxy there connects from loopback
 | `/v1/cache/release` | both | when a deployment routes the cache | as peek |
 | `/v1/cache` and below | an engine | never | an engine's cache routes; clear is the engine's only |
 | `/v1/dashboard` and below | both | always | summary, usage, requests, live, logs, metrics, the page's sign-in: TandemApp's own ledger (a page whose /v1/dashboard reaches an engine reads TandemApp's under /v1/fleet/ledger, proxy.md) |
+| `/v1/telemetry` and below | TandemApp | always | the unified TelemetryHub: one live snapshot of inference and hardware for the Live Cockpit |
 | `/v1/conductor` and below | both | when its conductor is on | the conductor's documents, journal, sessions and memory notes; an engine answers it only through the extension that runs the conductor in its process, and the engine-only screens are /v1/engine |
 | `/v1/library` and below | both | when its conductor is on | the package library |
 | `/v1/laya` and below | both | when its conductor is on and the decider role names a Laya endpoint | Laya for scripts |
