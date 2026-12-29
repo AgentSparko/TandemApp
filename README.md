@@ -67,9 +67,15 @@ and `/v1/dashboard/system` with the controller's own host figures, and keeps a 2
 ring for the charts. `/v1/dashboard/system` is bridged to the engine the same way.
 
 A TandemEngine on the same machine links itself on startup: TandemApp reads
-`~/.tandemllm/local.json` (mode 0600) or probes `127.0.0.1:8000`, and registers the engine as a
-loopback `tandemllm` backend; remote engines keep the pairing wizard. Chat stays off and no model
-weights are downloaded. `TANDEM_LOCAL_AUTOLINK=0` turns the same-machine link off.
+`<state dir>/local.json` (mode 0600) or probes `127.0.0.1:8000`, and registers the engine as a
+loopback `tandemllm` backend; remote engines keep the pairing wizard. `TANDEM_LOCAL_AUTOLINK=0`
+turns the same-machine link off.
+
+The one-command installer can install TandemEngine on the same machine too: on a terminal it asks
+(default Yes; `--with-engine` / `--no-engine` for scripts), installs the engine in setup mode and
+links it, with **no model weights downloaded by the install**. The Setup Guide picks a model;
+Wren, the Setup Guide's assistant (Qwen3.5-2B, about 4.3 GB), downloads when Chat is turned on.
+Chat stays off and nothing downloads until you switch it on.
 
 <table>
   <tr>
