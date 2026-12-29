@@ -1049,6 +1049,21 @@ def _engine_installer(state: str, dry: bool) -> tuple[str | None, str | None]:
     return dest, None
 
 
+def _start_setup(engine_dir: str) -> tuple[bool, str | None]:
+    """Start the engine's setup mode with its own launcher (no model is loaded, so the launcher's
+    model-load memory check does not apply). (ok, a note)."""
+    script = os.path.join(engine_dir, "run", "ops", "start.sh")
+    if not os.path.isfile(script):
+        return False, f"no {script}"
+    try:
+        r = subprocess.run(["bash", script, "--setup", "--host", "127.0.0.1"], timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"setup mode did not start ({exc})"
+    if r.returncode != 0:
+        return False, "setup mode did not start (see above)"
+    return True, None
+
+
 def install_engine(a, root: str, state: str, dry: bool) -> dict:
     """TandemEngine in setup mode (no model downloads) on this machine, started; see step 4b.
     {"installed": bool, "note": str|None, "dir": str, "port": int}."""
@@ -1058,6 +1073,15 @@ def install_engine(a, root: str, state: str, dry: bool) -> dict:
     if os.path.isfile(os.path.join(engine_dir, "run", "ops", "serve.env")):
         out["installed"] = True
         out["note"] = f"TandemEngine is already installed in {engine_dir}; kept"
+        if not dry and http_status(f"http://127.0.0.1:{port}/health") != 200 and \
+                os.path.isfile(os.path.join(engine_dir, "src", "run", "setup-pending")):
+            ok, note = _start_setup(engine_dir)
+            if ok:
+                out["note"] = (f"TandemEngine in setup mode at http://127.0.0.1:{port} "
+                               f"(already installed; kept)")
+            else:
+                out["installed"] = False
+                out["note"] = f"TandemEngine is installed in {engine_dir}, but {note}"
         return out
     if http_status(f"http://127.0.0.1:{port}/health") == 200:
         out["installed"] = True
@@ -1098,16 +1122,10 @@ def install_engine(a, root: str, state: str, dry: bool) -> dict:
         out["note"] = ("the TandemEngine installer failed (its messages are above); TandemApp is still "
                        "installed. Fix the error and run the installer again, or add an engine later")
         return out
-    start = os.path.join(engine_dir, "bin", "tandem")
-    if os.path.isfile(start):
-        try:
-            r2 = subprocess.run([start, "start"], timeout=600)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            out["note"] = f"TandemEngine installed, but setup mode did not start ({exc})"
-            return out
-        if r2.returncode != 0:
-            out["note"] = "TandemEngine installed, but setup mode did not start (see above)"
-            return out
+    ok, note = _start_setup(engine_dir)
+    if not ok:
+        out["note"] = f"TandemEngine installed, but {note}"
+        return out
     out["installed"] = True
     out["note"] = f"TandemEngine in setup mode at http://127.0.0.1:{port} (no model yet)"
     return out
@@ -1133,8 +1151,20 @@ def install_node_agent(a, prefix: str, venv: str, state: str, engine_dir: str, m
         say(f"would start TandemNode (the local node agent) on 127.0.0.1:7700 for {engine_dir}")
         return {"started": False, "note": "would start the TandemNode agent on 127.0.0.1:7700"}
     if not os.path.isfile(node_bin):
-        return {"started": False,
-                "note": f"no tandem-node in {venv}; the Setup Guide will not see the local engine"}
+        # the release venv carries the dependencies only: a launcher from prefix/current
+        py = os.path.join(venv, "bin", "python")
+        current = os.path.join(prefix, "current")
+        try:
+            os.makedirs(os.path.dirname(node_bin), exist_ok=True)
+            with open(node_bin, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n# TandemNode (the local node agent) from TandemApp's current "
+                         "release\n"
+                         f"PYTHONPATH={shlex.quote(current)}${{PYTHONPATH:+:$PYTHONPATH}} "
+                         f"exec {shlex.quote(py)} -m proxy.nodeagent \"$@\"\n")
+            os.chmod(node_bin, 0o755)
+        except OSError as exc:
+            return {"started": False,
+                    "note": f"could not make {node_bin} ({exc}); the Setup Guide will not see the local engine"}
     if http_status(f"{NODE_AGENT_URL}/node/identity", timeout=0.6):
         return {"started": True, "note": "a TandemNode agent already answers on 127.0.0.1:7700; kept"}
     args = ["--host", "127.0.0.1", "--port", "7700", "--state-dir", node_state,

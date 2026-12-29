@@ -97,8 +97,8 @@ def test_install_engine(tmp_path, monkeypatch):
         'echo "$@" > "$RECORD"\n'
         'while [ $# -gt 0 ]; do case "$1" in --dir) DIR="$2"; shift 2;; *) shift;; esac; done\n'
         'mkdir -p "$DIR/run/ops" "$DIR/bin"; : > "$DIR/run/ops/serve.env"\n'
-        'printf \'#!/bin/sh\\necho started >> "$START_LOG"\\n\' > "$DIR/bin/tandem"\n'
-        'chmod +x "$DIR/bin/tandem"\n', encoding="utf-8")
+        'printf \'#!/bin/sh\\necho "$@" >> "$START_LOG"\\n\' > "$DIR/run/ops/start.sh"\n'
+        'chmod +x "$DIR/run/ops/start.sh"\n', encoding="utf-8")
     monkeypatch.setenv("TANDEM_ENGINE_INSTALL_SH", str(stub))
     monkeypatch.setenv("RECORD", str(record))
     monkeypatch.setenv("START_LOG", str(start_log))
@@ -112,7 +112,8 @@ def test_install_engine(tmp_path, monkeypatch):
         assert flag in argv, (flag, argv)
     assert argv[argv.index("--dir") + 1] == str(engine_dir)
     assert argv[argv.index("--port") + 1] == str(port)
-    assert start_log.read_text(encoding="utf-8").strip() == "started"
+    started = start_log.read_text(encoding="utf-8").split()
+    assert started[:2] == ["--setup", "--host"], started
     # a folder already installed is kept: the installer is not run again
     record.unlink()
     again = mod.install_engine(_args(engine_dir=str(engine_dir), engine_port=port), ROOT,
