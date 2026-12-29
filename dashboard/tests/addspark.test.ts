@@ -228,6 +228,32 @@ describe('the Add Spark session in the mock', () => {
     const r = call('POST', `/v1/fleet/add/${sid}/install`, {}, 9500);
     expect(r.status).toBe(409);
     expect((r.body as { error: { type: string } }).error.type).toBe('version_mismatch');
+    // add-run schema accepts optional upgrade flag on per-target options
+    valid('add-run', { options: { [t.id]: { upgrade: true } } });
+  });
+
+  it('check gate keeps an upgrading bare target on Install until it finishes', () => {
+    const s = (over: Partial<AddSession>): AddSession => ({ contract_version: '1.0', id: 'a', state: 'active', step: 'install', created_at: 0, updated_at: 0, by: 'x', fleet_version: '0.21.0', targets: [], link: { state: 'todo', why: null, results: [] }, done_at: null, seq: 0, reminders: [], ...over });
+    const bareRefused = {
+      id: 't1', row: 'd1', label: '10.200.0.2', kind: 'gb10', title: '', detail: '', address: '10.200.0.2', connect: ['ssh'], hw: null, version: null, window: null,
+      ssh: { host: '10.200.0.2', port: 22, user: 'spark', jumps: [], key_file: null, auth: 'password' }, rented: null, transport: 'lan', state: 'bare', via: 'ssh',
+      host_key: null, error: null, node: null, name: null, secret: { held: false, until: null },
+      preflight: { at: 1, via: 'ssh', rows: [{ id: 'tandemllm', label: 'TandemNode', state: 'fail', value: '0.20.0 · the fleet runs 0.21.0', fix: 'update' }], verdict: { fails: 1, warns: 0, install: 'refused', why: '0.20.0 · the fleet runs 0.21.0' }, error: null },
+      install: null,
+    } as AddSession['targets'][number];
+    expect(resumeStep(s({ targets: [bareRefused] }))).toBe('check');
+    const upgrading = { ...bareRefused, install: { state: 'running', version: '0.21.0', node: null, error: null, started_at: 1, ended_at: null, options: { prefix: '~/.local/share/tandemllm', port: 7700, unit: 'tandemnode', engine: true }, steps: [], log: [] } } as AddSession['targets'][number];
+    expect(gate(s({ targets: [upgrading] }), 'check')).toBe(true);
+    expect(resumeStep(s({ targets: [upgrading] }))).toBe('install');
+    // once an upgraded bare target finishes (paired + install.state='done'), Install is NOT marked skipped
+    const finished = {
+      ...upgrading,
+      state: 'paired' as const,
+      node: 'n2',
+      preflight: { ...upgrading.preflight!, rows: [{ id: 'tandemllm', label: 'TandemNode', state: 'ok' as const, value: '0.21.0 · the fleet’s version', fix: null }], verdict: { fails: 0, warns: 0, install: 'skip' as const, why: 'ok' } },
+      install: { ...upgrading.install!, state: 'done' as const, node: 'n2' },
+    };
+    expect(skipped(s({ targets: [finished] }), 'install')).toBeNull();
   });
 
   it('Link only with two or more new LAN Sparks: one is skipped with why; two are tested; the sudo setup is not built', () => {

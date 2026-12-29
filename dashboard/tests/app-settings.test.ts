@@ -103,6 +103,9 @@ describe('the Updates line', () => {
     expect([mixed.behind, mixed.mixed]).toEqual([1, true]);
     expect(mixed.text).toContain('1 Spark runs another release');
     expect(updateLine(null, [n('A', '0.15.0')]).text).toContain('not known');
+    // agent_version takes precedence over engine version so a 0.21.0 TandemNode + 0.26.0 engine is aligned
+    expect(updateLine('0.21.0', [{ alias: 'Spark-1', version: '0.26.0', agent_version: '0.21.0', status: 'up' }]).behind).toBe(0);
+    expect(updateLine('0.21.0', [{ alias: 'Spark-1', version: '0.26.0', agent_version: '0.21.0', status: 'up' }, { alias: 'Spark-2', version: '0.21.0', agent_version: '0.21.0', status: 'up' }]).mixed).toBe(false);
   });
 });
 

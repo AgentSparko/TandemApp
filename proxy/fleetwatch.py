@@ -157,22 +157,25 @@ def _release(v: str) -> str:
         return v
 
 
-def _mixed(nodes: list[dict]) -> dict[str, list[str]] | None:
+def _mixed(nodes: list[dict], key: str = "version") -> dict[str, list[str]] | None:
     """{release: [aliases]} when the answering nodes run more than one release, else None."""
     got: dict[str, list[str]] = {}
     for n in nodes:
-        if n.get("version") and n.get("status") != "off":
-            got.setdefault(_release(n["version"]), []).append(n["alias"])
+        if n.get(key) and n.get("status") != "off":
+            got.setdefault(_release(n[key]), []).append(n["alias"])
     return got if len(got) > 1 else None
 
 
 def _split_groups(groups: list[dict], nodes: list[dict]) -> str:
     """The Replicas and Split records (SRV-731) whose members run more than one release, in
     words: `Qwen3.8-27B (Replicas)`."""
-    rel = {n["id"]: _release(n["version"]) for n in nodes
-           if n.get("version") and n.get("status") != "off"}
+    agent_rel = {n["id"]: _release(n["version"]) for n in nodes
+                 if n.get("version") and n.get("status") != "off"}
+    eng_rel = {n["id"]: _release(n["engine_version"]) for n in nodes
+               if n.get("engine_version") and n.get("status") != "off"}
     out = [f"{d['name']} ({d['type'].title()})" for d in groups
-           if len({rel[m] for m in d["members"] if m in rel}) > 1]
+           if len({agent_rel[m] for m in d["members"] if m in agent_rel}) > 1
+           or len({eng_rel[m] for m in d["members"] if m in eng_rel}) > 1]
     return ", ".join(out)
 
 
@@ -376,20 +379,27 @@ class Watch:
             if r.metric == "versions":
                 aid = "version-mismatch:all"
                 seen.add(aid)
-                mixed = _mixed(nodes)
+                mixed_agent = _mixed(nodes, "version")
+                mixed_engine = None if mixed_agent else _mixed(nodes, "engine_version")
+                mixed = mixed_agent or mixed_engine
                 v = None if (readings or {}).get("updating") else mixed is not None
                 target = (readings or {}).get("target")
                 split = _split_groups(self.groups, nodes)
+                engine_only = mixed_agent is None and mixed_engine is not None
                 self._check(now, r, aid, "all", v, lambda v, resolved=False, m=mixed, t=target,
-                            g=split: (
+                            g=split, eo=engine_only: (
                     "every node runs one release" if resolved else
-                    ("Mixed versions: " + " · ".join(f"{k} on {', '.join(a)}"
-                                                    for k, a in sorted(m.items())),
-                     (f"{g} run their members on more than one release; " if g else "")
-                     + "Replicas and Split members must run one release, and a node on another "
-                     "one is refused by Add Spark's Install. "
-                     + (f"This controller carries {t}: update the fleet." if t else
-                        "Update the fleet."),
+                    (("Mixed engine versions: " if eo else "Mixed versions: ")
+                     + " · ".join(f"{k} on {', '.join(a)}" for k, a in sorted(m.items())),
+                     ((f"{g} run their members on more than one release; " if g else "")
+                      + "Replicas and Split members must run one engine release. Update "
+                      "TandemEngine on each Spark to align them.") if eo else
+                     ((f"{g} run their members on more than one release; " if g else "")
+                      + "Replicas and Split members must run one release, and a node on another "
+                      "one is refused by Add Spark's Install. "
+                      + (f"This controller carries {t}: update the fleet." if t else
+                         "Update the fleet.")),
+                     {"label": "Open Sparks", "route": "#/sparks"} if eo else
                      {"label": "Update fleet", "route": "#/sparks?update=1"})))
                 continue
             for n in nodes:

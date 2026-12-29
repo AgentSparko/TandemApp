@@ -340,7 +340,8 @@ class Ops:
         p["title"] = f"Update {a}"
         kind = self._machine(p, row, src, "update")
         if p["allowed"]:
-            v = src.version() or "an unknown version"
+            v = (src.agent_version() if hasattr(src, "agent_version") else src.version()) \
+                or "an unknown version"
             p["impact"].append(f"{a} runs TandemLLM {v}; this controller runs "
                                f"{self.fleet.svc.engine_version or 'tandem-app'}")
             self._stops(p, row, src, "while its engine restarts with the update")

@@ -205,7 +205,8 @@ print("Successfully installed " + os.path.basename(wheel).split("-py3")[0])
 '''
 
 FAKE_SYSTEMCTL = r'''#!@PY@
-import json, os, re, signal, subprocess, sys
+import json, os, re, signal, subprocess, sys, time
+now_flag = "--now" in sys.argv[1:]
 args = [a for a in sys.argv[1:] if a not in ("--user", "--no-pager", "--now")]
 home = os.environ["HOME"]
 units = os.path.join(home, ".config", "systemd", "user")
@@ -216,22 +217,38 @@ def pid_of(u):
         return int(open(os.path.join(pids, u + ".pid")).read())
     except (OSError, ValueError):
         return None
-if args[0] == "daemon-reload":
-    sys.exit(0)
-if args[0] == "enable":
-    u = args[1]
+def stop_unit(u):
+    p = pid_of(u)
+    if p:
+        try:
+            os.kill(p, signal.SIGTERM)
+            for _ in range(20):
+                os.kill(p, 0)
+                time.sleep(0.05)
+        except OSError:
+            pass
+def start_unit(u):
     text = open(os.path.join(units, u)).read()
     cmd = re.search(r"^ExecStart=(.*)$", text, re.M).group(1).replace("%h", home)
     log = open(os.path.join(pids, u + ".log"), "a")
     p = subprocess.Popen(["sh", "-c", "exec " + cmd], stdout=log, stderr=log,
                          start_new_session=True, env=dict(os.environ, TANDEM_NODE_MDNS="off"))
     open(os.path.join(pids, u + ".pid"), "w").write(str(p.pid))
+if args[0] == "daemon-reload":
+    sys.exit(0)
+if args[0] == "enable":
+    u = args[1]
+    if now_flag and not pid_of(u):
+        start_unit(u)
     print("Created symlink default.target.wants/%s" % u)
     sys.exit(0)
+if args[0] == "restart":
+    u = args[1]
+    stop_unit(u)
+    start_unit(u)
+    sys.exit(0)
 if args[0] in ("stop", "disable"):
-    p = pid_of(args[1])
-    if p:
-        os.kill(p, signal.SIGTERM)
+    stop_unit(args[1])
     sys.exit(0)
 if args[0] == "status":
     print("%s: %s" % (args[1], "active (running)" if pid_of(args[1]) else "inactive"))
@@ -1243,6 +1260,159 @@ def test_known_hosts_hashed_case_and_port22_negation(tmp_path):
     assert b"AAAA_V6" in sshtunnel.known_hosts_for_route(str(kh), {"host": "2001:DB8::1", "port": 22})
     assert b"AAAA_WILD" not in sshtunnel.known_hosts_for_route(str(kh), {"host": "10.0.0.5", "port": 22})
     assert b"AAAA_WILD" in sshtunnel.known_hosts_for_route(str(kh), {"host": "10.0.0.6", "port": 22})
+
+
+def test_fleet_version_separates_tandemnode_from_engine():
+    """TandemApp/TandemNode and TandemEngine release on independent versions: fleet_version reads
+    TandemNode's version (never the running engine's), engine_ref resolves the engine's version,
+    stale sessions heal on resume, and Check passes TANDEM_PF_PREFIX."""
+    eng_dir = tempfile.mkdtemp(prefix="add-engdir-")
+    try:
+        os.makedirs(os.path.join(eng_dir, "bin"))
+        os.makedirs(os.path.join(eng_dir, "src"))
+        open(os.path.join(eng_dir, "bin", "tandem"), "w").write("#!/bin/sh\n")
+        open(os.path.join(eng_dir, "src", "install.sh"), "w").write("#!/bin/sh\necho ok\n")
+        open(os.path.join(eng_dir, "src", "VERSION"), "w").write("0.26.0\n")
+        box = Box(facts=dict(FACTS, tandemllm=VERSION))
+        try:
+            with Proxy() as px:
+                local = tf.local_node(tf.fake_root())
+                local.version_of = lambda: VERSION
+                f = tf.fleet_on(px, local)
+                f.ensure_local()
+                probe = types.SimpleNamespace(id="local-eng", kind="tandemllm", version="0.26.0")
+                local.probes = {"local-eng": probe}
+                assert local.version() == "0.26.0"
+                assert local.agent_version() == VERSION
+                assert local.engine_version() == "0.26.0"
+                f.local_engine_dir = eng_dir
+                f._discovery = Rows([row("d-63", BOX, name="spark-2")])
+                t = f.trust()
+                t.ssh = box.ssh(t.ssh.known_hosts)
+                w = f.wizard()
+                # fleet_version is TandemNode's version, NOT TandemEngine's 0.26.0
+                assert w.fleet_version() == VERSION, w.fleet_version()
+                assert w.fleet_engine_version() == "0.26.0", w.fleet_engine_version()
+                # Package auto-discovers <local_engine_dir>/src/install.sh and its VERSION (v0.26.0)
+                pkg = w.package()
+                pkg.env = {}
+                assert pkg.install_sh_path() == os.path.join(eng_dir, "src", "install.sh")
+                assert pkg.engine_ref() == "v0.26.0", pkg.engine_ref()
+                # Without a local engine dir (e.g. remote controller), engine_ref still uses
+                # the fleet's running engine release rather than TandemApp's own version
+                pkg_mac = nodeinstall.Package(os.path.join(eng_dir, "pkg"), version=VERSION,
+                                              env={}, engine_version=w.fleet_engine_version)
+                assert pkg_mac.install_sh_path() is None
+                assert pkg_mac.engine_ref() == "v0.26.0", pkg_mac.engine_ref()
+                # Stale persisted session with bogus engine version ("0.26.0") heals automatically
+                sid = call(px, "POST", "/v1/fleet/add", {})[1]["id"]
+                tid = call(px, "POST", f"/v1/fleet/add/{sid}/targets", {"row": "d-63"})[1][
+                    "targets"][0]["id"]
+                hk = _pair_bare(px, sid, tid, host_key_check=False)
+                call(px, "POST", f"/v1/fleet/add/{sid}/targets/{tid}/connect", {
+                    "method": "ssh", "user": "spark", "password": PASSWORD,
+                    "host_key": hk["fingerprint"]})
+                stale = f.cfg.add_session(sid)
+                stale["fleet_version"] = "0.26.0"
+                stale["targets"][0]["preflight"] = {
+                    "at": time.time(), "via": "ssh", "rows": [], "error": None,
+                    "verdict": {"fails": 1, "warns": 0, "install": "refused",
+                                "why": f"{VERSION} · the fleet runs 0.26.0"},
+                }
+                stale["targets"][0]["install"] = {
+                    "state": "failed", "version": "0.26.0", "node": None,
+                    "error": {"type": "version_mismatch", "message": "old"},
+                }
+                f.cfg.put_add_session(stale)
+                st, got = call(px, "GET", "/v1/fleet/add")
+                assert st == 200 and ok(got, "add")["fleet_version"] == VERSION
+                assert got["session"]["fleet_version"] == VERSION
+                assert got["session"]["targets"][0]["preflight"] is None
+                assert got["session"]["targets"][0]["install"] is None
+                # Check passes TANDEM_PF_PREFIX and matches TandemNode VERSION on the box
+                st, s = call(px, "POST", f"/v1/fleet/add/{sid}/check", {})
+                assert st == 200 and session_ok(s)["targets"][0]["preflight"]["verdict"][
+                    "fails"] == 0, s
+                assert any("TANDEM_PF_PREFIX=" in " ".join(argv) for argv in box.argv()), \
+                    "Check must pass TANDEM_PF_PREFIX so Check and Install agree"
+                # Non-dict options/secrets and unsafe unit names return 400 (never 500 or injection)
+                st, err = call(px, "POST", f"/v1/fleet/add/{sid}/install", {"options": []})
+                assert st == 400 and err["error"]["type"] == "bad_request", err
+                st, err = call(px, "POST", f"/v1/fleet/add/{sid}/install", {"secrets": []})
+                assert st == 400 and err["error"]["type"] == "bad_request", err
+                st, err = call(px, "POST", f"/v1/fleet/add/{sid}/install",
+                               {"options": {tid: {"unit": 'bad";id;#'}}})
+                assert st == 400 and err["error"]["type"] == "bad_request", err
+                # Newly-paired older targets in the current session must NOT hijack fleet_version
+                old_node = types.SimpleNamespace(
+                    agent_version=lambda fresh=False: "0.14.0",
+                    engine_version=lambda: None,
+                    version=lambda: "0.14.0",
+                )
+                f.sources = lambda: [({"id": "n-local"}, local), ({"id": "n-old-1"}, old_node),
+                                     ({"id": "n-old-2"}, old_node)]
+                s_hijack = f.cfg.add_session(sid)
+                s_hijack["targets"].extend([
+                    {"id": "t2", "node": "n-old-1", "state": "paired", "preflight": None, "install": None},
+                    {"id": "t3", "node": "n-old-2", "state": "paired", "preflight": None, "install": None},
+                ])
+                w._sync_fleet_version(s_hijack)
+                assert s_hijack["fleet_version"] == VERSION, s_hijack["fleet_version"]
+        finally:
+            box.stop()
+    finally:
+        shutil.rmtree(eng_dir, ignore_errors=True)
+
+
+def test_bare_upgrade_opt_in_replaces_older_tandemnode():
+    """Default Install still refuses an older TandemNode (409 version_mismatch); explicit
+    options.upgrade=true upgrades a bare box when TandemNode is the only red check, and still
+    refuses when another preflight check is red."""
+    box = Box(facts=dict(FACTS, tandemllm="0.14.2"))
+    try:
+        with Proxy() as px:
+            f, w = wizard_on(px, [row("d-63", BOX, name="spark-old")], box)
+            sid = call(px, "POST", "/v1/fleet/add", {})[1]["id"]
+            tid = call(px, "POST", f"/v1/fleet/add/{sid}/targets", {"row": "d-63"})[1][
+                "targets"][0]["id"]
+            hk = _pair_bare(px, sid, tid, host_key_check=False)
+            call(px, "POST", f"/v1/fleet/add/{sid}/targets/{tid}/connect", {
+                "method": "ssh", "user": "spark", "password": PASSWORD,
+                "host_key": hk["fingerprint"]})
+            # With another red check (clock) alongside version mismatch, even upgrade=true fails
+            box.st["facts"] = dict(FACTS, tandemllm="0.14.2", ntp="no")
+            box.save()
+            s = call(px, "POST", f"/v1/fleet/add/{sid}/check", {})[1]
+            assert s["targets"][0]["preflight"]["verdict"]["fails"] == 2
+            st, err = call(px, "POST", f"/v1/fleet/add/{sid}/install",
+                           {"options": {tid: {"upgrade": True, "engine": False}}})
+            assert st == 409 and ok(err, "error")["error"]["type"] == "preflight_failed", err
+            # Fix clock so TandemNode is the only red check: default refuses, upgrade=true succeeds
+            box.st["facts"] = dict(FACTS, tandemllm="0.14.2")
+            box.save()
+            s = call(px, "POST", f"/v1/fleet/add/{sid}/check", {})[1]
+            assert s["targets"][0]["preflight"]["verdict"]["install"] == "refused"
+            assert s["targets"][0]["preflight"]["verdict"]["fails"] == 1
+            st, err = call(px, "POST", f"/v1/fleet/add/{sid}/install", {})
+            assert st == 409 and ok(err, "error")["error"]["type"] == "version_mismatch", err
+            port = tnt.two_ports()
+            st, s = call(px, "POST", f"/v1/fleet/add/{sid}/install", {"options": {tid: {
+                "upgrade": True, "engine": False, "port": port, "virtual": "up1",
+                "unit": "tandemnode-up1", "state_dir": "~/.tandemllm/node-up1"}}})
+            assert st == 200, s
+            done = until(lambda: (lambda x: x if x["targets"][0]["install"]["state"] in (
+                "done", "failed") else None)(call(px, "GET", f"/v1/fleet/add/{sid}")[1]), 90)
+            assert done, "the upgrade install did not end"
+            inst = session_ok(done)["targets"][0]["install"]
+            assert inst["state"] == "done", json.dumps(inst, indent=1)[:3000]
+            assert any("upgrading TandemNode 0.14.2" in x["text"] for x in inst["log"]), inst["log"]
+            t = done["targets"][0]
+            assert t["state"] == "paired" and t["node"]
+            assert t["preflight"]["verdict"]["fails"] == 0 and \
+                t["preflight"]["verdict"]["install"] == "skip", t["preflight"]
+            tf.send(px, "DELETE", f"/v1/fleet/nodes/{t['node']}", None)
+    finally:
+        box.stop()
 
 
 if __name__ == "__main__":
