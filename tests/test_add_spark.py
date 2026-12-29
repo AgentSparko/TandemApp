@@ -1285,17 +1285,85 @@ def test_fleet_version_is_the_tandemnode_release():
 
 
 def test_dgx_serial_reads_the_release_file():
-    """_dgx_serial reads DGX_SERIAL_NUMBER from the release file; the own-machine check uses it
-    because a Spark fleet image can share /etc/machine-id between machines."""
+    """_dgx_serial reads DGX_SERIAL_NUMBER from the release file (and honors TANDEM_DGX_RELEASE
+    when called without an explicit path); the own-machine check uses it because a Spark fleet
+    image can share /etc/machine-id between machines."""
     from proxy import fleettrust
     fd, path = tempfile.mkstemp(suffix=".release")
+    prev = os.environ.get("TANDEM_DGX_RELEASE")
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write('DGX_PRETTY_NAME="NVIDIA DGX Spark"\nDGX_SERIAL_NUMBER="1980526000751"\n')
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write('DGX_PRETTY_NAME="NVIDIA DGX Spark"\r\n'
+                    '  DGX_SERIAL_NUMBER = " 1980526000751 " \r\n')
         assert fleettrust._dgx_serial(path) == "1980526000751"
         assert fleettrust._dgx_serial(path + ".nope") == ""
+        os.environ["TANDEM_DGX_RELEASE"] = path
+        assert fleettrust._dgx_serial() == "1980526000751"
+        assert fleettrust._dgx_serial(path + ".nope") == ""
     finally:
+        if prev is None:
+            os.environ.pop("TANDEM_DGX_RELEASE", None)
+        else:
+            os.environ["TANDEM_DGX_RELEASE"] = prev
         os.unlink(path)
+
+
+def test_shared_machine_id_distinguished_by_dgx_serial():
+    """Two Sparks imaged from the same golden image share /etc/machine-id: SSH pairing refuses
+    when serials match or either side lacks one, and pairs when both report distinct serials."""
+    n = tnt.Node("ADD-OWN-SER-0002")
+    fake = tnt.FakeSsh(n)
+    ctl_rel_fd, ctl_rel = tempfile.mkstemp(suffix=".ctl-release")
+    prev_rel = os.environ.get("TANDEM_DGX_RELEASE")
+    try:
+        with os.fdopen(ctl_rel_fd, "w", newline="") as f:
+            f.write('DGX_SERIAL_NUMBER="1980526000751"\n')
+        os.environ["TANDEM_DGX_RELEASE"] = ctl_rel
+        with Proxy() as px:
+            f = tf.fleet_on(px, tf.local_node(tf.fake_root(serial="ADD-OWN-SER-0001")))
+            t = f.trust()
+            assert t.serial == "1980526000751"
+            t.ssh = fake.ssh(t.ssh.known_hosts)
+            shared_mid = "ab12cd34ab12cd34ab12cd34ab12cd34"
+            with open(fake.machine, "w") as fh:
+                fh.write(shared_mid + "\n")
+            t.machine_id = shared_mid
+            trust_dir = os.path.join(n.state, "trust")
+            before = sorted(os.listdir(trust_dir))
+            st, hk = tf.send(px, "POST", "/v1/fleet/pair/ssh/hostkey", {"host": "127.0.0.1"})
+            assert st == 200, hk
+            pair_body = {"host": "127.0.0.1", "user": "spark", "password": tnt.PASSWORD,
+                         "host_key": hk["fingerprint"]}
+            # 1. Controller has serial, remote has no /etc/dgx-release -> refused
+            st, err = tf.send(px, "POST", "/v1/fleet/pair/ssh", pair_body)
+            assert st == 409 and ok(err, "error")["error"]["type"] == "conflict", err
+            assert "own machine" in err["error"]["message"]
+            # 2. Same serial (with CRLF + spaces) -> refused
+            with open(fake.dgx_release, "w", newline="") as fh:
+                fh.write('DGX_SERIAL_NUMBER = " 1980526000751 " \r\n')
+            st, err = tf.send(px, "POST", "/v1/fleet/pair/ssh", pair_body)
+            assert st == 409 and ok(err, "error")["error"]["type"] == "conflict", err
+            assert "own machine" in err["error"]["message"]
+            # 3. Controller has no serial, remote has one -> refused
+            t.serial = ""
+            st, err = tf.send(px, "POST", "/v1/fleet/pair/ssh", pair_body)
+            assert st == 409 and ok(err, "error")["error"]["type"] == "conflict", err
+            assert "own machine" in err["error"]["message"]
+            assert n.agent.store.owner() is None and sorted(os.listdir(trust_dir)) == before
+            # 4. Different DGX serial on remote -> allowed and pairs cleanly
+            t.serial = "1980526000751"
+            with open(fake.dgx_release, "w", newline="") as fh:
+                fh.write("DGX_SERIAL_NUMBER='1980526000752'\r\n")
+            st, node = tf.send(px, "POST", "/v1/fleet/pair/ssh", pair_body)
+            assert st == 200, node
+    finally:
+        if prev_rel is None:
+            os.environ.pop("TANDEM_DGX_RELEASE", None)
+        else:
+            os.environ["TANDEM_DGX_RELEASE"] = prev_rel
+        if os.path.exists(ctl_rel):
+            os.unlink(ctl_rel)
+        n.close()
 
 
 def test_fleet_version_separates_tandemnode_from_engine():

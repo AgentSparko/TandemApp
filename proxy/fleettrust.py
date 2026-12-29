@@ -85,7 +85,7 @@ if [ -z "$node" ]; then
   exit 64
 fi
 mid=$(cat "${TANDEM_MACHINE_ID_FILE:-/etc/machine-id}" 2>/dev/null)
-dser=$(sed -n 's/^DGX_SERIAL_NUMBER=//p' "${TANDEM_DGX_RELEASE:-/etc/dgx-release}" 2>/dev/null | head -n 1 | tr -d '"')
+dser=$(sed -n 's/^[[:space:]]*DGX_SERIAL_NUMBER[[:space:]]*=[[:space:]]*//p' "${TANDEM_DGX_RELEASE:-/etc/dgx-release}" 2>/dev/null | head -n 1 | tr -d "\"'\r" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 if [ -n "${own:-}" ] && [ "$mid" = "$own" ]; then
   # two Sparks from the same image share /etc/machine-id: the DGX serial tells them apart
   if [ -z "${own_serial:-}" ] || [ -z "$dser" ] || [ "$dser" = "$own_serial" ]; then
@@ -139,15 +139,17 @@ def _machine_id(path: str = "/etc/machine-id") -> str:
         return ""
 
 
-def _dgx_serial(path: str = "/etc/dgx-release") -> str:
+def _dgx_serial(path: str | None = None) -> str:
     """The DGX serial in /etc/dgx-release, "" when there is none. A cloned image shares
     /etc/machine-id between Sparks, so the own-machine check asks for this too."""
+    target = path if path is not None else (os.environ.get("TANDEM_DGX_RELEASE")
+                                            or "/etc/dgx-release")
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(target, encoding="utf-8", errors="replace") as f:
             for line in f:
-                k, _, v = line.partition("=")
-                if k.strip() == "DGX_SERIAL_NUMBER":
-                    return v.strip().strip('"')
+                k, sep, v = line.partition("=")
+                if sep and k.strip() == "DGX_SERIAL_NUMBER":
+                    return v.strip().strip('"').strip("'").strip()
     except OSError:
         pass
     return ""
