@@ -590,12 +590,9 @@ class Fleet:
                                 "restarts": getattr(p, "restarts", 0),
                                 "job": jobs.get(getattr(p, "via", None))})
             lease = row["lease_end_ms"]
-            agent_ver = src.agent_version() if hasattr(src, "agent_version") else (src.version() or None)
-            eng_ver = src.engine_version() if hasattr(src, "engine_version") else None
             nodes.append({"id": row["id"], "alias": row["alias"], "status": status,
                           "status_text": text, "temp": temp, "engines": engines,
-                          "version": None if status == "off" else (agent_ver or None),
-                          "engine_version": None if status == "off" else (eng_ver or None),
+                          "version": None if status == "off" else (src.version() or None),
                           "lease_left": None if lease is None else (lease / 1000 - now) / 3600,
                           "lease_end": None if lease is None else lease / 1000, **checks})
         deps = None
@@ -826,7 +823,6 @@ class Fleet:
                 "hw": row["hw"] or "unknown", "dmi": row["dmi"] or "unknown",
                 "owned": lease is None, "transport": row["transport"],
                 "address": row["address"] or "", "version": src.version(),
-                "agent_version": src.agent_version() if hasattr(src, "agent_version") else None,
                 "status": status, "status_text": text, "since": row["added_at"] / 1000,
                 "lease_end": None if lease is None else lease / 1000,
                 "cost_per_hour": row["cost_per_hour"], "inventory": inv,

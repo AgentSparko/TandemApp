@@ -230,7 +230,7 @@ class Updater:
         for row, src in self.fleet.sources():
             st = src.status()[0]
             agent = isinstance(src, nodesource.AgentNode)
-            v = src.agent_version() if hasattr(src, "agent_version") else (src.version() or None)
+            v = src.agent_version() if agent else (src.version() or None)
             why = None
             if not agent:
                 why = ("read without its TandemNode agent: update it on the machine"

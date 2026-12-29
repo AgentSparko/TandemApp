@@ -104,7 +104,6 @@ export class QseAddSpark extends LightElement {
     this.unsub.forEach((u) => u());
     this.unsub = [];
     this.poller?.stop();
-    this.secrets = {};
     super.disconnectedCallback();
   }
 
@@ -116,8 +115,9 @@ export class QseAddSpark extends LightElement {
     try {
       const got = await fleet.addSession();
       this.fleetVersion = got.fleet_version;
-      this.set(got.session ?? (await fleet.startAdd()));
+      this.session = got.session ?? (await fleet.startAdd());
       this.loadErr = '';
+      this.seedNames();
       if (this.at === 'find') await this.find();
       if (this.at === 'done') await this.readTopology();
     } catch (e) {
@@ -133,7 +133,6 @@ export class QseAddSpark extends LightElement {
   }
 
   private set(s: AddSession): void {
-    if (this.session?.id !== s.id) this.secrets = {};
     this.session = s;
     this.seedNames();
     refreshContext();
@@ -423,7 +422,7 @@ export class QseAddSpark extends LightElement {
     if (t.state === 'paired')
       return html`<section class="panel" data-target=${t.id}>${head}<p class="small muted">${t.via === 'code' ? 'Paired with the code. No password was used.' : 'Paired over SSH: the host key was confirmed, the password used once and not kept.'}</p></section>`;
     if (t.state === 'bare')
-      return html`<section class="panel" data-target=${t.id}>${head}<p class="small muted">SSH reached ${loginWords(t)} and found TandemNode not installed${t.hw ? ` on this ${t.hw}` : ''}. Install puts TandemNode ${this.session!.fleet_version} and the engine’s runtime there.</p>${t.secret.held ? html`<p class="xs faint" data-secret="held">The ${t.ssh.auth === 'key' ? 'key' : 'password'} is held in the controller’s memory for the Check and Install steps only (until ${clock(t.secret.until!)}), never written anywhere.</p>` : nothing}</section>`;
+      return html`<section class="panel" data-target=${t.id}>${head}<p class="small muted">SSH reached ${loginWords(t)} and found TandemNode not installed${t.hw ? ` on this ${t.hw}` : ''}. Install puts TandemNode and the engine there at TandemLLM ${this.session!.fleet_version}.</p>${t.secret.held ? html`<p class="xs faint" data-secret="held">The ${t.ssh.auth === 'key' ? 'key' : 'password'} is held in the controller’s memory for the Check and Install steps only (until ${clock(t.secret.until!)}), never written anywhere.</p>` : nothing}</section>`;
     const modes = t.connect.filter((m) => m !== 'takeover' || t.kind === 'owned');
     const tabs = modes.length > 1 ? html`<div class="seg wz-seg">${modes.map((m) => html`<button type="button" class="seg-btn ${d.mode === m ? 'is-on' : ''}" data-mode=${m} @click=${() => this.setDraft(t, { mode: m === 'code' ? 'code' : 'ssh' })}>${m === 'code' ? 'Pairing code' : 'SSH'}</button>`)}</div>` : nothing;
     const err = this.err[t.id] || t.error?.message;
@@ -473,80 +472,20 @@ export class QseAddSpark extends LightElement {
   }
 
   // ---- Check -----------------------------------------------------------------------------------
-  private targetSecrets(targets: AddTarget[]): Record<string, { password?: string; key?: string }> | undefined {
-    const out: Record<string, { password?: string; key?: string }> = {};
-    for (const t of targets) {
-      const val = this.secrets[t.id];
-      if (!val) continue;
-      out[t.id] = t.ssh.auth === 'key' ? { key: val } : { password: val };
-    }
-    return Object.keys(out).length ? out : undefined;
-  }
-
-  private secretField(t: AddTarget): TemplateResult {
-    const isKey = t.ssh.auth === 'key';
-    return isKey
-      ? html`<label class="field field-block wz-wide"><span>Private key for ${t.ssh.user ?? t.label}</span><textarea data-in="again" rows="3" .value=${this.secrets[t.id] ?? ''} @input=${(e: Event) => (this.secrets = { ...this.secrets, [t.id]: (e.target as HTMLTextAreaElement).value })}></textarea></label>`
-      : html`<label class="field"><span>Password for ${t.ssh.user ?? t.label}</span><input type="password" data-in="again" autocomplete="current-password" .value=${this.secrets[t.id] ?? ''} @input=${(e: Event) => (this.secrets = { ...this.secrets, [t.id]: (e.target as HTMLInputElement).value })} /></label>`;
-  }
-
-  private needsSecret(t: AddTarget): boolean {
-    return t.state === 'bare' && !t.secret.held && (t.ssh.auth === 'password' || t.ssh.auth === 'key');
-  }
-
-  private async check(tids?: string | string[]): Promise<void> {
+  private async check(tid?: string): Promise<void> {
     const s = this.session!;
-    const ids = tids == null ? undefined : Array.isArray(tids) ? tids : [tids];
-    const targets = ids ? s.targets.filter((x) => ids.includes(x.id)) : [];
-    const secrets = targets.length ? this.targetSecrets(targets) : undefined;
-    await this.run('check', () => fleet.checkAdd(s.id, { ...(ids ? { targets: ids } : {}), ...(secrets ? { secrets } : {}) }));
-    if (secrets) {
-      const next = { ...this.secrets };
-      for (const id of Object.keys(secrets)) next[id] = '';
-      this.secrets = next;
-    }
-  }
-
-  private async install(options?: Record<string, { upgrade?: boolean; engine?: boolean }>, moveToInstall = false): Promise<void> {
-    const s = this.session!;
-    const need = s.targets.filter((t) => this.needsSecret(t) && (!t.install || t.install.state === 'failed'));
-    const secrets = this.targetSecrets(need);
-    const ok = await this.run('install', () =>
-      fleet.installAdd(s.id, { ...(secrets ? { secrets } : {}), ...(options ? { options } : {}) }),
-    );
-    if (secrets) {
-      const next = { ...this.secrets };
-      for (const id of Object.keys(secrets)) next[id] = '';
-      this.secrets = next;
-    }
-    if (ok && moveToInstall && this.session && this.session.step !== 'install') {
-      await this.go('install');
-    }
+    const secrets = tid && this.secrets[tid] ? { [tid]: { password: this.secrets[tid] } } : undefined;
+    await this.run('check', () => fleet.checkAdd(s.id, { ...(tid ? { targets: [tid] } : {}), ...(secrets ? { secrets } : {}) }));
+    if (tid) this.secrets = { ...this.secrets, [tid]: '' };
   }
 
   private checkStep(): TemplateResult {
     const s = this.session!;
-    const unchecked = s.targets.filter((t) => !t.preflight);
-    const upgradeable = s.targets.filter((t) => t.state === 'bare' && t.preflight?.verdict?.install === 'refused' && t.preflight.verdict.fails === 1);
-    const otherBlocked = s.targets.some((t) => !t.preflight?.verdict || (t.preflight.verdict.fails > 0 && !upgradeable.includes(t)));
-    const upNeedSecrets = upgradeable.length && !otherBlocked ? s.targets.filter((t) => this.needsSecret(t) && (!t.install || t.install.state === 'failed')) : [];
-    const upMissing = upNeedSecrets.some((t) => !this.secrets[t.id]);
-    const upOpts = Object.fromEntries(upgradeable.map((t) => [t.id, { upgrade: true }]));
-    const checkTargets = unchecked.length < s.targets.length ? unchecked.map((t) => t.id) : undefined;
-    return html`${unchecked.length
-        ? html`<section class="panel wz-intro"><p class="small">${unchecked.length === s.targets.length ? 'Check reads each device: OS, kernel, driver, CUDA, disk, memory, TandemNode’s version, ConnectX-7 and its links, sudo and the clock. A paired Spark is read through its TandemNode agent, a bare box over the same SSH login.' : `Still to check: ${unchecked.map((t) => t.label).join(', ')}.`}</p><div class="wz-row"><button type="button" class="btn btn-primary" data-act="check" ?disabled=${this.busy === 'check'} @click=${() => void this.check(checkTargets)}>${this.busy === 'check' ? 'Checking…' : unchecked.length === s.targets.length ? 'Check' : 'Check remaining'}</button></div>${this.err.check ? html`<p class="small err-ink">${this.err.check}</p>` : nothing}</section>`
+    const none = s.targets.every((t) => !t.preflight);
+    return html`${none
+        ? html`<section class="panel wz-intro"><p class="small">Check reads each device: OS, kernel, driver, CUDA, disk, memory, TandemLLM’s version, ConnectX-7 and its links, sudo and the clock. A paired Spark is read through its TandemNode agent, a bare box over the same SSH login.</p><div class="wz-row"><button type="button" class="btn btn-primary" data-act="check" ?disabled=${this.busy === 'check'} @click=${() => void this.check()}>${this.busy === 'check' ? 'Checking…' : 'Check'}</button></div>${this.err.check ? html`<p class="small err-ink">${this.err.check}</p>` : nothing}</section>`
         : nothing}
-      ${s.targets.filter((t) => t.preflight).map((t) => this.checkCard(t))}
-      ${upgradeable.length && !otherBlocked
-        ? html`<section class="panel" data-panel="check-upgrade">
-            <form class="wz-row wz-form" @submit=${(e: Event) => (e.preventDefault(), void this.install(upOpts, true))}>
-              <p class="small wz-wide">Update TandemNode to ${s.fleet_version} on ${upgradeable.map((t) => t.label).join(', ')} and install now.</p>
-              ${upNeedSecrets.map((t) => this.secretField(t))}
-              <button type="submit" class="btn btn-primary btn-sm" data-act="upgrade-install" ?disabled=${this.busy === 'install' || upMissing}>${this.busy === 'install' ? 'Starting…' : `Update TandemNode to ${s.fleet_version} & install`}</button>
-            </form>
-            ${this.err.install ? html`<p class="small err-ink">${this.err.install}</p>` : nothing}
-          </section>`
-        : nothing}`;
+      ${s.targets.filter((t) => t.preflight).map((t) => this.checkCard(t))}`;
   }
 
   private checkCard(t: AddTarget): TemplateResult {
@@ -557,7 +496,7 @@ export class QseAddSpark extends LightElement {
       <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${t.label}</h2><p class="panel-sub">${v ? html`${v.fails ? html`<span class="err-ink">${v.fails} to fix</span>` : html`<span class="ok-ink">ready</span>`}${v.warns ? html` · <span class="warn-ink">${v.warns} warning${v.warns > 1 ? 's' : ''}</span>` : nothing} · ${p.rows.length} checks · ${p.via === 'agent' ? 'through its agent' : 'over SSH'} · ${clock(p.at)}` : nothing}</p></div>
         <button type="button" class="btn btn-ghost btn-sm" data-act="recheck" ?disabled=${this.busy === 'check'} @click=${() => void this.check(t.id)}>${icon('refresh')} Check again</button></header>
       ${need
-        ? html`<form class="wz-row wz-form" @submit=${(e: Event) => (e.preventDefault(), void this.check(t.id))}><p class="small warn-ink wz-wide">${p.error!.message}</p>${this.secretField(t)}<button class="btn" type="submit">Check</button></form>`
+        ? html`<form class="wz-row wz-form" @submit=${(e: Event) => (e.preventDefault(), void this.check(t.id))}><p class="small warn-ink wz-wide">${p.error!.message}</p><label class="field"><span>Password for ${t.ssh.user}</span><input type="password" data-in="again" .value=${this.secrets[t.id] ?? ''} @input=${(e: Event) => (this.secrets = { ...this.secrets, [t.id]: (e.target as HTMLInputElement).value })} /></label><button class="btn" type="submit">Check</button></form>`
         : p.error
           ? html`<p class="small err-ink">${p.error.message}</p>`
           : nothing}
@@ -567,50 +506,17 @@ export class QseAddSpark extends LightElement {
           <div class="wz-pf-val"><span class="num small">${r.value}</span>${r.fix ? html`<div class="wz-fix small">${r.fix}</div>` : nothing}</div>
         </div>`,
       )}</div>
-      ${v?.install === 'refused'
-        ? html`<p class="small err-ink wz-refused" data-refused>Install refuses TandemNode ${v.why.split(' ')[0]}: every node runs the fleet’s version, ${this.session!.fleet_version}.</p>
-            ${t.state === 'paired' ? html`<div class="wz-row"><a class="btn btn-primary btn-sm" href="#/sparks?update=1" data-act="update-fleet">Update fleet…</a></div>` : nothing}`
-        : nothing}
+      ${v?.install === 'refused' ? html`<p class="small err-ink wz-refused" data-refused>Install refuses TandemLLM ${v.why.split(' ')[0]}: every node runs the fleet’s version, ${this.session!.fleet_version}.</p>` : nothing}
     </section>`;
   }
 
   // ---- Install ---------------------------------------------------------------------------------
   private installStep(): TemplateResult {
     const s = this.session!;
-    const retryable = s.targets.filter((t) => t.state === 'bare' && (!t.install || t.install.state === 'failed'));
-    const idle = retryable.length > 0;
-    const needSecrets = retryable.filter((t) => this.needsSecret(t));
-    const missingSecret = needSecrets.some((t) => !this.secrets[t.id]);
-    const mismatchIds = new Set(retryable.filter((t) => t.install?.error?.type === 'version_mismatch' || t.preflight?.verdict?.install === 'refused').map((t) => t.id));
-    const noInstallerIds = new Set(retryable.filter((t) => t.install?.error?.type === 'no_installer').map((t) => t.id));
-    const noEngineIds = new Set(retryable.filter((t) => noInstallerIds.has(t.id) || t.install?.options?.engine === false).map((t) => t.id));
-    const buildOpts = (includeNoEngine: boolean) => {
-      const out: Record<string, { upgrade?: boolean; engine?: boolean }> = {};
-      for (const t of retryable) {
-        const o: { upgrade?: boolean; engine?: boolean } = {};
-        if (mismatchIds.has(t.id)) o.upgrade = true;
-        if (includeNoEngine ? noEngineIds.has(t.id) : t.install?.options?.engine === false) o.engine = false;
-        if (Object.keys(o).length) out[t.id] = o;
-      }
-      return Object.keys(out).length ? out : undefined;
-    };
-    const primaryLabel = mismatchIds.size ? `Update TandemNode to ${s.fleet_version} & install` : s.targets.some((t) => t.install?.state === 'failed') ? 'Install again' : 'Install';
+    const idle = s.targets.some((t) => t.state === 'bare' && (!t.install || t.install.state === 'failed'));
     return html`<section class="panel" data-panel="install">
-      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Installing at the fleet’s version</h2><p class="panel-sub">Every member runs TandemNode ${s.fleet_version} alongside the engine’s runtime, never the weights (Serve a model brings those). A Spark with it already is skipped.</p></div>
-        ${idle
-          ? html`<div class="wz-row">
-              ${noInstallerIds.size
-                ? html`<button type="button" class="btn" data-act="install-no-engine" ?disabled=${this.busy === 'install' || missingSecret} @click=${() => void this.install(buildOpts(true))}>Install TandemNode without engine</button>`
-                : nothing}
-              <button type="button" class="btn btn-primary" data-act=${mismatchIds.size ? 'upgrade-install' : 'install'} ?disabled=${this.busy === 'install' || missingSecret} @click=${() => void this.install(buildOpts(false))}>${this.busy === 'install' ? 'Starting…' : primaryLabel}</button>
-            </div>`
-          : nothing}</header>
-      ${needSecrets.length
-        ? html`<div class="wz-row wz-form" data-install-secrets>
-            <p class="small warn-ink wz-wide">SSH credentials are forgotten once an install starts and never stored. Enter them again to retry.</p>
-            ${needSecrets.map((t) => this.secretField(t))}
-          </div>`
-        : nothing}
+      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Installing at the fleet’s version</h2><p class="panel-sub">Every member runs TandemLLM ${s.fleet_version}: TandemNode and the engine’s runtime, never the weights (Serve a model brings those). A Spark with it already is skipped.</p></div>
+        ${idle ? html`<button type="button" class="btn btn-primary" data-act="install" ?disabled=${this.busy === 'install'} @click=${() => void this.run('install', () => fleet.installAdd(s.id))}>${s.targets.some((t) => t.install?.state === 'failed') ? 'Install again' : 'Install'}</button>` : nothing}</header>
       ${this.err.install ? html`<p class="small err-ink">${this.err.install}</p>` : nothing}
       <div class="wz-inst">${s.targets.map((t) => this.installRow(t))}</div>
     </section>`;
@@ -735,7 +641,7 @@ export class QseAddSpark extends LightElement {
         <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">The fleet with the new Spark${added.length > 1 ? 's' : ''}</h2><p class="panel-sub">New: ${added.map((n) => n.alias).join(', ') || '…'}.</p></div></header>
         ${this.topo ? html`<qse-topology class="wz-topo" .topo=${this.topo} .now=${this.topoNow} .deployments=${this.fleetState?.deployments ?? []} .selected=${added[0] ? `node:${added[0].id}` : ''}></qse-topology>` : html`<div class="skeleton" style="height:220px"></div>`}
       </section>
-      <div class="wz-row"><button type="button" class="btn btn-ghost" data-act="again" @click=${async () => ((this.names = {}), (this.drafts = {}), (this.secrets = {}), this.set(await fleet.startAdd()), await this.find())}>Add another Spark</button></div>`;
+      <div class="wz-row"><button type="button" class="btn btn-ghost" data-act="again" @click=${async () => ((this.names = {}), (this.drafts = {}), this.set(await fleet.startAdd()), await this.find())}>Add another Spark</button></div>`;
   }
 
   private async askNotify(): Promise<void> {
@@ -781,7 +687,7 @@ export class QseAddSpark extends LightElement {
 
   render() {
     const head = html`<header class="page-head wz-head" data-page="add-spark"><div><div class="eyebrow">Settings</div><h1>Add Spark</h1><p class="page-sub">Progress is kept on the controller. Leave at any step and resume here or from another device.</p></div>${
-      this.session && this.session.state === 'active' && this.session.targets.length ? html`<button type="button" class="btn btn-ghost btn-sm" data-act="restart" @click=${async () => ((this.names = {}), (this.drafts = {}), (this.secrets = {}), this.set(await fleet.startAdd(true)), await this.find())}>Start over</button>` : nothing
+      this.session && this.session.state === 'active' && this.session.targets.length ? html`<button type="button" class="btn btn-ghost btn-sm" data-act="restart" @click=${async () => ((this.names = {}), (this.drafts = {}), this.set(await fleet.startAdd(true)), await this.find())}>Start over</button>` : nothing
     }</header>`;
     if (this.loadErr === 'sign-in' || (!this.session && needsSignIn())) return html`${head}${signInCard('Adding a Spark')}`;
     if (this.loadErr) return html`${head}<p class="page-soon">${icon('info')} <span>${this.loadErr}</span></p>`;

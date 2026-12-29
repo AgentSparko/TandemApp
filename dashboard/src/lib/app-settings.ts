@@ -150,15 +150,13 @@ export function resultWords(r: ImportResult): string {
 // ---- updates ------------------------------------------------------------------------------------
 
 /** The Updates block's line: the controller's release and the Sparks on another one (a local build
- *  label is its release's, as the version-mismatch rule reads it). Compares TandemNode's own
- *  `agent_version` when present so an engine's independent release never false-alarms. */
-export function updateLine(release: string | null, nodes: Pick<FleetNode, 'alias' | 'version' | 'agent_version' | 'status'>[]): { text: string; behind: number; mixed: boolean } {
-  const eff = nodes.map((n) => ({ ...n, version: n.agent_version ?? n.version }));
+ *  label is its release's, as the version-mismatch rule reads it). */
+export function updateLine(release: string | null, nodes: Pick<FleetNode, 'alias' | 'version' | 'status'>[]): { text: string; behind: number; mixed: boolean } {
   const target = release ? releaseOf(release) : '';
-  const behind = target ? eff.filter((n) => n.status !== 'off' && n.version && releaseOf(n.version) !== target).length : 0;
-  const mixed = mixedVersions(eff) != null;
+  const behind = target ? nodes.filter((n) => n.status !== 'off' && n.version && releaseOf(n.version) !== target).length : 0;
+  const mixed = mixedVersions(nodes) != null;
   const rel = release ? `This controller carries TandemLLM ${release}.` : 'This controller’s release is not known.';
-  if (!eff.length) return { text: `${rel} No Spark in the fleet yet.`, behind, mixed };
+  if (!nodes.length) return { text: `${rel} No Spark in the fleet yet.`, behind, mixed };
   if (!behind) return { text: `${rel} Every Spark that answers runs it.`, behind, mixed };
   return { text: `${rel} ${behind} Spark${behind === 1 ? '' : 's'} run${behind === 1 ? 's' : ''} another release${mixed ? ': the fleet runs more than one' : ''}.`, behind, mixed };
 }

@@ -282,7 +282,7 @@ class Planner:
                 if reason and (required or nid in expected):
                     node["capability_reason"] = reason
                     node.update(fits=False, reason=node["reason"] or reason)
-        types = [self._single(nodes, "single"), self._replicas(nodes, srcs),
+        types = [self._single(nodes, "single"), self._replicas(nodes),
                  self._single(nodes, "role"),
                  self._split(nodes, srcs, want is not None, sel, ask, opts, asked, busy)]
         for n in nodes:
@@ -299,7 +299,7 @@ class Planner:
         return {"type": t, "allowed": bool(fit), "built": True, "nodes": fit,
                 "reason": None if fit else self._first_reason(nodes), "warn": None, "stages": []}
 
-    def _replicas(self, nodes: list[dict], srcs: dict | None = None) -> dict:
+    def _replicas(self, nodes: list[dict]) -> dict:
         fit = [n for n in nodes if n["fits"]]
         out = {"type": "replicas", "allowed": False, "built": True, "nodes": [], "reason": None,
                "warn": None, "stages": []}
@@ -308,25 +308,13 @@ class Planner:
                                                               if fit else "none fits")
                              + ("" if fit else f" ({self._first_reason(nodes)})"))
             return out
-        from proxy.deployments import Deployments, release
-        ag_rels: dict[str, list[str]] = {}
-        eng_rels: dict[str, list[str]] = {}
+        from proxy.deployments import release
+        rels: dict[str, list[str]] = {}
         for n in fit:
-            src = srcs[n["node"]][1] if srcs and n["node"] in srcs else None
-            if src is not None:
-                ag, eng = Deployments._node_versions(src)
-                if ag:
-                    ag_rels.setdefault(ag, []).append(n["alias"])
-                if eng:
-                    eng_rels.setdefault(eng, []).append(n["alias"])
-                if not ag and not eng:
-                    ag_rels.setdefault("?", []).append(n["alias"])
-            else:
-                ag_rels.setdefault(release(n["version"]) or "?", []).append(n["alias"])
-        bad_rels = eng_rels if len(eng_rels) > 1 else (ag_rels if len(ag_rels) > 1 else None)
-        if bad_rels:
+            rels.setdefault(release(n["version"]) or "?", []).append(n["alias"])
+        if len(rels) > 1:
             out["reason"] = ", ".join(f"{', '.join(a)} {'run' if len(a) > 1 else 'runs'} {v}"
-                                      for v, a in sorted(bad_rels.items())) + \
+                                      for v, a in sorted(rels.items())) + \
                 ": Replicas members run one release (update the fleet)"
             return out
         out.update(allowed=True, nodes=[n["node"] for n in fit])
@@ -409,7 +397,7 @@ class Planner:
         if len(nodes) < 2:
             out["reason"] = "a Split runs over two nodes: the fleet has fewer"
             return out
-        from proxy.deployments import Deployments
+        from proxy.deployments import release
         got = {n["node"]: self._split_node(n, *srcs[n["node"]], sel, ask, busy) for n in nodes}
         pairs = [(nodes[0], nodes[1])] if given else \
             [(a, b) for a in nodes for b in nodes if a is not b]
@@ -417,15 +405,9 @@ class Planner:
         for a, b in pairs:
             fa, ta = got[a["node"]], got[b["node"]]
             why = a.get("capability_reason") or b.get("capability_reason") or fa["why"] or ta["why"]
-            if why is None:
-                a_ag, a_eng = Deployments._node_versions(srcs[a["node"]][1])
-                b_ag, b_eng = Deployments._node_versions(srcs[b["node"]][1])
-                if a_eng and b_eng and a_eng != b_eng:
-                    why = (f"{a['alias']} runs {a_eng}, {b['alias']} {b_eng}: "
-                           f"a Split's stages run one release")
-                elif a_ag and b_ag and a_ag != b_ag:
-                    why = (f"{a['alias']} runs {a_ag}, {b['alias']} {b_ag}: "
-                           f"a Split's stages run one release")
+            if why is None and release(a["version"]) != release(b["version"]):
+                why = (f"{a['alias']} runs {release(a['version']) or '?'}, {b['alias']} "
+                       f"{release(b['version']) or '?'}: a Split's stages run one release")
             if why is not None:
                 reason = reason or why
                 continue

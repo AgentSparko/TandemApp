@@ -66,8 +66,8 @@ from proxy import _version, preflight, sshonce
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULTS = {"prefix": "~/.local/share/tandemllm", "state_dir": "~/.tandemllm/node", "port": 7700,
-            "unit": "tandemnode", "virtual": None, "engine": True, "upgrade": False}
-STEPS = (("check", "Check the box"), ("upload", "Upload TandemNode {v}"),
+            "unit": "tandemnode", "virtual": None, "engine": True}
+STEPS = (("check", "Check the box"), ("upload", "Upload TandemLLM {v}"),
          ("agent", "Install TandemNode {v}"), ("engine", "Install the engine's runtime {ref}"),
          ("unit", "Start the agent ({unit}.service)"), ("pair", "Pair and pin its certificate"))
 LOG_MAX = 400
@@ -76,8 +76,6 @@ UNIT_WAIT_S = 30
 INSTALL_SH_ENV, ENGINE_REF_ENV = "TANDEM_ENGINE_INSTALL_SH", "TANDEM_ENGINE_REF"
 #: an engine ref as install.sh hands it to git: a tag name, a letter or digit first
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-#: a systemd unit base name (no slashes, whitespace, quotes, or '..')
-UNIT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
 
 
 class InstallError(Exception):
@@ -95,11 +93,6 @@ def tag_ok(ref: str) -> bool:
     """A tag name install.sh can take for --ref: letters, digits, '.', '_' and '-', a letter or
     digit first (never an option to git), at most 64 characters, no '..'."""
     return bool(REF.fullmatch(ref or "")) and ".." not in ref
-
-
-def unit_ok(name: str) -> bool:
-    """A safe systemd user unit base name (without .service)."""
-    return bool(UNIT_RE.fullmatch(name or "")) and ".." not in name
 
 
 # ---------------------------------------------------------------------- the package
@@ -222,21 +215,11 @@ class Package:
     engine's installer and release that go with it (TANDEM_ENGINE_INSTALL_SH, engine_ref)."""
 
     def __init__(self, cache_dir: str, *, version: str | None = None, root: str = ROOT,
-                 env=os.environ, engine_dir=None, engine_version=None):
+                 env=os.environ):
         self.cache_dir, self.root = cache_dir, root
         self.version = version or _version.release()
         self.env = env
-        self._engine_dir = engine_dir
-        self._engine_version = engine_version
         self._lock = threading.Lock()
-
-    def _resolved_engine_dir(self) -> str | None:
-        d = self._engine_dir() if callable(self._engine_dir) else self._engine_dir
-        return os.path.expanduser(d.strip()) if isinstance(d, str) and d.strip() else None
-
-    def _resolved_engine_version(self) -> str | None:
-        v = self._engine_version() if callable(self._engine_version) else self._engine_version
-        return v.strip() if isinstance(v, str) and v.strip() else None
 
     def wheel(self) -> str:
         given = self.env.get("TANDEM_NODE_WHEEL")
@@ -265,23 +248,14 @@ class Package:
 
     def install_sh_path(self) -> str | None:
         """The engine's installer this controller sends (Add Spark's engine step, the fleet
-        update): the file TANDEM_ENGINE_INSTALL_SH names, else `<local engine dir>/src/install.sh`
-        or `<local engine dir>/install.sh` when a local engine checkout is configured/detected,
-        None when neither exists."""
+        update): the file TANDEM_ENGINE_INSTALL_SH names, None while that is unset. TandemApp's
+        own copy has none."""
         p = (self.env.get(INSTALL_SH_ENV) or "").strip()
-        if p:
-            return os.path.expanduser(p)
-        d = self._resolved_engine_dir()
-        if d:
-            for cand in (os.path.join(d, "src", "install.sh"), os.path.join(d, "install.sh")):
-                if os.path.isfile(cand) and os.access(cand, os.R_OK):
-                    return cand
-        return None
+        return os.path.expanduser(p) if p else None
 
     def install_sh(self) -> bytes | None:
-        """That file's bytes; None when no installer is configured or discovered. A file that
-        cannot be read is an InstallError naming its source and path."""
-        explicit = bool((self.env.get(INSTALL_SH_ENV) or "").strip())
+        """That file's bytes; None while TANDEM_ENGINE_INSTALL_SH is unset. A file it names that
+        cannot be read is an InstallError that names both."""
         p = self.install_sh_path()
         if p is None:
             return None
@@ -289,17 +263,15 @@ class Package:
             with open(p, "rb") as f:
                 return f.read()
         except OSError as exc:
-            label = INSTALL_SH_ENV if explicit else "engine installer"
-            raise InstallError("no_installer", f"{label} {p}: "
+            raise InstallError("no_installer", f"{INSTALL_SH_ENV} {p}: "
                                                f"{exc.strerror or type(exc).__name__}", 500)
 
     def engine_ref(self) -> str:
         """The engine release install.sh installs (--ref): TANDEM_ENGINE_REF; else `v` and the
-        VERSION file beside the resolved install.sh; else `v` and the fleet's running engine
-        release; else `v` and this controller's release. A local label (`+build`) is its release's
-        tag. A value that makes no tag name (tag_ok), and a VERSION beside an explicit
-        TANDEM_ENGINE_INSTALL_SH that names no release, is an InstallError naming where it came
-        from."""
+        VERSION file beside TANDEM_ENGINE_INSTALL_SH, so that the ref names the installer sent;
+        else `v` and this controller's release. A local label (`+build`) is its release's tag.
+        A value that makes no tag name (tag_ok), and a VERSION that names no release (empty, or
+        no digit first), is an InstallError naming where it came from."""
         given = (self.env.get(ENGINE_REF_ENV) or "").strip()
         if given:
             if not tag_ok(given):
@@ -308,7 +280,6 @@ class Package:
                                    f"digits, '.', '_' and '-', a letter or digit first, at most "
                                    f"64, no '..'", 500)
             return given
-        explicit_sh = bool((self.env.get(INSTALL_SH_ENV) or "").strip())
         sh = self.install_sh_path()
         if sh is not None:
             vf = os.path.join(os.path.dirname(os.path.abspath(sh)), "VERSION")
@@ -316,26 +287,16 @@ class Package:
                 with open(vf, encoding="utf-8", errors="replace") as f:
                     v = f.read().strip()
             except FileNotFoundError:
-                v = None                         # an installer alone: try fleet engine, else controller
+                v = None                         # an installer alone: this controller's release
             except OSError as exc:
-                if explicit_sh:
-                    raise InstallError("bad_engine_ref", f"{vf}: {exc.strerror or type(exc).__name__}",
-                                       500)
-                v = None
+                raise InstallError("bad_engine_ref", f"{vf}: {exc.strerror or type(exc).__name__}",
+                                   500)
             if v is not None:
                 rel = v.split("+", 1)[0]
                 ref = "v" + rel
                 if not rel[:1].isdigit() or not tag_ok(ref):
-                    if explicit_sh:
-                        raise InstallError("bad_engine_ref", f"{vf} says {v[:80]!r}: no release name "
-                                                             f"for install.sh's --ref", 500)
-                else:
-                    return ref
-        ev = self._resolved_engine_version()
-        if ev:
-            rel = ev.split("+", 1)[0]
-            ref = "v" + rel
-            if rel[:1].isdigit() and tag_ok(ref):
+                    raise InstallError("bad_engine_ref", f"{vf} says {v[:80]!r}: no release name "
+                                                         f"for install.sh's --ref", 500)
                 return ref
         ref = "v" + (self.version or "").strip().split("+", 1)[0]
         if ref == "v" or not tag_ok(ref):
@@ -478,12 +439,9 @@ class Install:
             self._fail("check", "ssh_failed", "the box did not run the check")
         have = (f.get("tandemllm") or "").strip()                # TandemNode's release there
         if have and not same_version(have, self.version):
-            if self.o.get("upgrade"):
-                self._say("check", f"upgrading TandemNode {have} to {self.version}")
-            else:
-                self._fail("check", "version_mismatch", f"{self.t['host']} has TandemNode {have}; the "
-                                                        f"fleet runs {self.version}: update it there "
-                                                        f"first. Install refuses another version")
+            self._fail("check", "version_mismatch", f"{self.t['host']} has TandemNode {have}; the "
+                                                    f"fleet runs {self.version}: update it there "
+                                                    f"first. Install refuses another version")
         rows = preflight.checks(f, self.version, self.clock())
         bad = [r for r in rows if r["state"] == "fail" and r["id"] != "tandemllm"]
         if bad:
@@ -554,8 +512,6 @@ class Install:
 
     def _unit(self) -> str:
         o = self.o
-        if not unit_ok(str(o["unit"])):
-            self._fail("unit", "bad_request", f"invalid unit name {o['unit']!r}")
         p = _q(o["prefix"])
         unit = shlex.quote(o["unit"] + ".service")
         tdir = f" --tandem-dir {_q(o['prefix'] + '/engine')}" if o["engine"] else ""
@@ -566,12 +522,10 @@ class Install:
         cmd = (f"set -eu; d=\"$HOME/.config/systemd/user\"; mkdir -p \"$d\"; "
                f"{p}/venv/bin/tandem-node unit --host 127.0.0.1 {self._agent_args()}{tdir} > "
                f"\"$d\"/{unit}; systemctl --user daemon-reload; "
-               f"systemctl --user enable {unit} 2>&1; "
-               f"systemctl --user restart {unit} 2>&1; i=0; "
+               f"systemctl --user enable --now {unit} 2>&1; i=0; "
                f"until {wait}; do i=$((i+1)); [ $i -ge {UNIT_WAIT_S} ] && "
                f"{{ systemctl --user status {unit} --no-pager 2>&1 | tail -n 15; exit 71; }}; "
-               f"sleep 1; done; "
-               f"printf '%s.service is up on 127.0.0.1:%d\\n' {shlex.quote(o['unit'])} {int(o['port'])}")
+               f"sleep 1; done; echo \"{o['unit']}.service is up on 127.0.0.1:{int(o['port'])}\"")
         rc, out, err = self._ssh("unit", cmd)
         if rc != 0:
             self._fail("unit", "install_failed", _last(out) or _last(err) or
