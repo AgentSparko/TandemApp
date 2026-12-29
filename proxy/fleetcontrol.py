@@ -45,16 +45,19 @@ def discover_local_engine_dir(env: dict | None = None, *,
     """Return a verified local engine directory containing `bin/tandem`, or None."""
     env = os.environ if env is None else env
     candidates: list[str] = []
-    for raw in (explicit, env.get("TANDEM_ENGINE_DIR"), env.get("QSE_ENGINE_DIR")):
+    for raw in (explicit, env.get("TANDEM_ENGINE_DIR"), env.get("TANDEM_DIR"),
+                env.get("QSE_ENGINE_DIR")):
         if isinstance(raw, str) and raw.strip():
             candidates.append(os.path.expanduser(raw.strip()))
     home = os.path.expanduser("~")
     candidates.extend([
         os.path.join(home, ".tandemllm", "engine"),
+        os.path.join(home, ".local", "share", "tandemllm", "engine"),
         os.path.join(home, "tandem-engine", "current"),
         os.path.join(home, "tandem-engine"),
         os.path.join(home, "tandem"),
         os.path.join(home, "TandemLLM"),
+        os.path.join(home, "TandemEngine"),
         *DEFAULT_ENGINE_DIRS,
         *extra_dirs,
     ])

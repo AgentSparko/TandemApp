@@ -20,7 +20,7 @@ export function newNodes(s: Pick<AddSession, 'targets'>): AddTarget[] {
 export function skipped(s: AddSession, step: AddStep): string | null {
   if (step === 'install') {
     if (!s.targets.length || s.targets.some((t) => t.state !== 'paired')) return null;
-    if (s.targets.every((t) => t.install?.state === 'skip' || t.preflight?.verdict?.install === 'skip')) {
+    if (s.targets.every((t) => t.install?.state === 'skip' || (!t.install && t.preflight?.verdict?.install === 'skip'))) {
       return s.targets.length === 1
         ? `${s.targets[0].label} runs TandemLLM ${s.fleet_version} already: nothing to install`
         : `every Spark runs TandemLLM ${s.fleet_version} already: nothing to install`;
@@ -87,9 +87,10 @@ export function gate(s: AddSession, step: AddStep, names?: Record<string, NameDr
     case 'check': {
       const unchecked = ts.filter((t) => !t.preflight?.verdict);
       if (unchecked.length) return `Check ${unchecked.map((t) => t.label).join(' and ')}`;
-      const old = ts.find((t) => versionMismatch(t));
+      const upgrading = (t: AddTarget) => t.state === 'bare' && !!t.install && !!versionMismatch(t) && (t.preflight?.verdict?.fails ?? 0) === 1;
+      const old = ts.find((t) => versionMismatch(t) && !upgrading(t));
       if (old) return `${old.label} runs TandemLLM ${versionMismatch(old)!.split(' ')[0]}; the fleet runs ${s.fleet_version}: update it there, then check again`;
-      const red = ts.filter((t) => (t.preflight?.verdict?.fails ?? 0) > 0);
+      const red = ts.filter((t) => (t.preflight?.verdict?.fails ?? 0) > 0 && !upgrading(t));
       return red.length ? 'Fix the red rows, then check again' : true;
     }
     case 'install': {

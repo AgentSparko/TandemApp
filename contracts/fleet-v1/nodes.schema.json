@@ -68,6 +68,12 @@
           "version": {
             "type": "string"
           },
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -346,6 +352,12 @@
           },
           "version": {
             "type": "string"
+          },
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "type": "string",

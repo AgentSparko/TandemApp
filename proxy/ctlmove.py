@@ -791,7 +791,7 @@ class Mover:
                                                          f"no controller: update it first")
             if st != 200:
                 return self._fail(job, sid, "unreachable", f"{a}'s agent answered HTTP {st}")
-            v = src.version()
+            v = src.agent_version() if hasattr(src, "agent_version") else src.version()
             if v and _version.release() and not _same(v, _version.release()):
                 return self._fail(job, sid, "version_mismatch", f"{a} runs TandemLLM {v}, this "
                                                                 f"controller {_version.release()}"

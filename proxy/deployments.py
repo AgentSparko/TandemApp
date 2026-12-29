@@ -426,21 +426,37 @@ class Deployments:
                 m["state"], m["text"] = "mismatch", f"canary: {v['text']}"
 
     @staticmethod
-    def _identity(ms: list[dict]) -> None:
+    def _node_versions(src) -> tuple[str | None, str | None]:
+        """(agent_release, engine_release) of a node source; respects an instance monkey-patch on
+        `src.version` over a class method, otherwise keeps TandemNode and TandemEngine releases
+        separate."""
+        d = getattr(src, "__dict__", {})
+        if not (hasattr(src, "agent_version") and hasattr(src, "engine_version")):
+            return release(src.version()), None
+        if "version" in d and hasattr(type(src), "version") and "agent_version" not in d and \
+                "engine_version" not in d:
+            return release(src.version()), None
+        return release(src.agent_version()), release(src.engine_version())
+
+    @classmethod
+    def _identity(cls, ms: list[dict]) -> None:
         """G15 on what the controller reads: a serving Replicas member on another release, or
         with other weights, than the first serving one is a mismatch."""
         ref = next((m for m in ms if m["state"] == "serving"), None)
         if ref is None:
             return
-        rv = release(ref["_n"]["src"].version())
+        rag, reng = cls._node_versions(ref["_n"]["src"])
         rw = ((ref["_e"] or {}).get("health") or {}).get("weights")
         for m in ms:
             if m is ref or m["state"] != "serving":
                 continue
-            v = release(m["_n"]["src"].version())
+            ag, eng = cls._node_versions(m["_n"]["src"])
             w = ((m["_e"] or {}).get("health") or {}).get("weights")
-            if rv and v and v != rv:
-                m["state"], m["text"] = "mismatch", (f"runs {v}, {ref['alias']} {rv}: Replicas "
+            if reng and eng and eng != reng:
+                m["state"], m["text"] = "mismatch", (f"runs {eng}, {ref['alias']} {reng}: Replicas "
+                                                     f"members run one release")
+            elif rag and ag and ag != rag:
+                m["state"], m["text"] = "mismatch", (f"runs {ag}, {ref['alias']} {rag}: Replicas "
                                                      f"members run one release")
             elif rw and w and w != rw:
                 m["state"], m["text"] = "mismatch", (f"serves the weights {w}, {ref['alias']} "
@@ -1242,14 +1258,20 @@ class Deployments:
         elif d.get("stages"):
             raise DeployError(400, "bad_request", "stages are a Split's")
         if t == "replicas":
-            rels = {}
+            ag_rels: dict[str, list[str]] = {}
+            eng_rels: dict[str, list[str]] = {}
             for m in members:
                 nn = ctx["nodes"].get(m["node"])
-                v = release(nn["src"].version()) if nn and nn["status"] != "off" else None
-                if v:
-                    rels.setdefault(v, []).append(nn["row"]["alias"])
-            if len(rels) > 1:
-                words = ", ".join(f"{', '.join(a)} {v}" for v, a in sorted(rels.items()))
+                if not nn or nn["status"] == "off":
+                    continue
+                ag, eng = self._node_versions(nn["src"])
+                if ag:
+                    ag_rels.setdefault(ag, []).append(nn["row"]["alias"])
+                if eng:
+                    eng_rels.setdefault(eng, []).append(nn["row"]["alias"])
+            bad_rels = eng_rels if len(eng_rels) > 1 else (ag_rels if len(ag_rels) > 1 else None)
+            if bad_rels:
+                words = ", ".join(f"{', '.join(a)} {v}" for v, a in sorted(bad_rels.items()))
                 raise DeployError(409, "version_mismatch", f"Replicas members run one release: "
                                                            f"{words}")
         if ctx_tokens is None and t != "split":

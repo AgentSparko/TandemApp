@@ -188,6 +188,10 @@ export class MockWizard {
       j.done = true;
       const node = this.fleet.admit(t.address, 'ssh', Math.floor(at / 1000), { hw: t.hw ?? undefined, ...(t.transport === 'tunnel' ? { transport: 'tunnel' as const, lease_end: t.rented?.lease_end, cost_per_hour: t.rented?.cost_per_hour ?? null } : {}) });
       Object.assign(t, { state: 'paired', node: node.id, via: 'ssh' });
+      if (t.preflight?.verdict?.install === 'refused') {
+        t.preflight.rows = t.preflight.rows.map((r) => (r.id === 'tandemllm' ? { ...r, state: 'ok' as const, value: `${VERSION} · the fleet’s version`, fix: null } : r));
+        t.preflight.verdict = verdict(t.preflight.rows, true);
+      }
       this.vault.delete(`${sid}/${t.id}`);
     }
     t.install = { state: finished ? 'done' : 'running', version: VERSION, node: finished ? t.node : null, error: null, started_at: j.start / 1000, ended_at: finished ? at / 1000 : null, options: j.options, steps, log };
@@ -411,6 +415,7 @@ export class MockWizard {
     const start: Target[] = [];
     for (const t of s.targets) {
       const vd = t.preflight?.verdict;
+      const o = (((b.options ?? {}) as Record<string, { upgrade?: boolean }>)[t.id] ?? {}) as { upgrade?: boolean };
       if (t.state === 'paired') {
         if (vd?.install === 'refused') return bad(409, 'version_mismatch', `${t.label}: ${vd.why}; Install refuses another version`);
         t.install = { state: 'skip', why: `TandemLLM ${s.fleet_version} runs there already` };
@@ -418,8 +423,11 @@ export class MockWizard {
       }
       if (t.state !== 'bare') return bad(409, 'conflict', `connect ${t.label} first`);
       if (!vd) return bad(409, 'conflict', `check ${t.label} first`);
-      if (vd.install === 'refused') return bad(409, 'version_mismatch', `${t.label}: ${vd.why}; Install refuses another version`);
-      if (vd.fails) return bad(409, 'preflight_failed', `${t.label}: fix the red checks, then check again`);
+      if (vd.install === 'refused') {
+        const otherFails = (t.preflight?.rows ?? []).filter((r) => r.state === 'fail' && r.id !== 'tandemllm');
+        if (!o.upgrade) return bad(409, 'version_mismatch', `${t.label}: ${vd.why}; Install refuses another version`);
+        if (otherFails.length) return bad(409, 'preflight_failed', `${t.label}: fix the red checks, then check again`);
+      } else if (vd.fails) return bad(409, 'preflight_failed', `${t.label}: fix the red checks, then check again`);
       const k = `${s.id}/${t.id}`;
       if (this.jobs.has(k)) continue;
       if ((t.ssh.auth === 'password' || t.ssh.auth === 'key') && (this.vault.get(k) ?? 0) <= now && !((b.secrets ?? {}) as Record<string, unknown>)[t.id]) {

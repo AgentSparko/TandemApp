@@ -105,6 +105,7 @@ export interface FleetNode {
   /** how the controller reaches the node's agent (host:port) */
   address: string;
   version: string;
+  agent_version?: string | null;
   status: NodeStatus;
   status_text: string;
   /** paired at */
@@ -1154,7 +1155,7 @@ export interface AddConnect {
 export interface AddRun {
   secrets?: Record<string, { password?: string; key?: string }>;
   targets?: string[];
-  options?: Record<string, { prefix?: string; state_dir?: string; port?: number; unit?: string; virtual?: string; engine?: boolean }>;
+  options?: Record<string, { prefix?: string; state_dir?: string; port?: number; unit?: string; virtual?: string; engine?: boolean; upgrade?: boolean }>;
 }
 
 /** A poll answer applied to the list the page holds: a full answer replaces it, a partial one

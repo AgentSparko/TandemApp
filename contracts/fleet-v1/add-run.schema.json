@@ -51,6 +51,9 @@
           },
           "engine": {
             "type": "boolean"
+          },
+          "upgrade": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false

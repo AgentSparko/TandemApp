@@ -91,8 +91,11 @@ class Wizard:
 
     def package(self) -> nodeinstall.Package:
         if self._package is None:
-            self._package = nodeinstall.Package(os.path.join(os.path.dirname(self.cfg.path),
-                                                             "packages"))
+            self._package = nodeinstall.Package(
+                os.path.join(os.path.dirname(self.cfg.path), "packages"),
+                engine_dir=lambda: self.fleet.control().local_engine_dir(),
+                engine_version=self.fleet_engine_version,
+            )
         return self._package
 
     def _recover(self) -> None:
@@ -113,14 +116,13 @@ class Wizard:
 
     # ------------------------------------------------------------------ the fleet's version
     def fleet_version(self) -> str:
-        """The TandemNode release every node runs (the most common agent version, without a local
-        build label), else this controller's. TandemApp is released apart from TandemEngine: the
-        engine's own release is the ref Install passes to install.sh (Package.engine_ref), never
-        this."""
+        """The TandemNode release every node runs (the most common one, without a local build
+        label), else this controller's. Reads TandemNode's version (`agent_version`), never the
+        engine's release."""
         seen: dict[str, int] = {}
         for row, src in self.fleet.sources():
             try:
-                v = src.agent_version()          # the TandemNode release, not the engine's `version`
+                v = src.agent_version() if hasattr(src, "agent_version") else src.version()
             except Exception:                                        # noqa: BLE001
                 v = None
             if v:
@@ -129,6 +131,66 @@ class Wizard:
         if seen:
             return max(seen.items(), key=lambda kv: kv[1])[0]
         return _version.release() or "0.0.0"
+
+    def fleet_engine_version(self) -> str | None:
+        """The TandemEngine release the fleet's engines run (most common, without a local build
+        label), or None when no engine reports one."""
+        seen: dict[str, int] = {}
+        for row, src in self.fleet.sources():
+            try:
+                v = src.engine_version() if hasattr(src, "engine_version") else None
+            except Exception:                                        # noqa: BLE001
+                v = None
+            if v:
+                v = v.split("+", 1)[0]
+                seen[v] = seen.get(v, 0) + 1
+        if seen:
+            return max(seen.items(), key=lambda kv: kv[1])[0]
+        return None
+
+    def _fleet_version_excluding(self, exclude: set[str]) -> str:
+        """Like fleet_version(), omitting nodes being added in the current session so newly
+        paired older targets cannot hijack the existing fleet's version."""
+        if not exclude or "fleet_version" in self.__dict__:
+            return self.fleet_version()
+        seen: dict[str, int] = {}
+        for row, src in self.fleet.sources():
+            if row["id"] in exclude:
+                continue
+            try:
+                v = src.agent_version() if hasattr(src, "agent_version") else src.version()
+            except Exception:                                        # noqa: BLE001
+                v = None
+            if v:
+                v = v.split("+", 1)[0]
+                seen[v] = seen.get(v, 0) + 1
+        if seen:
+            return max(seen.items(), key=lambda kv: kv[1])[0]
+        return _version.release() or "0.0.0"
+
+    def _sync_fleet_version(self, s: dict | None) -> None:
+        """Keep an active session's fleet_version aligned with the fleet's TandemNode release
+        when no install job is running (healing sessions persisted before an upgrade or when an
+        earlier controller recorded an engine version)."""
+        if s is None or s.get("state") != "active":
+            return
+        if any(j.state in ("queued", "running") for k, j in self.jobs.items() if k[0] == s["id"]):
+            return
+        if any((t.get("install") or {}).get("state") in ("queued", "running")
+               for t in s.get("targets") or []):
+            return
+        exclude = {t["node"] for t in s.get("targets") or [] if t.get("node")}
+        cur = self._fleet_version_excluding(exclude)
+        if cur and s.get("fleet_version") != cur:
+            s["fleet_version"] = cur
+            for t in s.get("targets") or []:
+                t["preflight"] = None
+                inst = t.get("install") or {}
+                if inst.get("state") == "skip" or (
+                        inst.get("state") == "failed"
+                        and (inst.get("error") or {}).get("type") == "version_mismatch"):
+                    t["install"] = None
+            self._save(s)
 
     # ------------------------------------------------------------------ the session
     def _save(self, s: dict) -> dict:
@@ -357,7 +419,12 @@ class Wizard:
 
     @staticmethod
     def _given(body, tid: str) -> dict | None:
-        got = ((body or {}).get("secrets") or {}).get(tid)
+        raw = (body or {}).get("secrets")
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise AddError(400, "bad_request", "secrets is {target id: {password | key}}")
+        got = raw.get(tid)
         if got is None:
             return None
         if not isinstance(got, dict) or set(got) - {"password", "key"} or len(got) != 1 or \
@@ -480,6 +547,7 @@ class Wizard:
         if body is not None and (not isinstance(body, dict) or set(body) - {"secrets",
                                                                             "targets"}):
             raise AddError(400, "bad_request", "the body is {secrets?, targets?}")
+        self._sync_fleet_version(s)
         only = (body or {}).get("targets")
         version = s["fleet_version"]
         ref = self.package().engine_ref_or_none()      # the engine release Install puts there
@@ -535,7 +603,10 @@ class Wizard:
             if hk["known"] == "changed" or (confirmed and hk["fingerprint"] != confirmed):
                 raise AddError(409, "host_key_changed", f"the host key of {t['address']} "
                                                         f"changed; refused")
-            rc, out, err = tr.ssh.run(ssh["host"], ssh["port"], ssh["user"], preflight.SCRIPT,
+            pf_env = (f"TANDEM_PF_PREFIX={nodeinstall._q(nodeinstall.DEFAULTS['prefix'])}; "
+                      f"export TANDEM_PF_PREFIX\n")
+            rc, out, err = tr.ssh.run(ssh["host"], ssh["port"], ssh["user"],
+                                      pf_env + preflight.SCRIPT,
                                       b"", kind=hk["type"], b64=b64,
                                       password=secret.get("password"), key=secret.get("key"),
                                       key_file=ssh.get("key_file"),
@@ -555,10 +626,23 @@ class Wizard:
         if body is not None and (not isinstance(body, dict) or set(body) - {"secrets",
                                                                             "options"}):
             raise AddError(400, "bad_request", "the body is {secrets?, options?}")
+        raw_opts = (body or {}).get("options")
+        if raw_opts is not None and not isinstance(raw_opts, dict):
+            raise AddError(400, "bad_request", "options is {target id: {...}}")
+        self._sync_fleet_version(s)
         version = s["fleet_version"]
-        pkg_version = _version.release()
+        pkg_version = self.package().target() or _version.release()
         start = []
         for t in s["targets"]:
+            opts = (raw_opts or {}).get(t["id"]) or {}
+            if not isinstance(opts, dict) or set(opts) - set(nodeinstall.DEFAULTS):
+                raise AddError(400, "bad_request", f"options are {', '.join(nodeinstall.DEFAULTS)}")
+            if "upgrade" in opts and not isinstance(opts["upgrade"], bool):
+                raise AddError(400, "bad_request", "options.upgrade is true or false")
+            if "unit" in opts and opts["unit"] is not None and (
+                    not isinstance(opts["unit"], str) or not nodeinstall.unit_ok(opts["unit"])):
+                raise AddError(400, "bad_request", "options.unit is a systemd unit name")
+            upgrade = bool(opts.get("upgrade"))
             pf = t.get("preflight") or {}
             v = pf.get("verdict")
             if t["state"] == "paired":
@@ -573,9 +657,15 @@ class Wizard:
             if not v:
                 raise AddError(409, "conflict", f"check {t['label']} first")
             if v["install"] == "refused":
-                raise AddError(409, "version_mismatch", f"{t['label']}: {v['why']}; Install "
-                                                        f"refuses another version")
-            if v["fails"]:
+                other_fails = [r for r in (pf.get("rows") or [])
+                               if r["state"] == "fail" and r["id"] != "tandemllm"]
+                if not upgrade:
+                    raise AddError(409, "version_mismatch", f"{t['label']}: {v['why']}; Install "
+                                                            f"refuses another version")
+                if other_fails:
+                    raise AddError(409, "preflight_failed", f"{t['label']}: fix the red checks, "
+                                                            f"then check again")
+            elif v["fails"]:
                 raise AddError(409, "preflight_failed", f"{t['label']}: fix the red checks, then "
                                                         f"check again")
             job = self.jobs.get((s["id"], t["id"]))
@@ -587,11 +677,8 @@ class Wizard:
                 raise AddError(409, "version_mismatch", f"this controller carries TandemLLM "
                                                         f"{pkg_version}; the fleet runs {version}: "
                                                         f"update the fleet first")
-            start.append((t, self._secret(s, t, self._given(body, t["id"]))))
-        for t, secret in start:
-            opts = ((body or {}).get("options") or {}).get(t["id"]) or {}
-            if not isinstance(opts, dict) or set(opts) - set(nodeinstall.DEFAULTS):
-                raise AddError(400, "bad_request", f"options are {', '.join(nodeinstall.DEFAULTS)}")
+            start.append((t, self._secret(s, t, self._given(body, t["id"])), opts))
+        for t, secret, opts in start:
             ssh = t["ssh"]
             target = {"host": ssh["host"], "port": ssh["port"], "user": ssh["user"],
                       "jumps": ssh.get("jumps") or [], "key_file": ssh.get("key_file"),
@@ -624,6 +711,13 @@ class Wizard:
                 row = self.cfg.node(view["node"])
                 if row is not None:
                     self._paired(s, t, row, "ssh")
+                pf = t.get("preflight")
+                if pf and (pf.get("verdict") or {}).get("install") == "refused":
+                    rows = [dict(r, state="ok", value=f"{view['version']} · the fleet's version",
+                                 fix=None) if r["id"] == "tandemllm" else r
+                            for r in pf.get("rows") or []]
+                    pf["rows"] = rows
+                    pf["verdict"] = preflight.verdict(rows, True)
             if view["state"] in ("done", "failed"):
                 self.jobs.pop(key, None)
             self._save(s)
@@ -717,13 +811,18 @@ class Wizard:
         with self._lock:
             if not p:
                 if method == "GET":
-                    return {"contract_version": CONTRACT, "fleet_version": self.fleet_version(),
-                            "session": self.view(self.cfg.add_session())}
+                    cur = self.cfg.add_session()
+                    self._sync_fleet_version(cur)
+                    return {"contract_version": CONTRACT,
+                            "fleet_version": cur["fleet_version"] if cur else self.fleet_version(),
+                            "session": self.view(cur)}
                 if method == "POST":
                     return self.view(self.new(body, who))
             elif len(p) == 1:
                 if method == "GET":
-                    return self.view(self._get(p[0]))
+                    cur = self._get(p[0])
+                    self._sync_fleet_version(cur)
+                    return self.view(cur)
                 if method == "PATCH":
                     return self.view(self.patch(self._active(p[0]), body, who))
                 if method == "DELETE":

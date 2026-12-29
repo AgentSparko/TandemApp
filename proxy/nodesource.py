@@ -447,15 +447,19 @@ class LocalNode:
             return "draining", "draining: no new requests"
         return "up", "up"
 
-    def version(self) -> str:
-        """The TandemNode release this controller runs: what the fleet's version, the Add Spark
-        checks and a fleet update compare. The engines' own releases are their probes'."""
-        return self.version_of() or ""
-
     def agent_version(self, fresh: bool = False) -> str | None:
-        """The TandemNode release this controller runs (what a node's identity calls
-        `tandemllm`: TandemApp's release, proxy/_version)."""
+        """The TandemApp / TandemNode release running on this machine (never the engine's)."""
         return self.version_of() or None
+
+    def engine_version(self) -> str | None:
+        """The running TandemEngine release on this machine, or None when no engine reports one."""
+        for p in self.engines():
+            if p.version:
+                return p.version
+        return None
+
+    def version(self) -> str:
+        return self.engine_version() or self.version_of() or ""
 
     # ------------------------------------------------------------------ figures
     def sample(self, now: float, watched: bool = True) -> dict:
@@ -858,12 +862,15 @@ class AgentNode:
             return "up", "up"
         return "off", refusal(self._error or self._ident_err)
 
+    def engine_version(self) -> str | None:
+        """The running TandemEngine release on this node, or None when no engine reports one."""
+        for p in self.engines():
+            if p.version:
+                return p.version
+        return None
+
     def version(self) -> str:
-        """The TandemNode release the agent runs (its identity's `tandemllm`): TandemApp is
-        released apart from TandemEngine (0.21.0 pins engine-api v1 to 0.26.0), and the fleet's
-        version, a fleet update and the Add Spark checks all compare TandemNode releases. The
-        engines' own releases are their probes'."""
-        return (self._identity() or {}).get("tandemllm") or ""
+        return self.engine_version() or (self._identity() or {}).get("tandemllm") or ""
 
     # ------------------------------------------------------------------ what it runs
     def agent_engines(self) -> list[dict]:
@@ -1079,11 +1086,14 @@ class Unreachable:
     def status(self) -> tuple[str, str]:
         return "off", self.why
 
-    def version(self) -> str:
-        return ""
-
     def agent_version(self, fresh: bool = False) -> str | None:
         return None
+
+    def engine_version(self) -> str | None:
+        return None
+
+    def version(self) -> str:
+        return ""
 
     def inventory(self) -> dict:
         return {k: None for k in ("serial", "os", "kernel", "driver", "cuda", "cx7", "disk",
