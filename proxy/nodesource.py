@@ -448,15 +448,13 @@ class LocalNode:
         return "up", "up"
 
     def version(self) -> str:
-        for p in self.engines():
-            if p.version:
-                return p.version
+        """The TandemNode release this controller runs: what the fleet's version, the Add Spark
+        checks and a fleet update compare. The engines' own releases are their probes'."""
         return self.version_of() or ""
 
     def agent_version(self, fresh: bool = False) -> str | None:
         """The TandemNode release this controller runs (what a node's identity calls
-        `tandemllm`: TandemApp's release, proxy/_version). The fleet version and the Add Spark
-        checks compare this; `version` stays the engine's release."""
+        `tandemllm`: TandemApp's release, proxy/_version)."""
         return self.version_of() or None
 
     # ------------------------------------------------------------------ figures
@@ -861,9 +859,10 @@ class AgentNode:
         return "off", refusal(self._error or self._ident_err)
 
     def version(self) -> str:
-        for p in self.engines():
-            if p.version:
-                return p.version
+        """The TandemNode release the agent runs (its identity's `tandemllm`): TandemApp is
+        released apart from TandemEngine (0.21.0 pins engine-api v1 to 0.26.0), and the fleet's
+        version, a fleet update and the Add Spark checks all compare TandemNode releases. The
+        engines' own releases are their probes'."""
         return (self._identity() or {}).get("tandemllm") or ""
 
     # ------------------------------------------------------------------ what it runs
