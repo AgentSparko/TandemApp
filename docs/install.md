@@ -15,6 +15,12 @@ its own page with the steps.
 
 All three run the same code and the same page, and start the same way: bare.
 
+The one-command installer can also install **TandemEngine** on the same machine (it asks on a
+terminal, default Yes; `--with-engine` or `--no-engine` for scripts). It installs the engine's code
+and Python environment in setup mode and links it to TandemApp on the same machine without a pairing
+code. **No model weights are downloaded by the install**: pick a model in the Setup Guide, and
+Wren, the Setup Guide's assistant (Qwen3.5-2B, about 4.3 GB), downloads when Chat is turned on.
+
 ## From a checkout
 
 ```sh
@@ -56,6 +62,14 @@ A new TandemApp runs only the gateway in front of the engines you pair (OPS-288)
 - the conductor off: no profiles, router, packages, notes or decision model in front of the
   backends;
 - no MCP server, no hook, no plugin.
+
+With `--with-engine` (or answering Yes to the installer's question) the same run also installs
+TandemEngine on this machine: its code and Python environment, started in setup mode (the Setup
+API, no model). It is linked to TandemApp at the controller's start through
+`<state dir>/local.json`, and the machine's TandemNode agent runs on 127.0.0.1:7700 so the Setup
+Guide reaches it. No model weights are downloaded by the install; the Setup Guide's model step
+picks them. A TandemEngine already in the target folder (`~/TandemLLM`) or answering on its port is
+kept. If the engine cannot be installed, TandemApp is still installed and the summary says so.
 
 Each part is switched on from the page: **Settings → App → What runs here**. Every switch first
 shows what it changes and asks to confirm. The switch is stored in the controller's config

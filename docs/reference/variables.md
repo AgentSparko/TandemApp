@@ -72,8 +72,8 @@ The proxy, the collector and the plugins read `TANDEM_*` variables. TandemApp's 
 | `TANDEM_DEPLOY` |   | read in `proxy/authlocal.py` |
 | `TANDEM_DIR` |   | read in `proxy/nodeagent.py` |
 | `TANDEM_DMI_DIR` |   | read in `proxy/fleettrust.py` |
-| `TANDEM_ENGINE_INSTALL_SH` |   | read in `packaging/app.env.example, proxy/fleetupdate.py` |
-| `TANDEM_ENGINE_REF` |   | read in `packaging/app.env.example, proxy/fleethealth.py` |
+| `TANDEM_ENGINE_INSTALL_SH` |   | read in `packaging/app.env.example, packaging/tandemapp_install.py` |
+| `TANDEM_ENGINE_REF` |   | read in `packaging/app.env.example, packaging/tandemapp_install.py` |
 | `TANDEM_FLEET_RETENTION_DAYS` |   | read in `proxy/__main__.py` |
 | `TANDEM_FLEET_STORE` |   | read in `proxy/__main__.py` |
 | `TANDEM_GITHUB_TOKEN` |   | read in `proxy/appupdate.py` |
@@ -95,7 +95,7 @@ The proxy, the collector and the plugins read `TANDEM_*` variables. TandemApp's 
 | `TANDEM_NODE_HOST` |   | read in `proxy/nodeagent.py` |
 | `TANDEM_NODE_MDNS` |   | read in `proxy/nodeagent.py` |
 | `TANDEM_NODE_PORT` |   | read in `proxy/nodeagent.py` |
-| `TANDEM_NODE_SECRET` |   | read in `proxy/app.py, proxy/nodeagent.py` |
+| `TANDEM_NODE_SECRET` |   | read in `packaging/tandemapp_install.py, proxy/app.py` |
 | `TANDEM_NODE_VIRTUAL` |   | read in `proxy/nodeagent.py` |
 | `TANDEM_NODE_WEIGHTS` |   | read in `proxy/nodeagent.py` |
 | `TANDEM_NODE_WHEEL` |   | read in `proxy/app.py, proxy/fleetupdate.py` |

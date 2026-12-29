@@ -1596,6 +1596,14 @@ class AppSide:
             chat_forward.switch_off(False)
             rc, msg = chat.run_action("start")
             chat.start_watcher()
+            # Wren, the Setup Guide's assistant, is the one model a fresh install leaves out
+            # (TandemEngine --setup --no-assistant): the Chat switch is the explicit ask that
+            # downloads it (about 4.3 GB), in the background; a fresh install downloads nothing.
+            try:
+                from proxy import wren_assistant
+                wren_assistant.ensure_wren(STATE.get("svc"), STATE.get("fleet"))
+            except Exception:                                        # noqa: BLE001
+                pass
             return f"chatd {msg}" if rc == 0 else \
                 f"chatd did not start ({msg}); its watcher tries again"
         chat = STATE.get("chat")
@@ -1749,7 +1757,8 @@ def serve(args) -> None:
     svc.start()
     try:
         from proxy import local_autolink
-        linked = local_autolink.autolink_local_engine(svc.cfg)
+        linked = local_autolink.autolink_local_engine(
+            svc.cfg, local_file=os.path.join(os.path.dirname(svc.cfg.path), "local.json"))
         if linked is not None:
             print(f"[proxy] auto-linked local TandemEngine {linked['id']} at {linked['url']} "
                   f"(chat stays off by default; no models auto-downloaded)", flush=True)
