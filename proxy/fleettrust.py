@@ -85,9 +85,13 @@ if [ -z "$node" ]; then
   exit 64
 fi
 mid=$(cat "${TANDEM_MACHINE_ID_FILE:-/etc/machine-id}" 2>/dev/null)
+dser=$(sed -n 's/^DGX_SERIAL_NUMBER=//p' "${TANDEM_DGX_RELEASE:-/etc/dgx-release}" 2>/dev/null | head -n 1 | tr -d '"')
 if [ -n "${own:-}" ] && [ "$mid" = "$own" ]; then
-  echo "TANDEMNODE-ERROR own_machine this is the controller's own machine" >&2
-  exit 68
+  # two Sparks from the same image share /etc/machine-id: the DGX serial tells them apart
+  if [ -z "${own_serial:-}" ] || [ -z "$dser" ] || [ "$dser" = "$own_serial" ]; then
+    echo "TANDEMNODE-ERROR own_machine this is the controller's own machine" >&2
+    exit 68
+  fi
 fi
 exec $node adopt $args --address "$addr" """
 
@@ -135,6 +139,20 @@ def _machine_id(path: str = "/etc/machine-id") -> str:
         return ""
 
 
+def _dgx_serial(path: str = "/etc/dgx-release") -> str:
+    """The DGX serial in /etc/dgx-release, "" when there is none. A cloned image shares
+    /etc/machine-id between Sparks, so the own-machine check asks for this too."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.partition("=")
+                if k.strip() == "DGX_SERIAL_NUMBER":
+                    return v.strip().strip('"')
+    except OSError:
+        pass
+    return ""
+
+
 def _login(user) -> bool:
     return isinstance(user, str) and 0 < len(user) <= 64 and not user.startswith("-") and \
         all(c.isalnum() or c in "._-" for c in user)
@@ -160,6 +178,7 @@ class Trust:
         self.clock = clock
         self.ssh = ssh or sshonce.Ssh(os.path.join(root, "known_hosts"))
         self.machine_id = _machine_id()
+        self.serial = _dgx_serial()
         self._tries: collections.deque = collections.deque()
         self._lock = threading.Lock()
         if not (os.path.isfile(self.cert) and os.path.isfile(self.key)):
@@ -451,7 +470,8 @@ class Trust:
             raise TrustError("host_key_changed", f"the host key of {host} is "
                                                  f"{hk['fingerprint']}, not the confirmed "
                                                  f"{want}; refused", 409)
-        command = (command or (f"own={shlex.quote(self.machine_id)}\n" + REMOTE)) + \
+        command = (command or (f"own={shlex.quote(self.machine_id)}\n"
+                               f"own_serial={shlex.quote(self.serial)}\n" + REMOTE)) + \
             "--name " + shlex.quote(self.name) + (" --takeover" if body.get("takeover") else "")
         # a pasted key a tunnel logs in with for as long as the node is in the fleet
         tunnel_key = key if tunnel and key_file is None else None
