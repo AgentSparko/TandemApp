@@ -453,6 +453,12 @@ class LocalNode:
                 return p.version
         return self.version_of() or ""
 
+    def agent_version(self, fresh: bool = False) -> str | None:
+        """The TandemNode release this controller runs (what a node's identity calls
+        `tandemllm`: TandemApp's release, proxy/_version). The fleet version and the Add Spark
+        checks compare this; `version` stays the engine's release."""
+        return self.version_of() or None
+
     # ------------------------------------------------------------------ figures
     def sample(self, now: float, watched: bool = True) -> dict:
         """{"node": the hardware figures now, "backends": {id: [(t, {tps, req, ttft})]}}; the
@@ -1076,6 +1082,9 @@ class Unreachable:
 
     def version(self) -> str:
         return ""
+
+    def agent_version(self, fresh: bool = False) -> str | None:
+        return None
 
     def inventory(self) -> dict:
         return {k: None for k in ("serial", "os", "kernel", "driver", "cuda", "cx7", "disk",

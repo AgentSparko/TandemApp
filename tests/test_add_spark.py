@@ -1245,5 +1245,27 @@ def test_known_hosts_hashed_case_and_port22_negation(tmp_path):
     assert b"AAAA_WILD" in sshtunnel.known_hosts_for_route(str(kh), {"host": "10.0.0.6", "port": 22})
 
 
+
+def test_fleet_version_is_the_tandemnode_release():
+    """TandemApp is released apart from TandemEngine (0.21.0 runs the 0.26.0 engine, its
+    engine-api pin): the fleet's version, which the Add Spark checks compare with a box's
+    TandemNode and with this controller's wheel, is the TandemNode release (a node's agent
+    version), not the engine's `version`."""
+    class Src:
+        def version(self):
+            return "0.26.0+nemochonk"           # the engine's release (the node's `version`)
+
+        def agent_version(self, fresh=False):
+            return "0.21.0+local"               # the TandemNode release
+
+    class Fleet:
+        def sources(self):
+            return [({}, Src())]
+
+    w = object.__new__(addspark.Wizard)
+    w.fleet = Fleet()
+    assert w.fleet_version() == "0.21.0"        # the local build label drops
+
+
 if __name__ == "__main__":
     run(globals())

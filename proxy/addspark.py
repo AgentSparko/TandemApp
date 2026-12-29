@@ -113,12 +113,14 @@ class Wizard:
 
     # ------------------------------------------------------------------ the fleet's version
     def fleet_version(self) -> str:
-        """The release every node runs (the most common one, without a local build label), else
-        this controller's."""
+        """The TandemNode release every node runs (the most common agent version, without a local
+        build label), else this controller's. TandemApp is released apart from TandemEngine: the
+        engine's own release is the ref Install passes to install.sh (Package.engine_ref), never
+        this."""
         seen: dict[str, int] = {}
         for row, src in self.fleet.sources():
             try:
-                v = src.version()
+                v = src.agent_version()          # the TandemNode release, not the engine's `version`
             except Exception:                                        # noqa: BLE001
                 v = None
             if v:
