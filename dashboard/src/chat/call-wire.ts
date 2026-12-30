@@ -57,7 +57,12 @@ export interface CallAvailableTool {
 
 export type Voice = { id: string; name?: string; language?: string; builtin?: boolean;
   has_spk_emb?: boolean; has_ref_audio?: boolean; has_prompt_mel?: boolean };
-export interface CallStartOptions {
+interface DelegationOptions {
+  background_model?: string | null;
+  delegation_enabled?: boolean;
+  progress_mode?: 'quiet' | 'important' | 'conversational';
+}
+export interface CallStartOptions extends DelegationOptions {
   preferred_mic_id?: string | null;
   preferred_speaker_id?: string | null;
   approximate?: boolean;
@@ -105,7 +110,7 @@ export interface CallWaiting {
   availability: CallAvailability;
 }
 
-export interface CallSessionView {
+export interface CallSessionView extends DelegationOptions {
   preferred_mic_id?: string | null;
   preferred_speaker_id?: string | null;
   approximate?: boolean;
@@ -148,7 +153,23 @@ export interface CallCancelView {
 
 // ---- WebSocket JSON messages ------------------------------------------------------------------
 
+export interface CallTask {
+  task_id: string;
+  title: string;
+  model: string;
+  status: string;
+  step: number;
+  elapsed_s: number;
+  summary: string;
+  finished: boolean;
+  permission?: { id: string; summary: string } | null;
+  artifact?: string;
+  diff?: string;
+}
+
 export type CallClientMsg =
+  | { type: 'task.cancel'; task_id: string }
+  | { type: 'call.playback'; active: boolean }
   | ({ type: 'location.reply'; id?: string } & LocationResult)
   | { type: 'input.commit'; commit_id?: string; interrupt?: boolean; text?: string; include_video?: boolean; thinking?: boolean; tools?: boolean }
   | { type: 'turn.cancel'; origin?: 'barge_in' | 'new_turn' }
@@ -203,6 +224,9 @@ export interface CallServerTelemetry {
 }
 
 export type CallServerMsg =
+  | { type: 'call.tasks'; tasks: CallTask[] }
+  | { type: 'task.update' | 'task.done'; task: CallTask }
+  | { type: 'turn.transcript'; user_message_id: string; text: string; speech_ts: number; transcribed_at: number }
   | { type: 'location.request'; id: string; mode: LocationMode }
   | {
       type: 'session.ready';

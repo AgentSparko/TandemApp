@@ -153,7 +153,7 @@ export interface ChatBackend {
   wakeCallNode?(nodeId: string): Promise<unknown>;
   getCall(id: string, callId: string): Promise<CallSessionView>;
   cancelCall(id: string, callId: string): Promise<CallCancelView>;
-  endCall(id: string, callId: string): Promise<CallSessionView | void>;
+  endCall(id: string, callId: string, keepTasks?: boolean): Promise<CallSessionView | void>;
   callWsUrl(wsPath: string): string;
   /** Optional in-browser socket override used by MockChatBackend. */
   openCallSocket?(id: string, callId: string, wsPath: string): CallSocket;

@@ -26,6 +26,8 @@ from chatd import engine as engine_mod
 from chatd import render
 from chatd import tools as tools_mod
 from chatd.agent import ToolCtx
+from chatd.call_memory import CallMemory
+from chatd.call_tasks import CallTasks, Progress
 from chatd.call_speech import (
     ClauseChunker,
     _spoken_units,
@@ -697,6 +699,8 @@ class CallSession:
         self.mode = mode if mode in ("video", "audio") else "video"
         self.voice = (voice or "").strip() or None
         self.preferences = {}
+        self.jobs = {}
+        self.progress = Progress()
         self._fix = None
         self._fix_until = 0
         self._location_epoch = 0
@@ -776,10 +780,15 @@ class CallSession:
             t.start()
 
     # ------------------------------------------------------------------ metadata / views
+    def _voice_tools(self, settings, info):
+        delegate = self.preferences.get("delegation_enabled") and self.preferences.get("background_model")
+        return self.svc.tools_for(dict(settings, _call=True, _delegate=bool(delegate)),
+                                  info, self.conversation_id)
+
     def available_tools(self) -> list[dict]:
         settings = self.svc.settings_of(self.conversation_id)
         info = self._model_info()
-        tools = self.svc.tools_for(dict(settings, _call=True), info, self.conversation_id)
+        tools = self._voice_tools(settings, info)
         return [
             {
                 "name": t.name,
@@ -903,6 +912,8 @@ class CallSession:
 
             self._ensure_tts_worker()
             self._send_json(self._session_ready_payload())
+            if self.preferences.get("delegation_enabled"):
+                self._send_json({"type": "call.tasks", "tasks": self.manager.tasks.status(self, full=True)})
             self._emit_state("listening", self.epoch)
 
             while not self.ended and not ws.closed:
@@ -935,6 +946,9 @@ class CallSession:
             if kind == BIN_MIC_AUDIO:
                 pcm = payload["pcm"]
                 if pcm:
+                    self.progress.last_input = time.monotonic()
+                    if getattr(self._inflight_turns.get(self.epoch), "notification", False):
+                        self.cancel_turn(origin="barge_in")
                     self._mic_buf.extend(pcm)
                     if len(self._mic_buf) > MAX_TURN_AUDIO_BYTES:
                         excess = (len(self._mic_buf) - MAX_TURN_AUDIO_BYTES + 1) & ~1
@@ -966,6 +980,13 @@ class CallSession:
         mtype = obj.get("type")
         if mtype == "ping":
             self._send_json({"type": "pong", "t": obj.get("t")})
+        elif mtype == "task.cancel":
+            try:
+                self.manager.tasks.cancel(self, str(obj.get("task_id") or ""))
+            except ToolError:
+                pass  # stale card
+        elif mtype == "call.playback":
+            self.progress.playing = obj.get("active") is True
         elif mtype == "turn.cancel":
             origin = obj.get("origin")
             self.cancel_turn(origin=origin if origin in ("barge_in", "new_turn") else "user_interrupt")
@@ -1137,6 +1158,12 @@ class CallSession:
         if wait is not None:
             wait["decision"] = decision
             wait["event"].set()
+        elif self.jobs:
+            from chatd.service import ApiError
+            try:
+                self.manager.tasks.reply(self, cid, decision)
+            except ApiError:
+                pass  # answered in the chat or on another device
 
     # ------------------------------------------------------------------ barge-in cancellation
     def cancel_turn(self, *, emit_listening: bool = True, origin: str = "user_interrupt") -> int:
@@ -1154,6 +1181,8 @@ class CallSession:
                 t.cancel_event.set()
                 t.tts_aborted = True
                 t.tts_done_event.set()
+                if getattr(t, "notification", False):
+                    self._inflight_turns.pop(t.epoch, None)
             perms = list(self._pending_perms.values())
             self._drain_tts_queue_locked()
 
@@ -1177,6 +1206,9 @@ class CallSession:
         Returns the session's current epoch after any bump."""
         with self.lock:
             old_epoch = turn.wire_epoch
+            if getattr(turn, "notification", False):
+                self._inflight_turns.pop(turn.epoch, None)
+                self._emit_state("listening", old_epoch)
             turn.tts_aborted = True
             if bump_epoch and self._turn_is_current_locked(turn):
                 self.epoch += 1
@@ -1217,7 +1249,7 @@ class CallSession:
         for item in keep:
             self._tts_queue.put(item)
 
-    def end(self, *, reason: str = "ended", expected_ws: CallWs | None = None) -> dict:
+    def end(self, *, reason: str = "ended", expected_ws: CallWs | None = None, keep_tasks=False) -> dict:
         """Terminate this call session cleanly, aborting in-flight I/O and stopping workers."""
         with self.lock:
             if expected_ws is not None and self._active_ws is not expected_ws:
@@ -1228,6 +1260,10 @@ class CallSession:
                 skip = False
                 self.ended = True
                 self._clear_location()
+                # Kept workers may outlive this session. Release uncommitted media now.
+                self._mic_buf.clear()
+                self._video_ring.clear()
+                self._recent_turn_frames.clear()
                 self.status = "ended"
                 self.state = "ended"
                 self.ended_ms = now_ms()
@@ -1248,6 +1284,7 @@ class CallSession:
                 }
         if skip:
             return self.view()
+        self.manager.tasks.close(self, keep_tasks)
         self.cancel_turn(emit_listening=False, origin=reason if reason in (
             "replaced", "conversation_deleted", "shutdown") else "client_close")
         if has_tts_worker:
@@ -1282,6 +1319,7 @@ class CallSession:
     # ------------------------------------------------------------------ turn initiation
     def _commit_input(self, obj: dict) -> None:
         commit_received = time.monotonic()
+        self.progress.last_input = commit_received
         commit_id = obj.get("commit_id") if isinstance(obj.get("commit_id"), str) else None
         correlation = {"commit_id": commit_id} if commit_id is not None else {}
         text = obj["text"].strip() if isinstance(obj.get("text"), str) else ""
@@ -1635,6 +1673,7 @@ class CallSession:
     def _run_turn_inner(self, turn: _TurnContext) -> None:
         conv = self.svc.conv(self.conversation_id)
         has_audio = bool(turn.pcm)
+        audio_allowed = self.modalities.get("audio_in") is not False and self.model_meta.get("audio_in") is not False
         frames_attached = len(turn.frames)
 
         # 1. Persist user message + placeholder assistant message cleanly
@@ -1674,7 +1713,7 @@ class CallSession:
             settings = self.svc.settings_of(self.conversation_id)
             model_info = self._model_info()
             active_tools = (
-                self.svc.tools_for(dict(settings, _call=True), model_info, self.conversation_id)
+                self._voice_tools(settings, model_info)
                 if turn.tools_enabled
                 else []
             )
@@ -2201,6 +2240,8 @@ class CallSession:
         self._send_json(turn_done_ev)
         if still_current and not interrupted and cur_epoch == turn.wire_epoch:
             self._emit_state("error" if error_message else "listening", cur_epoch, detail=error_message)
+        if turn_status == "completed" and turn.pcm and not turn.text and audio_allowed:
+            self.manager.memory.enqueue(self, turn)
 
     # ------------------------------------------------------------------ request builders
     def _build_messages(
@@ -2523,6 +2564,7 @@ class CallSession:
         started_iso = iso(now_ms())
         part_stub = {"id": tc["id"], "name": tool.name, "input": tc["arguments"]}
         run_shim = _CallToolRun(conv, turn.id, turn.cancel_event)
+        run_shim.session = self
         run_shim.client_location = lambda: self._location(turn)
         ctx = _CallToolCtx(self.svc, run_shim, part_stub)
         try:
@@ -2593,6 +2635,20 @@ class CallSession:
         }
 
     # ------------------------------------------------------------------ concurrent TTS worker
+    def _speak_task(self, line):
+        # A cancellable TTS clause without a model request or a synthetic chat turn.
+        self.epoch += 1
+        turn = _TurnContext(epoch=self.epoch, commit_id=None, model=self.model,
+                            tts_model=self.tts_model, voice=self.voice, tts_available=self.tts_available,
+                            thinking=False, tools_enabled=False, text="", pcm=b"", frames=[],
+                            include_video=False)
+        turn.notification = True
+        turn.speech_backend = self.model_meta.get("speech_backend", (self.node, turn.tts_model))
+        turn.stream_pcm = self.model_meta.get("speech_streaming") is not False
+        self._inflight_turns[self.epoch] = turn
+        self._enqueue_tts(turn, line)
+        self._tts_queue.put((self.epoch, "done", (turn, turn.tts_done_event)))
+
     def _enqueue_tts(self, turn: _TurnContext, clause: str) -> None:
         if clause and turn.telemetry["first_clause_ready_ms"] is None:
             turn.mark("first_clause_ready_ms")
@@ -2646,6 +2702,10 @@ class CallSession:
                         "ttfa_ms": done_turn.ttfa_ms,
                         "rtf": done_turn.tts_rtf,
                     })
+                if getattr(done_turn, "notification", False):
+                    with self.lock:
+                        self._inflight_turns.pop(epoch, None)
+                    self._emit_state("listening", epoch)
                 done_ev.set()
                 continue
             if kind != "clause":
@@ -2839,6 +2899,8 @@ class CallManager:
         self.svc = svc
         self.lock = threading.RLock()
         self._lock = self.lock
+        self.tasks = CallTasks(svc)
+        self.memory = CallMemory(svc)
         self.by_id: dict[str, CallSession] = {}
         self.by_conv: dict[str, CallSession] = {}
 
@@ -2931,7 +2993,13 @@ class CallManager:
 
         from chatd.service import OMNI_MODES
         preferences = {k: body.get(k, defaults[k]) for k in (
-            *OMNI_MODES, "preferred_mic_id", "preferred_speaker_id", "approximate")}
+            *OMNI_MODES, "preferred_mic_id", "preferred_speaker_id", "approximate",
+            "background_model", "delegation_enabled")}
+        background = preferences["background_model"]
+        if not isinstance(preferences["delegation_enabled"], bool) or (
+                background is not None and (not isinstance(background, str) or
+                                            not background.isprintable() or len(background) > 512)):
+            raise ApiError(400, "bad_request", "Invalid delegation settings")
         for key, choices in OMNI_MODES.items():
             if preferences[key] not in choices:
                 raise ApiError(400, "bad_request", f"Invalid {key}")
@@ -3034,14 +3102,14 @@ class CallManager:
             "turns": [_turn_row_view(r) for r in turns],
         }
 
-    def end(self, cid: str, call_id: str) -> dict:
+    def end(self, cid: str, call_id: str, *, keep_tasks=False) -> dict:
         from chatd.service import ApiError
 
         self.svc.conv(cid)
         with self.lock:
             sess = self.by_id.get(call_id)
         if sess is not None and sess.conversation_id == cid:
-            return sess.end(reason="ended")
+            return sess.end(reason="ended", keep_tasks=keep_tasks)
         row = self.svc.store.one(
             "SELECT * FROM call_sessions WHERE id = ? AND conversation_id = ?",
             (call_id, cid),
@@ -3092,6 +3160,7 @@ class CallManager:
             sess = self.by_conv.get(cid)
         if sess is not None and not sess.ended:
             sess.end(reason=reason)
+        self.tasks.stop(cid)
 
     def shutdown(self) -> None:
         with self.lock:
@@ -3101,6 +3170,7 @@ class CallManager:
                 sess.end(reason="shutdown")
             except Exception:                                       # noqa: BLE001
                 pass
+        self.tasks.stop()
 
 
 def _turn_row_view(r) -> dict:

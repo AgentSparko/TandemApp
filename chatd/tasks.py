@@ -686,19 +686,22 @@ class TasksMixin:
         return cur
 
     def _new_task(self, parent, part: dict, title: str, brief: str, expect: str,
-                  settings: dict) -> dict:
+                  settings: dict, *, task_id: str | None = None) -> dict:
         from chatd.service import EMPTY_UI
         conv = parent.conv
         root = conv.id
         with conv.lock:
             n = 1 + int(self.store.one("SELECT MAX(n) FROM tasks WHERE conversation_id = ?",
                                        (root,))[0] or 0)
-            tid, tcid, t = ulid(), ulid(), now_ms()
+            tid, tcid, t = task_id or ulid(), ulid(), now_ms()
             steps = int(settings.get("task_max_steps") or 40)
             self.store.run("INSERT INTO conversations (id, title, title_auto, created, updated, "
                            "model, settings, ui, kind, parent_id) VALUES (?, ?, 0, ?, ?, ?, '{}', "
                            "?, 'task', ?)", (tcid, f"Task {n}: {title}"[:200], t, t,
                                              settings.get("model"), dumps(EMPTY_UI), root))
+            if task_id:  # Call workers keep their selected model through every step.
+                self.store.run("UPDATE conversations SET settings=? WHERE id=?",
+                               (dumps({"call_worker": True}), tcid))
             self.store.run("INSERT INTO tasks (id, conversation_id, run_id, call_id, n, title, "
                            "brief, expect, task_conversation_id, status, max_steps, started) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",

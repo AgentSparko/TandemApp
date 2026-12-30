@@ -325,8 +325,10 @@ export class RemoteChatBackend implements ChatBackend {
   cancelCall(id: string, callId: string) {
     return post<CallCancelView>(`/conversations/${enc(id)}/calls/${enc(callId)}/cancel`, {});
   }
-  endCall(id: string, callId: string) {
-    return call<CallSessionView>(`/conversations/${enc(id)}/calls/${enc(callId)}`, { method: 'DELETE' });
+  endCall(id: string, callId: string, keepTasks = false) {
+    return call<CallSessionView>(`/conversations/${enc(id)}/calls/${enc(callId)}`, {
+      method: 'DELETE', ...(keepTasks ? { body: JSON.stringify({ keep_tasks: true }) } : {}),
+    });
   }
   callWsUrl(wsPath: string): string {
     if (/^wss?:\/\//i.test(wsPath)) return wsPath;

@@ -538,7 +538,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, self.svc.calls.get(cid, call_id))
 
     def r_end_call(self, cid, call_id):
-        self._json(200, self.svc.calls.end(cid, call_id))
+        keep = self._body().get("keep_tasks", False)
+        if not isinstance(keep, bool):
+            raise ApiError(400, "bad_request", "Invalid keep_tasks")
+        self._json(200, self.svc.calls.end(cid, call_id, keep_tasks=keep))
 
     def r_cancel_call(self, cid, call_id):
         self._json(200, self.svc.calls.cancel(cid, call_id))

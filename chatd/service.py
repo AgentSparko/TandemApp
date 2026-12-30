@@ -66,9 +66,10 @@ OMNI_DEFAULTS = {
     "interruption_mode": "speaker_safe", "thinking_default": True, "tools_default": True,
     "camera_default": True, "location_mode": "off", "preferred_mic_id": None,
     "preferred_speaker_id": None, "background_model": None, "approximate": False,
-    "share_chat_location": False,
+    "share_chat_location": False, "delegation_enabled": False, "progress_mode": "important",
 }
-OMNI_MODES = {"input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),
+OMNI_MODES = {"progress_mode": ("quiet", "important", "conversational"),
+              "input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),
               "location_mode": ("off", "ask", "call")}
 
 DEFAULT_SETTINGS = {
@@ -386,10 +387,14 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         return s
 
     def settings_of(self, cid: str) -> dict:
-        """A conversation's settings with the defaults; a task conversation has none of its own:
-        its chat's (the model, the permission mode, the tools, the sandbox network)."""
-        row = self._row(self.root_cid(cid))
-        return self._load_settings(row["settings"])
+        """Workers inherit chat settings. A call worker pins only its selected model."""
+        root = self.root_cid(cid)
+        settings = self._load_settings(self._row(root)["settings"])
+        if cid != root:
+            worker = self._row(cid)
+            if json.loads(worker["settings"]).get("call_worker"):
+                settings.update(model=worker["model"], _call_worker=True)
+        return settings
 
     def _network_mode(self, cid: str) -> str:
         r = self.store.one("SELECT settings FROM conversations WHERE id = ?", (self.root_cid(cid),))
@@ -812,7 +817,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         with self.store.tx() as db:
             for c in [cid, *kids]:                  # its task conversations go with it (VIS-E15)
                 for table in ("events", "messages", "runs", "queue", "todos", "compactions",
-                              "sandboxes", "terminals", "tasks", "call_turns", "call_sessions"):
+                              "sandboxes", "terminals", "tasks", "call_memory_events",
+                              "call_turns", "call_sessions"):
                     db.execute(f"DELETE FROM {table} WHERE conversation_id = ?", (c,))
                 db.execute("DELETE FROM permission_rules WHERE conversation_id = ?", (c,))
                 db.execute("DELETE FROM conversations WHERE id = ?", (c,))
@@ -1046,7 +1052,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
 
     def _start_run(self, conv: Conv, user_mid: str, viewer: str | None, *,
                    continue_mid: str | None = None, parent: Run | None = None,
-                   task: dict | None = None, shared=None) -> Run:
+                   task: dict | None = None, shared=None, before_start=None) -> Run:
         """Under the conversation's lock: the assistant message, the run row, `run.started`,
         `message.created`, then the thread. `parent` and `task`: a worker's run on its task
         conversation (chatd/tasks.py), at most the task's model calls, Continue included."""
@@ -1122,6 +1128,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         self.summary_changed(conv, status="running", now=run.now)
         self.log(f"[run] {run.id} started conv={conv.id}")
         self.live.ensure()
+        if before_start:
+            before_start(run)
         run.start()
         return run
 

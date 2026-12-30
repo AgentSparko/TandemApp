@@ -4874,6 +4874,28 @@ tandem-call-stage.cs-host.is-minimized {
   flex-direction: column;
   gap: 10px;
 }
+.cs-task-pill {
+  align-self: start;
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-transform: none;
+}
+.cs-task {
+  flex: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cs-sheet.cs-task-end {
+  padding: 12px;
+}
+.cs-task .cs-turn-meta, .cs-task-end .cs-perm-actions {
+  flex-wrap: wrap;
+}
+.cs-task .cs-turn-pre {
+  max-height: 40dvh;
+}
 .cs-drawer-empty {
   margin: 6px 0;
 }

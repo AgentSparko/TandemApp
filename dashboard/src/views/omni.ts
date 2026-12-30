@@ -9,6 +9,8 @@ interface Settings {
   default_model: string;
   default_voice: string;
   background_model: string | null;
+  delegation_enabled: boolean;
+  progress_mode: 'quiet' | 'important' | 'conversational';
   preferred_mic_id: string | null;
   preferred_speaker_id: string | null;
   location_mode: LocationMode;
@@ -218,7 +220,9 @@ export class Omni extends LightElement {
         </h3>
         <div class="grid-2">
           ${select('default_model', 'Conversation model', [['', 'Automatic'], ...options(c?.omni_models ?? [])])}
-          ${select('background_model', 'Background model (future tasks)', [['', 'None'], ...options(c?.models ?? [])])}
+          ${select('background_model', 'Background model', [['', 'None'], ...options(c?.models ?? [])])}
+          ${toggle('delegation_enabled', 'Talk While It Works (async delegation)')}
+          ${select('progress_mode', 'Progress updates', [['quiet', 'Quiet'], ['important', 'Important'], ['conversational', 'Conversational']])}
         </div>
         ${c ? html`<p class="panel-foot">${c.model} · Speech via ${c.speech_model} on ${c.speech_backend}</p>` : nothing}
       </section>

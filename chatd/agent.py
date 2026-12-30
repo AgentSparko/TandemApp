@@ -246,6 +246,9 @@ class AgentMixin:
                 self.close_thinking(run)
             run.open_kind, run.open_index = None, None
             tool = self.tool(name)
+            # Concurrent voice workers can receive identical model-generated tool IDs.
+            if getattr(run, "call_worker", False):
+                call_id = f"call_{ulid()}"
             part = {"type": "tool_call", "id": call_id, "name": name,
                     "source": tool.source if tool else {"kind": "builtin"},
                     "risk": tool.risk if tool else None, "input": "", "output": None,
@@ -370,8 +373,8 @@ class AgentMixin:
         """The chat's tools, in the fixed order: built-ins, MCP servers by name, then imported
         Open WebUI toolkits by name (they need the sandbox). `listing` False: an MCP server whose
         tools were never listed is not started for it (the cache peek's body). A task
-        conversation's: the worker's (tools.py WORKER_TOOLS of the chat's enabled ones, nothing
-        else). `agents`: the main agent of a run in Agents mode (VIS-E15), with `task`."""
+        conversation's: the worker's enabled tools, plus configured MCP for voice workers.
+        `agents`: the main agent of a run in Agents mode (VIS-E15), with `task`."""
         if not info.get("tools", True):
             return []
         prefs = self._prefs()
@@ -380,10 +383,17 @@ class AgentMixin:
         if (settings.get("_call") or "web_search" in enabled) and "get_client_location" not in (
                 settings.get("tools_off") or ()):
             enabled.add("get_client_location")
+        if settings.get("_delegate"):
+            light = ("get_client_location", "read_file", "glob", "grep")
+            return [*tools_mod.CALL_TASK_TOOLS, tools_mod.BY_NAME["retrieve_memory"],
+                    *(tools_mod.BY_NAME[name] for name in light if name in enabled and
+                      (prefs.get(name) or {}).get("enabled") != 0)]
         if cid and (settings.get("plan_mode") or agents or self.todos(cid)):
             enabled.add("todo_write")
         out = [t for t in self.available_builtins() if t.name in enabled and
                (prefs.get(t.name) is None or prefs[t.name]["enabled"] in (None, 1))]
+        if settings.get("_call"):
+            out.append(tools_mod.BY_NAME["retrieve_memory"])
         if any(t.needs == "web_search" for t in out) and \
                 self.web_search_settings(settings)["provider"] == "off":
             # SRV-469: no provider for this chat, no search tool in its request
@@ -393,7 +403,10 @@ class AgentMixin:
                 self.vision_helper_for(settings, info, require_loaded=False) is None):
             out = [t for t in out if t.needs != "vision_helper"]
         if cid and self.root_cid(cid) != cid:
-            return [t for t in out if t.name in tools_mod.WORKER_TOOLS]
+            workers = [t for t in out if t.name in tools_mod.WORKER_TOOLS]
+            if settings.get("_call_worker"):
+                workers += self.mcp.tools_for(settings, self.root_cid(cid) if listing else None)
+            return workers
         # SRV-363: plan mode runs the read tools and the todo list only; since SRV-663 the request
         # keeps every tool (the run refuses the others, `PLAN_REFUSAL`): a tool list that changed
         # with the mode changed the prompt's head, and the turn into plan mode and the turn out
@@ -515,6 +528,8 @@ class AgentMixin:
         w = run.waiting.get(call_id) if run is not None else None
         if w is None and run is not None and run.child is not None:
             w = run.child.waiting.get(call_id)          # a worker's prompt, shown in its chat
+        if w is None:
+            w = self.calls.tasks.permission(cid, call_id)
         if w is None or w["answer"] is not None:
             raise ApiError(409, "already_answered", "this prompt is not open (answered on another "
                                                     "device, or the run ended)")
@@ -567,6 +582,8 @@ class AgentMixin:
             part["status"] = "asking"
             part["permission"] = {"summary": words, "suggested_rule": rule}
             run.waiting[part["id"]] = w
+            if run.cancel.is_set():
+                w["event"].set()
             self.emit(conv, {"type": "tool.asking", "message_id": run.message_id,
                              "call_id": part["id"], "summary": words, "risk": tool.risk,
                              "suggested_rule": rule}, run_id=run.id)

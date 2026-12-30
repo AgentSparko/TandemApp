@@ -118,6 +118,28 @@ _B = {"type": "boolean"}
 
 
 # ---------------------------------------------------------------------- executors
+def _memory(ctx, args):
+    return Result(json.dumps(ctx.svc.calls.memory.retrieve(ctx.cid, **args), ensure_ascii=False))
+
+
+def _call_task(action):
+    def execute(ctx, args):
+        value = getattr(ctx.svc.calls.tasks, action)(ctx.run.session, **args)
+        return Result(json.dumps(value, ensure_ascii=False))
+    return execute
+
+
+CALL_TASK_TOOLS = [
+    Tool("delegate_task", "Start coding, research or tool work asynchronously, or steer a running task by ID.",
+         _obj({"message": _S, "task_id": _S, "title": _S}, ["message"]),
+         risk="task", executor=_call_task("delegate")),
+    Tool("get_task_status", "Check background work, results and pending approvals.",
+         _obj({"task_id": _S}, []), executor=_call_task("status")),
+    Tool("cancel_task", "Stop only the selected background task.",
+         _obj({"task_id": _S}, ["task_id"]), risk="task", executor=_call_task("cancel")),
+]
+
+
 def _client_location(ctx, args):
     from chatd import location
     provider = getattr(getattr(ctx, "run", None), "client_location", None)
@@ -878,6 +900,8 @@ BUILTINS = [
          "focused question about what to examine, read, or describe in the image.",
          _obj({"path": _S, "question": _S}, ["path", "question"]),
          risk="network", default="ask", needs="vision_helper", executor=_inspect_image),
+    Tool("retrieve_memory", "Find past spoken conversation by keyword, with original excerpts and times.",
+         _obj({"query": _S, "limit": _I}, ["query"]), executor=_memory),
     Tool("get_client_location", "Use the device area for nearby searches. Never echo coordinates.",
          {"type": "object", "properties": {}, "additionalProperties": False},
          risk="read", default="allow", executor=_client_location),
@@ -887,7 +911,7 @@ BUILTINS = [
 ]
 BY_NAME = {t.name: t for t in BUILTINS}
 #: the tools a mode adds, not the chat's picker (capabilities, GET /tools)
-MODE_TOOLS = ("task",)
+MODE_TOOLS = ("task", "retrieve_memory")
 #: a worker's tools (VIS-E15), in BUILTINS order: every file and command tool; no task (depth 1),
 #: no todo_write (the main agent keeps the list), no MCP in phase 1
 WORKER_TOOLS = ("bash", "read_file", "write_file", "edit_file", "glob", "grep", "web_search",

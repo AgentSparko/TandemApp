@@ -3,9 +3,11 @@
 // VAD + Push-to-Talk, 24 kHz WebAudio playback, quick text nudge, and collapsible transcript drawer.
 
 import { html, nothing, svg, type TemplateResult } from 'lit';
+import { repeat } from 'lit/directives/repeat.js';
 import { customElement, property, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
+import type { CallTask } from './call-wire';
 import type { CallAudioRuntime } from './call-audio-runtime';
 import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
@@ -215,9 +217,12 @@ export class TandemCallStage extends LightElement {
     this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
   }
 
-  private async handleEnd(): Promise<void> {
+  private async handleEnd(keep?: boolean): Promise<void> {
     const ctrl = this.controller;
-    await ctrl?.end();
+    const dialog = this.querySelector<HTMLDialogElement>('.cs-task-end');
+    if (dialog && keep === undefined) return dialog.showModal();
+    dialog?.close();
+    await ctrl?.end(keep);
     if (ctrl === this.controller) this.fire('call-closed');
   }
 
@@ -274,6 +279,18 @@ export class TandemCallStage extends LightElement {
     return this.renderFullStage(snap);
   }
 
+  private renderEndOptions(s: CallSnapshot) {
+    if (s.phase === 'ended' || !s.tasks.some(t => !t.finished)) return nothing;
+    return html`<dialog class="cs-sheet cs-task-end" aria-label="End call">
+      <p>Keep background tasks running after this call?</p>
+      <div class="cs-perm-actions">
+        <button class="btn btn-primary" @click=${() => this.handleEnd(true)}>Keep tasks</button>
+        <button class="btn" @click=${() => this.handleEnd(false)}>Stop tasks</button>
+        <button class="btn btn-ghost" @click=${() => this.querySelector<HTMLDialogElement>('.cs-task-end')?.close()}>Stay</button>
+      </div>
+    </dialog>`;
+  }
+
   private renderAudioRecovery(s: CallSnapshot) {
     const blocked = audioBlocked(s);
     if ((!blocked && !s.micNotice) || s.phase === 'ended' || s.phase === 'error') return nothing;
@@ -304,6 +321,7 @@ export class TandemCallStage extends LightElement {
       ${busy ? html`<button type="button" class="btn btn-sm cs-btn-interrupt" title="Interrupt" @click=${() => this.controller?.interrupt()}>${I.interrupt()} <span>Interrupt</span></button>` : nothing}
       <button type="button" class="btn btn-sm" title="Expand live call" @click=${() => this.fire('call-minimize', { minimized: false })}>${I.expand()} <span>Expand</span></button>
       <button type="button" class="btn btn-sm cs-btn-end" title="End call" @click=${() => void this.handleEnd()}>${I.end()} <span>End</span></button>
+      ${this.renderEndOptions(s)}
     </div>`;
   }
 
@@ -330,6 +348,8 @@ export class TandemCallStage extends LightElement {
     const barTone = s.assistantAudioActive || s.phase === 'speaking' ? 'out' : s.micSpeaking || s.pttActive ? 'in' : 'idle';
 
     const perm = s.pendingPermission;
+    const active = s.tasks.filter(t => !t.finished);
+    const current = active.find(t => t.permission) ?? active[0];
     const minimize = () => {
       if (s.pttActive) ctrl.endPtt();
       this.moreOpen = this.drawerOpen = false;
@@ -444,6 +464,10 @@ export class TandemCallStage extends LightElement {
                     <span>${s.error}</span>
                   </div>`
                 : nothing}
+              ${current ? html`<button class="btn btn-sm cs-task-pill" @click=${() => this.drawerOpen = true}>
+                ${current.permission ? 'Approval needed' : active.length === 1 ? current.status : active.length + ' tasks'}
+                · ${current.title} · ${current.elapsed_s}s
+              </button>` : nothing}
               ${this.renderAudioRecovery(s)}
               ${waiting ? html`<div class="cs-acoustic cs-preparing" role="status">
                   <strong>Preparing your video call</strong>
@@ -597,6 +621,7 @@ export class TandemCallStage extends LightElement {
           </details>
         </div>
       </dialog>` : nothing}
+      ${this.renderEndOptions(s)}
     </section>`;
   }
 
@@ -635,6 +660,26 @@ export class TandemCallStage extends LightElement {
     </div>`;
   }
 
+  private renderTask(t: CallTask) {
+    const perm = t.permission;
+    return html`<article class="cs-turn cs-task">
+      <strong>${t.title}</strong>
+      <div class="cs-turn-meta">${t.status} · ${t.elapsed_s}s · Step ${t.step}
+        ${!t.finished ? html`<button class="btn btn-sm" @click=${() => this.controller?.cancelTask(t.task_id)}>Cancel</button>` : nothing}
+      </div>
+      ${perm ? html`<div role="alert">${perm.summary}</div>
+        <div class="cs-perm-actions">
+          <button class="btn btn-primary btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'allow')}>Allow once</button>
+          <button class="btn btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'deny')}>Deny</button>
+        </div>` : t.summary}
+      ${t.artifact || t.diff ? html`<details class="cs-turn-det">
+        <summary>Expand report and diff</summary>
+        <div class="cs-turn-pre">${t.artifact}
+${t.diff}</div>
+      </details>` : nothing}
+    </article>`;
+  }
+
   private renderTranscriptDrawer(s: CallSnapshot): TemplateResult {
     return html`<aside class="cs-drawer" aria-label="Live call transcript">
       <header class="cs-drawer-head">
@@ -643,9 +688,11 @@ export class TandemCallStage extends LightElement {
         <button type="button" class="btn btn-ghost btn-icon" aria-label="Close transcript" @click=${() => (this.drawerOpen = false)}>${I.x()}</button>
       </header>
       <div class="cs-drawer-body">
+        ${repeat([...s.tasks].reverse().sort((a, b) => Number(a.finished) - Number(b.finished)
+          || Number(!!b.permission) - Number(!!a.permission)), t => t.task_id, t => this.renderTask(t))}
         ${s.turnBusy && s.liveThinking ? html`<div class="cs-turn">Thinking<div class="cs-turn-pre">${s.liveThinking}</div></div>` : nothing}
         ${s.turnBusy ? s.liveTools.map(t => this.renderToolChip(t)) : nothing}
-        ${s.transcript.length === 0
+        ${!s.tasks.length && s.transcript.length === 0
           ? html`<p class="cs-drawer-empty muted small">Turns from this call appear here and sync automatically to the chat thread.</p>`
           : s.transcript.map((t) => this.renderTranscriptTurn(t))}
       </div>

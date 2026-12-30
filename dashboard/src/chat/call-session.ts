@@ -20,6 +20,7 @@ import {
   type CallAvailability,
   type CallWaiting,
   type CallClientMsg,
+  type CallTask,
   type CallLiveState,
   type CallServerMsg,
   type CallServerTelemetry,
@@ -88,6 +89,7 @@ export interface CallTelemetry {
 }
 
 export interface CallSnapshot {
+  tasks: CallTask[];
   voice: string;
   voices: (string | Voice)[];
   speechStreaming: boolean | null;
@@ -180,6 +182,7 @@ function emptyBars(): number[] {
 function initialSnapshot(): CallSnapshot {
   return {
     phase: 'idle',
+    tasks: [],
     voice: 'default', voices: [], speechStreaming: null,
     locationMode: 'off', locationStatus: '',
     availability: null,
@@ -390,6 +393,7 @@ export class CallSessionController {
         this.patch({ outputBars: bars });
       },
       onPlaybackChange: (playing) => {
+        if (this.snap.tasks.length) this.sendJson({ type: 'call.playback', active: playing });
         if (playing) this.resetCooldown();
         if (!playing && this.snap.assistantAudioActive) {
           this.lastOutputRms = 0;
@@ -847,12 +851,21 @@ export class CallSessionController {
     }
   }
 
-  async end(): Promise<void> {
+  cancelTask(task_id: string): void {
+    this.sendJson({ type: 'task.cancel', task_id });
+  }
+
+  async end(keepTasks = false): Promise<void> {
     this.ended = true;
     const cid = this.snap.conversationId;
     const callId = this.snap.callId;
 
-    // Always invoke idempotent media + socket teardown unconditionally (never gated on phase)
+    // Stop capture immediately. For keep, let DELETE detach the workers before WS close.
+    const held = keepTasks ? this.ws : null;
+    if (held) {
+      this.ws = null;
+      held.onmessage = held.onclose = held.onerror = held.onopen = null;
+    }
     this.disposeMediaAndSocket();
 
     this.patch({
@@ -864,11 +877,13 @@ export class CallSessionController {
     if (cid && callId && !this.endRestSent) {
       this.endRestSent = true;
       try {
-        await this.backend.endCall(cid, callId);
+        if (keepTasks) await this.backend.endCall(cid, callId, true);
+        else await this.backend.endCall(cid, callId);
       } catch {
         /* best effort teardown */
       }
     }
+    held?.close(1000);
   }
 
   // ---- Wire send helpers ----------------------------------------------------------------------
@@ -933,6 +948,23 @@ export class CallSessionController {
 
   private handleServerMessage(msg: CallServerMsg): void {
     switch (msg.type) {
+      case 'call.tasks':
+        this.patch({ tasks: msg.tasks });
+        return;
+      case 'task.update':
+      case 'task.done': {
+        const tasks = [...this.snap.tasks];
+        const i = tasks.findIndex(t => t.task_id === msg.task.task_id);
+        if (i < 0) tasks.push(msg.task);
+        else if (!tasks[i].finished) tasks[i] = msg.task;
+        const completed = tasks.filter(t => t.finished);
+        this.patch({ tasks: completed.length > 8 ? tasks.filter(t => t !== completed[0]) : tasks });
+        return;
+      }
+      case 'turn.transcript':
+        this.patch({ transcript: this.snap.transcript.map(t => t.id === msg.user_message_id
+          ? { ...t, text: msg.text, at: msg.speech_ts } : t) });
+        return;
       case 'location.request':
         void this.shareLocation(msg.id);
         return;
