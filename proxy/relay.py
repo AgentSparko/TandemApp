@@ -424,6 +424,8 @@ class Relay:
             try:
                 conn = pool.get(fresh=fresh)
                 rec.connect_ms += conn.connect_ms
+                if path == SPEECH:
+                    conn.downstream = getattr(handler, "connection", None)
                 if ours:
                     conn.busy = lambda: self.engine_holds(backend, rec.request_id)
                 conn.send("POST", upath, headers, up_body)
@@ -617,16 +619,22 @@ class Relay:
             handler.send_response(status)
             handler.send_header("Content-Type", ctype)
             for k, v in uh:
-                if adapter.passes(k):
+                if k.lower() in {"x-tandem-voice", "x-tandem-sample-rate",
+                                  "x-tandem-speech-stream"} or adapter.passes(k):
                     handler.send_header(k, v)
             handler.send_header("X-Tandem-Backend", backend["id"])
             if rec is not None and getattr(rec, "node_alias", None):
                 handler.send_header("X-Tandem-Node", rec.node_alias)
             if rec is not None and getattr(rec, "deployment", None):
                 handler.send_header("X-Tandem-Deployment", rec.deployment)
-            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("Cache-Control", "no-store")
             handler.send_header("X-Accel-Buffering", "no")
-            if fixed_len is not None:
+            # Reframe dechunked bytes. An aborted stream must remain distinguishable
+            # from a clean final chunk to the consumer.
+            chunked = conn.chunked and getattr(handler, "request_version", "") == "HTTP/1.1"
+            if chunked:
+                handler.send_header("Transfer-Encoding", "chunked")
+            elif fixed_len is not None:
                 handler.send_header("Content-Length", str(fixed_len))
             else:
                 handler.send_header("Connection", "close")
@@ -640,10 +648,15 @@ class Relay:
                 now = time.perf_counter()
                 if rec.t_first_frame is None:
                     rec.t_first_frame = now
+                if chunked:
+                    chunk = f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n"
                 handler.wfile.write(chunk)
                 handler.wfile.flush()
                 if rec.t_first_out is None:
                     rec.t_first_out = time.perf_counter()
+            if chunked:
+                handler.wfile.write(b"0\r\n\r\n")
+                handler.wfile.flush()
             pool.put(conn)
             rec.finish_reason = "stop"
         except http1.Aborted:

@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,6 +90,10 @@ class FakeAudioServer:
                         return
                     self.send_response(200)
                     self.send_header("Content-Type", parent.speech_ctype)
+                    if parent.speech_ctype.startswith("audio/pcm"):
+                        self.send_header("X-Tandem-Voice", "en_default")
+                        self.send_header("X-Tandem-Sample-Rate", "24000")
+                        self.send_header("X-Tandem-Speech-Stream", "1")
                     if parent.chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
@@ -176,8 +181,9 @@ def test_speech_binary_streaming_relay_and_chat_engine_route():
         "input_modalities": ["text", "image", "audio"],
         "output_modalities": ["text", "audio"],
         "tandem": {
-            "kind": "engine",
+            "kind": "engine", "default_voice": "en_default", "voices": ["en_default"],
             "capabilities": {
+                "speech_streaming": True, "speech_formats": ["wav", "pcm", "pcm_stream"],
                 "vision": True, "audio_in": True, "audio_out": True, "tts": True,
                 "thinking": False, "tools": True,
             },
@@ -197,6 +203,9 @@ def test_speech_binary_streaming_relay_and_chat_engine_route():
             m0 = next(m for m in mdoc["data"] if m["id"] == "omni-tts-7b")
             assert m0["input_modalities"] == ["text", "image", "audio"]
             assert m0["output_modalities"] == ["text", "audio"]
+            assert m0["tandem"]["capabilities"]["speech_streaming"] is True
+            assert m0["tandem"]["voices"] == ["en_default"]
+            assert m0["tandem"]["default_voice"] == "en_default"
             assert m0["tandem"]["capabilities"]["tts"] is True
             assert m0["tandem"]["capabilities"]["audio_in"] is True
             assert m0["tandem"]["capabilities"]["audio_out"] is True
@@ -241,6 +250,21 @@ def test_speech_binary_streaming_relay_and_chat_engine_route():
             )
             assert st3 == 200 and data3 == b"".join(chunks)
             assert hdrs3.get("Content-Type") == "audio/wav"
+
+            upstream.speech_ctype = "audio/pcm; rate=24000; channels=1; format=s16le"
+            upstream.speech_chunks = [b"a", b"bcd"]
+            for prefix in ("", "/chat-engine"):
+                auth = {"Authorization": f"Bearer {chatd_key}"} if prefix else {}
+                st, headers, audio = _post_raw(px.port, prefix + "/v1/audio/speech", {
+                    "model": "omni-tts-7b", "input": "test", "voice": "en_default",
+                    "stream": True, "response_format": "pcm"}, headers=auth)
+                assert st == 200 and audio == b"abcd"
+                assert headers["Content-Type"] == upstream.speech_ctype
+                assert headers["X-Tandem-Voice"] == "en_default"
+                assert headers["X-Tandem-Sample-Rate"] == "24000"
+                assert headers["X-Tandem-Speech-Stream"] == "1"
+                assert upstream.requests[-1]["body"]["stream"] is True
+                assert "stream_options" not in upstream.requests[-1]["body"]
 
 
 def test_speech_client_disconnect_cancels_upstream_and_error_passthrough():
@@ -573,3 +597,53 @@ def test_speech_placeholders_skip_wildcard_text_only_routing_rule():
                 st_none, _, _ = _post_raw(px.port, "/v1/audio/speech", body)
                 assert st_none == 404
             assert [r for r in text_srv.requests if r["path"] == "/v1/audio/speech"] == []
+
+
+def test_pcm_relay_first_chunk_and_disconnect_during_upstream_silence():
+    """No listener or timer-driven fake chunks. Only a disconnect can wake the relay."""
+    from proxy import http1
+    from proxy.relay import Relay, client_gone
+
+    backend, upstream = socket.socketpair()
+    downstream, client = socket.socketpair()
+    backend.settimeout(1)
+    client.settimeout(2)
+    rec = SimpleNamespace(t_first_frame=None, t_first_out=None)
+    conn = http1.Conn(upstream, None)
+    conn.downstream = downstream
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            poll = lambda: client_gone(self)
+            status, _, headers = conn.read_head(2, poll)
+            Relay(None)._stream_binary(self, conn, None, status, headers,
+                                       SimpleNamespace(passes=lambda _: False),
+                                       {"timeouts": {"idle": 5}, "id": "tts"}, rec, poll)
+
+    thread = threading.Thread(target=Handler, args=(downstream, ("localhost", 0), None), daemon=True)
+    thread.start()
+    try:
+        client.sendall(b"POST /v1/audio/speech HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        backend.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                        b"Content-Type: audio/pcm; rate=24000; channels=1; format=s16le\r\n"
+                        b"X-Tandem-Speech-Stream: 1\r\nX-Tandem-Sample-Rate: 24000\r\n"
+                        b"X-Tandem-Voice: en_default\r\n\r\n3\r\nabc\r\n")
+        resp = http.client.HTTPResponse(client)
+        resp.begin()
+        assert resp.chunked and resp.getheader("X-Tandem-Speech-Stream") == "1"
+        assert resp.getheader("X-Tandem-Voice") == "en_default"
+        assert resp.getheader("X-Tandem-Sample-Rate") == "24000"
+        assert resp.read1(3) == b"abc"
+        resp.close()
+        client.close()
+        assert backend.recv(1) == b""
+        thread.join(timeout=1)
+        assert not thread.is_alive() and rec.finish_reason == "abandoned"
+    finally:
+        for sock in (client, downstream, upstream, backend):
+            sock.close()

@@ -3281,3 +3281,136 @@ def test_turn_speech_snapshot_and_stable_epoch_on_abort(tmp_path):
     finally:
         resume.set()
         svc.close()
+
+
+def test_selected_speech_backend_metadata():
+    meta, model, loaded = select_call_model([
+        {"id": "listener", "loaded": True, "capabilities": {"audio_in": True, "tts": False}},
+        {"id": "speaker", "tandem": {
+            "loaded": True, "voices": ["en_default"], "default_voice": "en_default",
+            "capabilities": {"tts": True, "speech_streaming": True,
+                             "speech_formats": ["wav", "pcm", "pcm_stream"]}}},
+    ], "listener", None)
+    assert loaded and model == "speaker" and meta["speech_streaming"] is True
+    assert meta["voices"] == ["en_default"] and meta["default_voice"] == "en_default"
+    assert meta["speech_formats"] == ["wav", "pcm", "pcm_stream"]
+
+
+def test_native_pcm_before_http_eof_and_barge_in(tmp_path):
+    """Real HTTPResponse, call worker and WebSocket frames over connected socket pairs."""
+    for interrupt in (False, True):
+        svc, cid, _ = _in_process_call(tmp_path / str(interrupt))
+        upstream, peer = socket.socketpair()
+        writer, reader = socket.socketpair()
+        peer.settimeout(3)
+        conn = http.client.HTTPConnection("localhost")
+        conn.sock = upstream
+        svc.engine._conn = lambda _: conn
+        svc.engine.stream = lambda *a, **kw: _call_stream(["Short answer."])
+        events = []
+        client = _TestWsClient.__new__(_TestWsClient)
+        client.sock, client._buf = reader, bytearray()
+        try:
+            view = svc.calls.start(cid, {"tools": False, "voice": "en_default"})
+            session = svc.calls.by_id[view["call_id"]]
+            session._send_json = events.append
+            session.ws = CallWs(WsConn(SimpleNamespace(
+                rfile=None, wfile=writer.makefile("wb", buffering=0), connection=writer)))
+            session._commit_input({"text": "test speech"})
+            with peer.makefile("rb") as req:
+                assert req.readline().startswith(b"POST /chat-engine/v1/audio/speech ")
+                headers = http.client.parse_headers(req)
+                body = json.loads(req.read(int(headers["Content-Length"])))
+            assert body["stream"] is True and body["response_format"] == "pcm"
+            assert body["voice"] == "en_default"
+            rate = 24000 if interrupt else 16000
+            extra = b"" if interrupt else b"X-Tandem-Sample-Rate: 16000\r\n"
+            peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                         b"Content-Type: audio/pcm; rate=24000; channels=1; format=s16le\r\n"
+                         + extra + b"Connection: close\r\n\r\n1\r\nR\r\n4\r\nIFFa\r\n")
+            op, data = client.recv_frame(timeout=2)
+            kind, frame = decode_server_binary(data)
+            assert op == 2 and kind == BIN_TTS_AUDIO and frame["pcm"] == b"RIFF"
+            assert frame["sample_rate"] == rate
+            turn = session._active_turn
+            assert frame["epoch"] == turn.epoch and turn.ttfa_ms is not None
+            assert all(turn.telemetry[k] is not None for k in (
+                "first_pcm_received_ms", "first_tts_synth_ms", "first_pcm_sent_ms"))
+            assert not any(e["type"] == "turn.done" for e in events)
+            if interrupt:
+                session.cancel_turn()
+                peer.settimeout(0.5)
+                assert peer.recv(1) == b""
+                assert session.epoch > frame["epoch"]
+                assert client.recv_frame(timeout=0.1) is None
+            else:
+                tail = bytes(range(255)) * 17
+                peer.sendall(f"{len(tail):x}\r\n".encode() + tail + b"\r\n0\r\n\r\n")
+                received = bytearray()
+                while len(received) < len(tail) + 1:
+                    op, data = client.recv_frame(timeout=2)
+                    kind, frame = decode_server_binary(data)
+                    assert kind == BIN_TTS_AUDIO and frame["epoch"] == turn.epoch
+                    assert 0 < len(frame["pcm"]) <= rate * 60 // 1000 * 2
+                    assert len(frame["pcm"]) % 2 == 0
+                    received += frame["pcm"]
+                assert received == b"a" + tail
+            session._turn_thread.join(timeout=3)
+            assert not session._turn_thread.is_alive()
+        finally:
+            svc.close()
+            for sock in (upstream, peer, writer, reader):
+                sock.close()
+
+
+def test_pcm_negotiation_and_wav_fallback_per_backend(tmp_path):
+    from chatd.engine import EngineError
+
+    for status in (400, 415, 501, 200):
+        svc, cid, _ = _in_process_call(tmp_path / str(status))
+        requests, audio, events = [], [], []
+        svc.engine.stream = lambda *a, **kw: _call_stream(["Short answer."])
+
+        def speech(body, **kwargs):
+            requests.append(body)
+            if body.get("stream") and status != 200:
+                raise EngineError(status, "unsupported format", False)
+            return SimpleNamespace(content_type="audio/wav", close=lambda: None,
+                                   iter_chunks=lambda _: iter([pcm16_to_wav(b"abcd", sample_rate=16000)]))
+
+        svc.engine.speech = speech
+        try:
+            view = svc.calls.start(cid, {"tools": False, "voice": "en_default"})
+            session = svc.calls.by_id[view["call_id"]]
+            session._send_json = events.append
+            session.ws = SimpleNamespace(closed=False, close=lambda **kw: None,
+                                         send_tts_audio=lambda *args: audio.append(args) or True)
+            for i in range(3):
+                if i == 2:
+                    session._update_settings({"model": "other-omni"})
+                session._commit_input({"text": "test speech"})
+                session._turn_thread.join(timeout=3)
+                assert not session._turn_thread.is_alive()
+            assert not [e for e in events if e["type"] == "turn.error"]
+            assert [(sr, pcm) for _, sr, pcm in audio] == [(16000, b"abcd")] * 3
+            expected = ["pcm", "wav", "pcm"] if status == 200 else ["pcm", "wav", "wav", "pcm", "wav"]
+            assert [r["response_format"] for r in requests] == expected
+            assert all(r["voice"] == "en_default" and
+                       bool(r.get("stream")) == (r["response_format"] == "pcm") for r in requests)
+        finally:
+            svc.close()
+
+
+def test_pcm_waiting_for_websocket_writer_drops_stale_epoch(monkeypatch):
+    writer = io.BytesIO()
+    conn = WsConn(SimpleNamespace(rfile=None, wfile=writer))
+    epoch = [1]
+    ws = CallWs(conn, audio_current=lambda value: value == epoch[0])
+
+    def writable_after_interrupt(*args):
+        epoch[0] += 1
+        return True
+
+    monkeypatch.setattr("chatd.terminals._sock_writable", writable_after_interrupt)
+    assert not ws.send_tts_audio(1, 24000, b"ab")
+    assert not writer.getvalue()

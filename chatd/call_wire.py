@@ -20,7 +20,7 @@ import json
 import select
 import socket
 import struct
-from typing import Iterator
+from typing import Callable, Iterator
 
 from chatd.terminals import WsConn, _ws_frame
 
@@ -127,7 +127,8 @@ class CallWs:
     CLOSE_LOCK_TIMEOUT_S = 0.5
     WRITE_TIMEOUT_S = 5.0
 
-    def __init__(self, ws: WsConn, sock=None):
+    def __init__(self, ws: WsConn, sock=None, *, audio_current: Callable[[int], bool] | None = None):
+        self._audio_current = audio_current
         self.ws = ws
         self._sock = sock if sock is not None else getattr(ws, "sock", None)
         if getattr(ws, "sock", None) is None and self._sock is not None:
@@ -149,9 +150,12 @@ class CallWs:
     def send_tts_audio(self, epoch: int, sample_rate: int, pcm: bytes) -> bool:
         if self.ws.closed or not pcm:
             return False
+        def current() -> bool:
+            return self._audio_current is None or self._audio_current(epoch)
+
         self.ws.send(0x2, encode_tts_audio(epoch, sample_rate, pcm),
-                     lock_timeout=self.WRITE_LOCK_TIMEOUT_S)
-        return not self.ws.closed
+                     lock_timeout=self.WRITE_LOCK_TIMEOUT_S, still_current=current)
+        return not self.ws.closed and current()
 
     def _shutdown_sock(self) -> None:
         sock = self._sock or getattr(self.ws, "sock", None)

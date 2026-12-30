@@ -24,6 +24,7 @@ A cloud TLS handshake costs about 100 ms; the pool pays it once per connection.
 
 from __future__ import annotations
 
+import select
 import socket
 import ssl
 import threading
@@ -67,6 +68,7 @@ class Conn:
         self.t_sent: float | None = None
         self.t_first_byte: float | None = None
         self.connect_ms = 0.0                 # DNS, TCP and TLS of a new connection; 0 when reused
+        self.downstream = None  # speech client to watch during upstream silence
         self.busy = None                      # fn() -> True while the server works on the request
 
     # ----------------------------------------------------------------- writing
@@ -101,7 +103,22 @@ class Conn:
                     raise Timeout(which)
                 deadline = time.monotonic() + span
                 continue
-            self.sock.settimeout(min(TICK, left))
+            wait = min(TICK, left)
+            if self.downstream is not None and not (
+                    isinstance(self.sock, ssl.SSLSocket) and self.sock.pending()):
+                # Wake on barge-in even while waiting for the first header or
+                # next chunk. Leave pipelined input untouched.
+                try:
+                    ready, _, _ = select.select([self.sock, self.downstream], [], [], wait)
+                except (OSError, ValueError):
+                    raise Aborted() from None
+                if self.downstream in ready:
+                    if poll and poll():
+                        raise Aborted()
+                    self.downstream = None
+                if self.sock not in ready:
+                    continue
+            self.sock.settimeout(wait)
             try:
                 got = self.sock.recv(65536)
             except (socket.timeout, ssl.SSLWantReadError):
@@ -367,6 +384,7 @@ class Pool:
         return c
 
     def put(self, conn: Conn) -> None:
+        conn.downstream = None
         conn.busy = None                     # the request's own question, not the next one's
         if not (conn.keep and conn.done) or conn.buf:
             conn.close()
@@ -389,7 +407,6 @@ def _alive(sock) -> bool:
     try:
         if isinstance(sock, ssl.SSLSocket) and sock.pending():
             return False
-        import select
         r, _, _ = select.select([sock], [], [], 0)
         if not r:
             return True

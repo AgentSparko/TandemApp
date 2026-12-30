@@ -30,6 +30,7 @@ from chatd.call_speech import (
     ClauseChunker,
     _spoken_units,
     pcm16_to_wav,
+    raw_pcm16_chunks,
     spoken_tool_cue,
     wav_stream_to_pcm16,
 )
@@ -208,6 +209,10 @@ def inspect_model_modalities(m: dict) -> dict:
         "audio_in": audio_in,
         "audio_out": audio_out,
         "tts_available": bool(tts_available),
+        "speech_streaming": caps.get("speech_streaming", card.get("speech_streaming")),
+        "speech_formats": caps.get("speech_formats", card.get("speech_formats", [])),
+        "voices": card.get("voices", []),
+        "default_voice": card.get("default_voice"),
         "thinking": thinking,
         "tools": tools,
         "effort_levels": list(caps.get("effort_levels") or []),
@@ -275,6 +280,11 @@ def select_call_model(
     else:
         tts_model = chosen["id"]
         tts_available = False
+
+    speech = by_id.get(tts_model, chosen)
+    chosen["speech_backend"] = (speech.get("node"), tts_model)
+    for key in ("speech_streaming", "speech_formats", "voices", "default_voice"):
+        chosen[key] = speech[key]
 
     # An unconfirmed selection identifies what to wait for, never permission to run it.
     return chosen, tts_model, bool(chosen["loaded"] and tts_available and by_id.get(
@@ -493,7 +503,7 @@ _WAV_CONTENT_TYPES = frozenset({
 _RAW_PCM_CONTENT_TYPES = frozenset({"audio/pcm", "audio/l16"})
 
 
-def _parse_tts_content_type(raw_ct: str | None) -> tuple[bool, int]:
+def _parse_tts_content_type(raw_ct: str | None, sample_rate: str | None = None) -> tuple[bool, int]:
     """Validate `/v1/audio/speech` Content-Type before decoding PCM.
 
     Returns `(allow_raw_pcm, default_sample_rate)`. Raises `ValueError` for non-audio
@@ -516,7 +526,13 @@ def _parse_tts_content_type(raw_ct: str | None) -> tuple[bool, int]:
                             rate = parsed
                     except ValueError:
                         pass
-        return True, rate
+        try:
+            header_rate = int(sample_rate or "")
+            if 8000 <= header_rate <= 192000:
+                rate = header_rate
+        except (TypeError, ValueError):
+            pass
+        return True, rate if 8000 <= rate <= 192000 else 24000
     raise ValueError(f"unsupported TTS content type: {media or 'missing'}")
 
 
@@ -548,6 +564,8 @@ class _TurnContext:
         self.commit_id = commit_id
         self.model = model
         self.tts_model = tts_model
+        self.speech_backend = (None, tts_model)
+        self.stream_pcm = True
         self.voice = voice
         self.tts_available = tts_available
         self.thinking = thinking
@@ -674,6 +692,8 @@ class CallSession:
         self.node = model_meta.get("node")
         self.tts_model = tts_model
         self.tts_available = tts_available
+        # Probe unknown providers once per call and speech route.
+        self._wav_only: set[tuple[str | None, str]] = set()
         self.mode = mode if mode in ("video", "audio") else "video"
         self.voice = (voice or "").strip() or None
         self.thinking = bool(thinking)
@@ -1254,6 +1274,8 @@ class CallSession:
                 video_gen=video_gen,
                 commit_received=commit_received,
             )
+            turn.speech_backend = self.model_meta.get("speech_backend", (self.node, turn.tts_model))
+            turn.stream_pcm = self.model_meta.get("speech_streaming") is not False
             self._active_turn = turn
             self._inflight_turns[turn.epoch] = turn
             t = threading.Thread(
@@ -2539,11 +2561,21 @@ class CallSession:
             received_pcm = False
             stream = None
             try:
-                stream = self.svc.engine.speech(
-                    body,
-                    headers={"x-session-id": render.session_id(self.conversation_id)},
-                    opened=_on_tts_open,
-                )
+                headers = {"x-session-id": render.session_id(self.conversation_id)}
+                if turn.stream_pcm and turn.speech_backend not in self._wav_only:
+                    try:
+                        stream = self.svc.engine.speech(
+                            dict(body, response_format="pcm", stream=True),
+                            headers=headers, opened=_on_tts_open,
+                        )
+                    except engine_mod.EngineError as exc:
+                        if exc.status not in (400, 415, 501):
+                            raise
+                        self._wav_only.add(turn.speech_backend)
+                if stream is None:
+                    if turn.cancel_event.is_set() or turn.tts_aborted or self.epoch != epoch or self.ended:
+                        continue
+                    stream = self.svc.engine.speech(body, headers=headers, opened=_on_tts_open)
                 with turn.lock:
                     turn.tts_stream = stream
                     should_close = (
@@ -2556,14 +2588,22 @@ class CallSession:
                     stream.close()
                     continue
 
-                allow_raw_pcm, default_sr = _parse_tts_content_type(stream.content_type)
+                raw, sr = _parse_tts_content_type(stream.content_type, getattr(stream, "sample_rate", None))
+                if raw:
+                    chunks = raw_pcm16_chunks(stream.iter_chunks(sr * TTS_CHUNK_MS // 1000 * 2), sr)
+                else:
+                    # Some providers ignore response_format. Consume this WAV
+                    # directly without replaying or billing for the clause twice.
+                    self._wav_only.add(turn.speech_backend)
+                    chunks = wav_stream_to_pcm16(stream.iter_chunks(4096))
 
-                for sr, pcm in wav_stream_to_pcm16(
-                    stream.iter_chunks(4096),
-                    default_sample_rate=default_sr,
-                    allow_raw_pcm=allow_raw_pcm,
-                ):
-                    if pcm and not received_pcm:
+                for sr, pcm in chunks:
+                    with self.lock:
+                        if self.epoch != epoch or turn.cancel_event.is_set() or turn.tts_aborted or self.ended:
+                            break
+                    if not pcm:
+                        continue
+                    if not received_pcm:
                         received_pcm = True
                         received_at = time.monotonic()
                         turn.telemetry["clauses_synthesized"] += 1
@@ -2571,17 +2611,6 @@ class CallSession:
                             turn.mark("first_pcm_received_ms", received_at)
                             turn.telemetry["first_tts_synth_ms"] = int(
                                 (received_at - turn.first_speech_request) * 1000)
-                    with self.lock:
-                        if (
-                            self.epoch != epoch
-                            or turn.cancel_event.is_set()
-                            or turn.tts_aborted
-                            or self.ended
-                        ):
-                            stream.close()
-                            break
-                    if not pcm:
-                        continue
                     if not turn.tts_started:
                         turn.tts_started = True
                         turn.ttfa_ms = int((time.monotonic() - turn.started_mono) * 1000)
@@ -2885,7 +2914,8 @@ class CallManager:
             raise ApiError(404, "not_found", "no active call session")
         if not ws_accept(handler):
             raise ApiError(400, "bad_request", "a WebSocket upgrade is expected")
-        call_ws = CallWs(WsConn(handler), sock=getattr(handler, "connection", None))
+        call_ws = CallWs(WsConn(handler), sock=getattr(handler, "connection", None),
+                         audio_current=lambda epoch: epoch == sess.epoch and not sess.ended)
         sess.serve_ws(call_ws)
 
     def _unregister(self, session: CallSession) -> None:

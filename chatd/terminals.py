@@ -34,6 +34,7 @@ ends the relay's exec (`end_exec`) and the request's hold on `box.busy`.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import hashlib
 import json
 import re
@@ -150,7 +151,8 @@ class WsConn:
         self.closed = True
         self._shutdown_sock()
 
-    def send(self, opcode: int, data: bytes, *, lock_timeout: float | None = None) -> None:
+    def send(self, opcode: int, data: bytes, *, lock_timeout: float | None = None,
+             still_current: Callable[[], bool] | None = None) -> None:
         frame = _ws_frame(opcode, data)
         if lock_timeout is not None:
             if not self.lock.acquire(timeout=lock_timeout):
@@ -163,6 +165,9 @@ class WsConn:
                 return
             if self.write_timeout is not None and not _sock_writable(self.sock, self.write_timeout):
                 self._abort_close()
+                return
+            # The turn may have changed while waiting on the writer or socket.
+            if still_current is not None and not still_current():
                 return
             try:
                 self.w.write(frame)

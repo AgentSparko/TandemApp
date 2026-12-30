@@ -517,6 +517,19 @@ def _downmix_stereo_pcm16(pcm: bytes) -> bytes:
     return struct.pack(f"<{count}h", *mono)
 
 
+def raw_pcm16_chunks(chunks: Iterable[bytes], sample_rate: int) -> Iterator[tuple[int, bytes]]:
+    """Trust explicit audio/pcm framing, even when the samples spell RIFF."""
+    carry = b""
+    for chunk in chunks:
+        data = carry + chunk
+        end = len(data) & ~1
+        carry = data[end:]
+        if end:
+            yield sample_rate, data[:end]
+    if carry:
+        raise ValueError("truncated PCM16 sample")
+
+
 def wav_stream_to_pcm16(
     chunks: Iterable[bytes],
     *,

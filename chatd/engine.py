@@ -142,6 +142,7 @@ class SpeechStream:
         )
         self.closed = False
         self.content_type = resp.getheader("Content-Type") or "application/octet-stream"
+        self.sample_rate = resp.getheader("X-Tandem-Sample-Rate")
 
     def iter_chunks(self, size: int = 4096):
         reader = getattr(self.resp, "read1", self.resp.read)
