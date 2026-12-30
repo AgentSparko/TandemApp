@@ -32,6 +32,9 @@ import sys
 import threading
 import traceback
 import time
+from urllib.parse import urlencode
+
+from tandemapp.call_readiness import availability, runtime
 
 from chatd import attach as attach_mod
 from chatd import compaction as comp
@@ -1733,6 +1736,43 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         threading.Thread(target=work, name="chatd-peek", daemon=True).start()
 
     # ================================================================== the model and the server
+    def call_availability(self, model: dict, speech: str, speech_loaded: bool) -> dict:
+        """Never consult the background dashboard cache for call admission."""
+        mid = model["id"]
+        if self.engine.prefix.endswith("/chat-engine"):
+            query = urlencode({"model": mid, "speech": speech})
+            status, doc = self.engine.get_json("/v1/calls/readiness?" + query, timeout=5)
+            if status == 200 and isinstance(doc, dict) and doc.get("state") in (
+                    "standby", "waking", "loading", "busy", "unavailable", "failed", "ready"):
+                if doc["state"] != "ready" or doc.get("ready") is True:
+                    return dict(doc, ready=doc["state"] == "ready")
+            return availability("unavailable", "gateway_unavailable")
+
+        # A standalone engine has one destination. Legacy servers without capabilities
+        # must still explicitly confirm loaded models in the fresh /models response.
+        status, doc = self.engine.get_json("/v1/capabilities", timeout=2)
+        if status != 404:
+            result = runtime(status, doc)
+            if not result["ready"]:
+                return result
+            features = doc.get("features") if isinstance(doc.get("features"), dict) else {}
+            if features.get("audio_in") is not True or features.get("tts", features.get("audio_out")) is not True:
+                return availability("unavailable", "unsupported_modalities")
+            result["vision"] = features.get("vision") is True
+        else:
+            status, health = self.engine.get_json("/health", timeout=2)
+            state = health.get("status") if isinstance(health, dict) else None
+            if state in ("starting", "loading"):
+                return availability("loading", "weights_loading")
+            if status == 429 or state == "busy":
+                return availability("busy", "model_busy")
+            if status != 200 or state != "ok":
+                return availability("unavailable", "engine_unavailable")
+            result = availability("ready", "model_ready")
+        if not model["loaded"] or not speech_loaded:
+            return availability("unavailable", "model_not_loaded")
+        return result
+
     def facts(self) -> dict:
         """The engine's facts, at most CAPS_TTL_S old. Only the first call waits for the engine;
         after it a stale copy is answered at once and refreshed in the background, so a snapshot
@@ -1945,7 +1985,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                     "tools": bool(c.get("tools", True)), "vision": vision_cap,
                     "audio_in": audio_in, "audio_out": audio_out, "tts": tts_cap,
                     "structured": bool(c.get("structured", False))},
-                "loaded": bool(card.get("loaded", True)),
+                "loaded": card.get("loaded", m.get("loaded")) is True,
                 "_node": card.get("node") or card.get("backend") or m.get("owned_by"),
                 "_local_helper": bool(ours or (not cloud and card.get("kind") in (
                     None, "vllm", "sglang", "tandemllm", "engine"))),

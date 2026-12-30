@@ -5,7 +5,7 @@
 import { apiBase } from '../api/client';
 import { ResumableStream } from '../lib/sse';
 import { VersionConflict, type Artifact, type ChatBackend, type ListeningPort, type PreviewReport, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
-import type { CallCancelView, CallSessionView, CallStartOptions } from './call-wire';
+import type { CallCancelView, CallSessionView, CallStartOptions, CallWaiting } from './call-wire';
 import type { Attachment, Capabilities, ChatEvent, ChatSettings, Conversation, ConversationSummary, ConversationUi, Folder, McpServer, McpServerDraft, PackageInfo, Preset, Prompt, SandboxFile, SandboxFileView, SandboxStatus, Task, ToolInfo, ToolPolicy, UserToolkit, WebSearchPatch, WebSearchTest, WebSearchView } from './types';
 
 const PREFIX = '/v1/chat-app';
@@ -307,7 +307,11 @@ export class RemoteChatBackend implements ChatBackend {
   }
 
   startCall(id: string, opts: CallStartOptions = {}) {
-    return post<CallSessionView>(`/conversations/${enc(id)}/calls`, opts);
+    return post<CallSessionView | CallWaiting>(`/conversations/${enc(id)}/calls`, opts);
+  }
+  async wakeCallNode(nodeId: string) {
+    const { wakeNode } = await import('../api/fleet');
+    return wakeNode(nodeId);
   }
   getCall(id: string, callId: string) {
     return call<CallSessionView>(`/conversations/${enc(id)}/calls/${enc(callId)}`);

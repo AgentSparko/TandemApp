@@ -191,6 +191,9 @@ def _locked(fn):
     return inner
 
 
+STARTUP_GRACE_S = 240
+
+
 class Watch:
     """The sampler's thread observes; the routes read, acknowledge and edit (one lock)."""
 
@@ -205,6 +208,7 @@ class Watch:
         self.firing = {a["id"]: a for a in store.open_alerts()}
         self.state: dict[str, dict] = {}         # alert id -> {"on": t, "off": t}
         self.nodes: dict[str, dict] = {}         # node id -> {"status", "since", "said"}
+        self.starting: dict[str, float] = {}
         self.engines: dict[str, dict] = {}       # backend id -> {"state", "since", "restarts"}
         self.deps: dict[str, str] | None = None  # deployment id -> status
         self.groups: list[dict] = []             # the Replicas and Splits, as last read
@@ -351,12 +355,37 @@ class Watch:
 
     # ------------------------------------------------------------------ each sample
     @_locked
+    def is_starting(self, bid: str) -> bool:
+        return bid in self.starting
+
+    @_locked
+    def startup_state(self, bid: str, now: float, age: float = 0) -> str:
+        """One deadline per continuous startup, shared by alerts, summary and admission."""
+        since = min(self.starting.get(bid, now), now - max(0, age))
+        self.starting[bid] = since
+        return "starting" if now - since < STARTUP_GRACE_S else "down"
+
+    @_locked
     def observe(self, now: float, readings: dict) -> None:
         """`readings`: {"nodes": [{id, alias, status, status_text, temp, throttle, mem_avail,
         disk, engines: [{id, label, state, error, restarts, job}]}], "host": {"may_sleep"},
         "deployments": [{id, name, status, status_text, members}] or None (not read this time)}.
         """
-        nodes = readings["nodes"]
+        nodes = []
+        for n in readings["nodes"]:
+            engines = []
+            for raw in n.get("engines") or []:
+                e = dict(raw)
+                bid = e["id"]
+                if e["state"] in ("starting", "restarting", "loading"):
+                    e["state"] = self.startup_state(bid, now, e.get("startup_age_s", 0))
+                else:
+                    was_starting = self.starting.pop(bid, None) is not None
+                    if was_starting and e["state"] != "up":
+                        e["state"] = "down"
+                        e["startup_failed"] = True
+                engines.append(e)
+            nodes.append(dict(n, engines=engines))
         self._node_events(now, nodes)
         self._engine_events(now, nodes)
         if readings.get("deployments") is not None:
@@ -473,6 +502,13 @@ class Watch:
                 return
             for e in n.get("engines") or []:
                 st = e["state"]
+                aid = f"{r.id}:{e['id']}"
+                if st == "starting":
+                    self._resolve(self.clock(), aid, "engine starting")
+                    self.state.pop(aid, None)
+                    continue
+                if st == "down" and (e.get("startup_failed") or e["id"] in self.starting):
+                    self.state[aid] = {"on": -math.inf, "off": None}
                 v = None if st not in ("up", "down") else st == "down"
                 yield f"{r.id}:{e['id']}", v, lambda v, resolved=False, e=e: (
                     f"{e['label']} answers again" if resolved else
@@ -519,9 +555,9 @@ class Watch:
                     if e["state"] == "down":
                         self._engine_event(now, n, e, "down", 0.0)
                     continue
-                if e["state"] != st["state"] and e["state"] in ("up", "down"):
+                if e["state"] != st["state"] and e["state"] in ("up", "down", "starting"):
                     # the first health check after the start says what was so: no event for up
-                    if st["state"] in ("up", "down") or e["state"] == "down":
+                    if e["state"] != "starting" and (st["state"] in ("up", "down") or e["state"] == "down"):
                         self._engine_event(now, n, e, e["state"], now - st["since"],
                                            was=st["state"])
                     st.update(state=e["state"], since=now)
@@ -530,6 +566,7 @@ class Watch:
                 st["restarts"] = e.get("restarts") or 0
         for bid in [k for k in self.engines if k not in here]:
             del self.engines[bid]
+            self.starting.pop(bid, None)
 
     def _engine_event(self, now, n, e, what, held, was=None) -> None:
         job = e.get("job") or {}

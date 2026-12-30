@@ -540,6 +540,13 @@ class Handler(BaseHTTPRequestHandler):
         self.path = rest
         path, _, query = rest.partition("?")
         path = path.rstrip("/") or "/"
+        if method == "GET" and path == "/v1/calls/readiness":
+            svc = STATE["svc"]
+            if svc.authorize(self, (GATEWAY_HEADER,))[0]:
+                q = parse_qs(query)
+                self._json(200, svc.call_readiness(q.get("model", [""])[0],
+                                                    q.get("speech", [""])[0], STATE.get("fleet")))
+            return True
         if chatengine.passes(method, path):
             return False
         chatengine.handle(self, STATE, method, path, query)

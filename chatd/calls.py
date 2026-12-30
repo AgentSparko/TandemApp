@@ -60,6 +60,24 @@ PERMISSION_TIMEOUT_S = 120.0
 _CALL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
+def _turn_totals(turns):
+    counts = collections.Counter(t["status"] for t in turns if t["ended"] is not None)
+    return {"turns_completed": counts["completed"], "turns_interrupted": counts["interrupted"],
+            "turns_failed": counts["error"], "turns_partial": counts["partial"],
+            "tool_calls_total": sum(t["tool_calls_count"] or 0 for t in turns if t["ended"] is not None)}
+
+
+def _call_error(code=None, status=None):
+    """Allowlisted client messages. Upstream diagnostics belong only in the log."""
+    if code in ("loading", "model_loading", "weights_loading", "starting"):
+        return "model_loading", "The model is loading. Retry in a moment."
+    if code in ("busy", "model_busy") or status == 429:
+        return "model_busy", "The model is busy. Please retry shortly."
+    if code == "connect_error" or status in (0, 502, 503, 504):
+        return "connect_error", "The call service is unavailable. Reconnect to try again."
+    return "engine_error", "The model could not finish this turn. Please retry."
+
+
 # ---------------------------------------------------------------------- model discovery
 def inspect_model_modalities(m: dict) -> dict:
     """Normalize modality & capability metadata from `/v1/models` or `Service._build_caps`.
@@ -126,7 +144,7 @@ def inspect_model_modalities(m: dict) -> dict:
     is_omni = bool(audio_in and (audio_out or tts_available))
 
     raw_loaded = card.get("loaded") if "loaded" in card else m.get("loaded")
-    loaded = raw_loaded is not False
+    loaded = raw_loaded is True
 
     node = (
         card.get("node")
@@ -165,8 +183,8 @@ def inspect_model_modalities(m: dict) -> dict:
 
 
 def _prefer_loaded(metas: list[dict]) -> list[dict]:
-    return [m for m in metas if m.get("loaded", True)] + [
-        m for m in metas if not m.get("loaded", True)
+    return [m for m in metas if m.get("loaded", False)] + [
+        m for m in metas if not m.get("loaded", False)
     ]
 
 
@@ -179,7 +197,7 @@ def select_call_model(
 
     Priority:
       1. Explicitly requested `model` in `POST /calls`
-      2. Conversation's current model if it is omni-capable (preferring loaded models)
+      2. Conversation's current omni model, including while it starts
       3. First loaded omni-capable model from `engine.models()` (else first omni)
       4. Graceful fallback to conversation's model (or first loaded model / "default")
     """
@@ -188,20 +206,14 @@ def select_call_model(
     by_id = {m["id"]: m for m in metas}
     omni = _prefer_loaded([m for m in metas if m["is_omni"]])
     tts_models = _prefer_loaded([m for m in metas if m["tts_available"]])
-    any_loaded_omni = any(m["loaded"] for m in omni)
 
     req = (requested or "").strip()
     cm = (conv_model or "").strip()
 
     if req:
-        chosen = by_id.get(req) or inspect_model_modalities({"id": req})
-    elif (
-        cm
-        and cm in by_id
-        and by_id[cm]["is_omni"]
-        and (by_id[cm]["loaded"] or not any_loaded_omni)
-    ):
-        chosen = by_id[cm]
+        chosen = by_id.get(req) or inspect_model_modalities({"id": req, "loaded": False})
+    elif cm and (cm not in by_id or by_id[cm]["is_omni"]):
+        chosen = by_id.get(cm) or inspect_model_modalities({"id": cm})
     elif omni:
         chosen = omni[0]
     elif cm:
@@ -221,7 +233,9 @@ def select_call_model(
         tts_model = chosen["id"]
         tts_available = False
 
-    return chosen, tts_model, tts_available
+    # An unconfirmed selection identifies what to wait for, never permission to run it.
+    return chosen, tts_model, bool(chosen["loaded"] and tts_available and by_id.get(
+        tts_model, {}).get("loaded"))
 
 
 # ---------------------------------------------------------------------- multimodal sliding window
@@ -593,9 +607,6 @@ class CallSession:
         self._inflight_turns: dict[int, _TurnContext] = {}
         self._turn_thread: threading.Thread | None = None
         self._pending_perms: dict[str, dict] = {}
-        self._turns_completed = 0
-        self._turns_interrupted = 0
-        self._tool_calls_total = 0
 
         # Dedicated concurrent TTS synthesis worker (started lazily on WS attach / first TTS)
         self._tts_queue: queue.Queue = queue.Queue()
@@ -703,6 +714,7 @@ class CallSession:
             "protocol_version": PROTOCOL_VERSION,
             "started_at": iso(self.started_ms),
             "ended_at": iso(self.ended_ms),
+            "stats": _turn_totals(turns),
             "turns": [_turn_row_view(r) for r in turns],
         }
 
@@ -841,7 +853,24 @@ class CallSession:
                 self._recent_turn_frames.clear()
                 self._last_consumed_video_seq = None
 
+    def _check_model(self, model: str):
+        meta, speech, ok, result = self.manager._admission(model, self.model)
+        if result["ready"]:
+            return meta, speech, ok
+        with self.lock:
+            self._mic_buf.clear()
+            self._video_ring.clear()
+        message = "The call model is not ready. Retry to check availability."
+        self._send_json({"type": "turn.error", "epoch": self.epoch, "code": result["state"],
+                         "availability": result, "model": model, "message": message})
+        self._emit_state("error", self.epoch, detail=message)
+        return None
+
     def _update_settings(self, obj: dict) -> None:
+        req = obj["model"].strip() if isinstance(obj.get("model"), str) else ""
+        selection = self._check_model(req) if req else None
+        if req and not selection:
+            return
         with self.lock:
             if "thinking" in obj and obj["thinking"] is not None:
                 self.thinking = bool(obj["thinking"])
@@ -859,10 +888,8 @@ class CallSession:
                 self._last_consumed_video_seq = None
             if "speak_tool_cues" in obj and obj["speak_tool_cues"] is not None:
                 self.speak_tool_cues = bool(obj["speak_tool_cues"])
-            if "model" in obj and isinstance(obj["model"], str) and obj["model"].strip():
-                req = obj["model"].strip()
-                raw_models = self.svc.engine.models()
-                meta, tts_model, tts_ok = select_call_model(raw_models, req, self.model)
+            if selection:
+                meta, tts_model, tts_ok = selection
                 self.model_meta = meta
                 self.model = meta["id"]
                 self.node = meta.get("node")
@@ -998,9 +1025,6 @@ class CallSession:
                     "tts_available": self.tts_available,
                     "audio_in": bool(self.model_meta.get("audio_in")),
                     "modalities": self.model_meta.get("modalities"),
-                    "turns_completed": self._turns_completed,
-                    "turns_interrupted": self._turns_interrupted,
-                    "tool_calls_total": self._tool_calls_total,
                 }
         if skip:
             return self.view()
@@ -1014,15 +1038,33 @@ class CallSession:
                 "epoch": self.epoch,
                 "detail": reason,
             })
-        self.svc.store.run(
-            "UPDATE call_sessions SET status = ?, ended = ?, stats = ? WHERE id = ?",
-            ("ended", self.ended_ms, dumps(stats), self.id),
-        )
+        self._save_totals(stats)
         self.manager._unregister(self)
         return self.view()
 
+    def _save_totals(self, stats=None):
+        # Serialize end with late worker finalizations. Whichever writes last sees all
+        # committed outcomes. A worker finishing before end's transaction needs no write.
+        with self.svc.store.tx() as db:
+            if stats is None:
+                row = db.execute("SELECT stats FROM call_sessions WHERE id=? AND status='ended'",
+                                 (self.id,)).fetchone()
+                if not row:
+                    return
+                stats = json.loads(row["stats"] or "{}")
+            rows = db.execute("SELECT status, ended, tool_calls_count FROM call_turns WHERE call_id=?",
+                              (self.id,)).fetchall()
+            stats.update(_turn_totals(rows))
+            db.execute("UPDATE call_sessions SET status='ended', ended=?, stats=? WHERE id=?",
+                       (self.ended_ms, dumps(stats), self.id))
+
     # ------------------------------------------------------------------ turn initiation
     def _commit_input(self, obj: dict) -> None:
+        selection = self._check_model(self.model)
+        if not selection:
+            return
+        with self.lock:
+            self.model_meta, self.tts_model, self.tts_available = selection
         # Barge-in if a previous turn is still active
         prev_thread: threading.Thread | None = None
         with self.lock:
@@ -1306,6 +1348,8 @@ class CallSession:
                     )
                 except Exception:                                   # noqa: BLE001
                     pass
+            if self.ended:
+                self._save_totals()
             with self.lock:
                 if self._inflight_turns.get(turn.epoch) is turn:
                     self._inflight_turns.pop(turn.epoch, None)
@@ -1330,12 +1374,12 @@ class CallSession:
         started = self._begin_turn_messages(conv, turn, user_display)
         if started is None:
             with self.lock:
-                self._turns_interrupted += 1
                 if self._active_turn is turn:
                     self._active_turn = None
             if not self.ended:
                 self._send_json({
                     "type": "turn.done",
+                    "status": "interrupted",
                     "turn_id": turn.id,
                     "epoch": turn.epoch,
                     "assistant_message_id": None,
@@ -1436,8 +1480,8 @@ class CallSession:
                 except engine_mod.EngineError as exc:
                     if turn.cancel_event.is_set() or self.ended:
                         break
-                    error_code = exc.code or (f"http_{exc.status}" if exc.status else "engine_error")
-                    error_message = str(exc)
+                    self.svc.log(f"[call] {self.id} HTTP {exc.status} {exc.kind} {exc.code}: {exc}")
+                    error_code, error_message = _call_error(exc.code or exc.kind, exc.status)
                     break
 
                 with turn.lock:
@@ -1475,14 +1519,10 @@ class CallSession:
                             continue
                         if obj.get("error") and not obj.get("choices"):
                             err = obj["error"]
-                            error_code = (
-                                str(err.get("code") or err.get("type") or "engine_error")
-                                if isinstance(err, dict)
-                                else "engine_error"
-                            )
-                            error_message = str(
-                                err.get("message") if isinstance(err, dict) else err
-                            )[:300]
+                            self.svc.log(f"[call] {self.id} stream error: {str(err)[:500]}")
+                            fields = err if isinstance(err, dict) else {}
+                            error_code, error_message = _call_error(
+                                fields.get("code") or fields.get("type"), fields.get("status"))
                             break
 
                         for ch in obj.get("choices") or []:
@@ -1733,9 +1773,8 @@ class CallSession:
 
         except Exception as exc:                                    # noqa: BLE001
             if not turn.cancel_event.is_set() and not self.ended:
-                self.svc.log(f"[call] {self.id} turn {turn.id} failed: {type(exc).__name__}")
-                error_code = "internal"
-                error_message = str(exc) or type(exc).__name__
+                self.svc.log(f"[call] {self.id} turn {turn.id} failed: {exc!r}")
+                error_code, error_message = _call_error(status=0 if isinstance(exc, OSError) else None)
 
         # 4. Wait for queued TTS playback frames to finish streaming (unless cancelled/errored)
         interrupted = turn.cancel_event.is_set() or self.ended
@@ -1780,6 +1819,8 @@ class CallSession:
 
         if interrupted:
             turn_status = "interrupted"
+        elif error_code == "tts_timeout" and full_text:
+            turn_status = "partial"
         elif error_message is not None:
             turn_status = "error"
         elif tts_error is not None:
@@ -1816,11 +1857,6 @@ class CallSession:
         turn.finalized = True
 
         with self.lock:
-            if interrupted:
-                self._turns_interrupted += 1
-            else:
-                self._turns_completed += 1
-            self._tool_calls_total += len(tool_call_summaries)
             still_current = (self._active_turn is turn)
             if still_current:
                 self._active_turn = None
@@ -1837,6 +1873,7 @@ class CallSession:
 
         turn_done_ev: dict = {
             "type": "turn.done",
+            "status": turn_status,
             "turn_id": turn.id,
             "epoch": turn.epoch,
             "assistant_message_id": asst_mid,
@@ -2411,10 +2448,8 @@ class CallSession:
                         f"[call] {self.id} TTS unavailable (HTTP {exc.status}); continuing text-only"
                     )
                     self.tts_available = False
-                    msg = f"TTS unavailable (HTTP {exc.status})"
-                else:
-                    msg = f"TTS error: {exc}"
-                    self.svc.log(f"[call] {self.id} {msg}")
+                self.svc.log(f"[call] {self.id} speech HTTP {exc.status} {exc.code}: {exc}")
+                msg = "Speech is unavailable. You can read the reply in the transcript."
                 turn.tts_error = msg
                 err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                 try:
@@ -2428,8 +2463,8 @@ class CallSession:
                     turn.tts_done_event.set()
             except ValueError as exc:
                 if self.epoch == epoch and not turn.cancel_event.is_set() and not turn.tts_aborted and not self.ended:
-                    msg = str(exc) or "invalid TTS audio response"
-                    self.svc.log(f"[call] {self.id} TTS rejected non-audio payload: {msg}")
+                    self.svc.log(f"[call] {self.id} TTS rejected non-audio payload: {exc}")
+                    msg = "Speech playback failed. You can read the reply in the transcript."
                     turn.tts_error = msg
                     err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                     try:
@@ -2443,8 +2478,8 @@ class CallSession:
                         turn.tts_done_event.set()
             except Exception as exc:                                # noqa: BLE001
                 if self.epoch == epoch and not turn.cancel_event.is_set() and not turn.tts_aborted and not self.ended:
-                    msg = f"TTS stream failed: {type(exc).__name__}"
-                    self.svc.log(f"[call] {self.id} {msg}")
+                    self.svc.log(f"[call] {self.id} speech stream failed: {exc!r}")
+                    msg = "Speech was interrupted. You can read the reply in the transcript."
                     turn.tts_error = msg
                     err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                     try:
@@ -2485,7 +2520,7 @@ class CallManager:
         tts_any = any(m["tts_available"] for m in metas)
         default_model = omni[0] if omni else (ordered[0]["id"] if ordered else None)
         return {
-            "enabled": True,
+            "enabled": bool(metas),
             "protocol_version": PROTOCOL_VERSION,
             "omni_models": omni,
             "default_model": default_model,
@@ -2493,6 +2528,27 @@ class CallManager:
             "thinking_available": True,
             "tools_available": True,
         }
+
+    def _admission(self, requested, current):
+        if requested is not None and not isinstance(requested, str):
+            from chatd.service import ApiError
+            raise ApiError(400, "bad_request", "model must be a string")
+        raw = self.svc.engine.models()
+        chosen, speech, speech_loaded = select_call_model(raw, requested, current)
+        result = self.svc.call_availability(chosen, speech, speech_loaded)
+        if result["ready"] and "vision" in result:
+            # Fresh route evidence supersedes discovery hints, including after cold boot.
+            chosen.update(loaded=True, audio_in=True, vision=result["vision"], tts_available=True)
+            inputs = ["text", "audio"] + (["image"] if result["vision"] else [])
+            chosen["modalities"].update(input=inputs, audio_in=True, vision=result["vision"], tts=True)
+            speech_loaded = True
+        return chosen, speech, speech_loaded, result
+
+    def readiness(self, cid: str, requested: str | None) -> dict:
+        self.svc.conv(cid)
+        meta, _, _, result = self._admission(requested, self.svc.settings_of(cid).get("model"))
+        return {"model": meta["id"], "status": "ready" if result["ready"] else "waiting",
+                "availability": result}
 
     def start(self, cid: str, body: dict | None = None) -> dict:
         from chatd.service import ApiError
@@ -2507,12 +2563,9 @@ class CallManager:
             raise ApiError(400, "bad_request", "mode must be 'video' or 'audio'")
 
         # Resolve model metadata outside the ownership lock (avoids holding lock over HTTP)
-        raw_models = self.svc.engine.models()
-        chosen, tts_model, tts_ok = select_call_model(
-            raw_models,
-            body.get("model"),
-            settings.get("model"),
-        )
+        chosen, tts_model, tts_ok, result = self._admission(body.get("model"), settings.get("model"))
+        if not result["ready"]:
+            return {"status": "waiting", "model": chosen["id"], "availability": result}
         thinking = bool(body["thinking"]) if "thinking" in body else bool(settings.get("thinking", True))
         tools_enabled = bool(body["tools_enabled"]) if "tools_enabled" in body else bool(
             body.get("tools", True)
@@ -2566,7 +2619,7 @@ class CallManager:
 
         session._arm_unattached_timer()
         self.svc.log(f"[call] {session.id} started conv={cid} model={session.model} mode={mode}")
-        return session.view()
+        return dict(session.view(), availability=result)
 
     def get(self, cid: str, call_id: str) -> dict:
         from chatd.service import ApiError
@@ -2615,7 +2668,7 @@ class CallManager:
             "protocol_version": PROTOCOL_VERSION,
             "started_at": iso(row["started"]),
             "ended_at": iso(row["ended"]),
-            "stats": raw_stats,
+            "stats": {**stats_d, **_turn_totals(turns)},
             "turns": [_turn_row_view(r) for r in turns],
         }
 

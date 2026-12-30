@@ -4306,11 +4306,30 @@ tandem-call-stage.cs-host.is-minimized {
   box-shadow: var(--shadow-pop);
   z-index: 4;
 }
-.cs-cam-tools {
+.cs-preparing {
+  text-align: center;
+  padding: 18px;
+  gap: 10px;
+}
+.cs-stage-overlays {
   position: absolute;
-  top: 12px;
-  left: 12px;
-  z-index: 5;
+  inset: 12px 12px auto;
+  z-index: 8;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  max-height: calc(100% - 88px);
+  overflow-y: auto;
+  pointer-events: none;
+}
+.cs-stage-overlays > * {
+  min-width: 0;
+  max-width: 100%;
+  pointer-events: auto;
+  box-sizing: border-box;
+}
+.cs-cam-tools {
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -4327,6 +4346,7 @@ tandem-call-stage.cs-host.is-minimized {
   padding: 0 4px;
 }
 .cs-cam-select {
+  min-width: 0;
   height: 24px;
   max-width: 150px;
   padding: 0 6px;
@@ -4389,15 +4409,12 @@ tandem-call-stage.cs-host.is-minimized {
   font-size: var(--fs-xs);
 }
 .cs-notice {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 8;
+  justify-self: center;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(560px, calc(100% - 24px));
+  max-width: min(560px, 100%);
   padding: 6px 10px;
   border-radius: var(--radius);
   font-size: var(--fs-xs);
@@ -4414,13 +4431,8 @@ tandem-call-stage.cs-host.is-minimized {
   color: var(--err);
 }
 .cs-overlay-stack {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 6;
-  width: min(340px, calc(100% - 24px));
-  max-height: calc(100% - 96px);
-  overflow-y: auto;
+  justify-self: end;
+  width: min(340px, 100%);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -4928,9 +4940,7 @@ tandem-call-stage.cs-host.is-minimized {
     bottom: 66px;
   }
   .cs-overlay-stack {
-    width: calc(100% - 20px);
-    right: 10px;
-    top: 10px;
+    width: 100%;
   }
   .cs-dock {
     padding: 6px 8px;

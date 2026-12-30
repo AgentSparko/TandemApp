@@ -385,6 +385,13 @@ class EngineProbe:
         status, body = self.fetch(self.root + path, self.key, TIMEOUT_S)
         return body if status == 200 else None
 
+    def invalidate_load(self) -> None:
+        # Keep names and modalities discoverable during an outage.
+        with self._lock:
+            if self._cards:
+                self._cards = [dict(c, loaded=False) for c in self._cards]
+            self._caps = None
+
     def capabilities(self):
         """One load generation per request. Never reuse capacity across a reload."""
         if self.kind != "tandemllm":
@@ -393,9 +400,12 @@ class EngineProbe:
             raw = self._get("/v1/capabilities")
             doc = json.loads(raw) if raw else None
         except (ValueError, OSError, TypeError, RecursionError):
-            return None
+            doc = None
         if not isinstance(doc, dict) or doc.get("version") != "1.0":
+            self.invalidate_load()
             return None
+        if doc.get("ready") is not True:
+            self.invalidate_load()
         return doc
 
     def cached_capabilities(self, now: float, ttl: float = CARDS_EVERY_S) -> dict | None:
@@ -510,6 +520,7 @@ class EngineProbe:
         except Exception:                                            # noqa: BLE001
             data = None
         if not isinstance(data, list):
+            self.invalidate_load()
             return self._cards
         out = []
         for m in data:
@@ -543,7 +554,7 @@ class EngineProbe:
             card = {"id": m["id"], "name": t.get("label") or m["id"],
                     "model": t.get("model") or m["id"], "pack": t.get("pack") or "",
                     "ctx": t.get("context_length") or m.get("context_length")
-                    or m.get("max_model_len"), "loaded": t.get("loaded", True)}
+                    or m.get("max_model_len"), "loaded": t.get("loaded", m.get("loaded")) is True}
             if in_list is not None:
                 card["input_modalities"] = in_list
             if out_list is not None:
@@ -1203,6 +1214,7 @@ class AgentNode:
         self.rtt: float | None = None
         self._inv: dict | None = None
         self._inv_at = -INVENTORY_EVERY_S
+        self._eng_lock = threading.Lock()
         self._eng: list | None = None
         self._eng_at = -ENGINES_EVERY_S
 
@@ -1331,16 +1343,23 @@ class AgentNode:
 
     # ------------------------------------------------------------------ what it runs
     def agent_engines(self) -> list[dict]:
-        now = self.clock()
-        if self._eng is None or now - self._eng_at >= ENGINES_EVERY_S:
+        with self._eng_lock:
+            now = self.clock()
+            # A startup or an empty result needs a quick recheck. Do not retain a
+            # booting process for the normal 30 s inventory interval after it exits.
+            stable = self._eng and all(e.get("state") == "up" for e in self._eng)
+            if self._eng is not None and now - self._eng_at < (ENGINES_EVERY_S if stable else 2):
+                return self._eng
             self._eng_at = now
             try:
                 st, doc = self.client.json("GET", "/node/engines", timeout=TIMEOUT_S)
                 if st == 200 and isinstance(doc, dict):
                     self._eng = [e for e in doc.get("engines") or [] if isinstance(e, dict)]
+                    return self._eng
             except Exception:                                        # noqa: BLE001
                 pass
-        return self._eng or []
+            self._eng = []
+            return self._eng
 
     def forget_engines(self) -> None:
         """The agent's engine list is read again at the next look (a job there just ended)."""
@@ -1598,3 +1617,18 @@ def _run(argv: list[str]) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
+
+STARTING_STATES = ("starting", "loading", "restarting")
+
+
+def engine_lifecycle(src, backend: dict, http: str) -> dict:
+    """Only the owning node can confirm startup. Match by configured port."""
+    port = urllib.parse.urlsplit(backend["url"]).port
+    if isinstance(src, AgentNode):
+        return next((e for e in src.agent_engines() if e.get("port") == port), {})
+    if isinstance(src, LocalNode) and http != "up" and backend["kind"] == "tandemllm" and port:
+        from proxy.nodeengines import external_start
+        found = external_start(port)
+        if found:
+            return {"state": "starting", "startup_age_s": found[1]}
+    return {}

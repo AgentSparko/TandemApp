@@ -1246,7 +1246,7 @@ export class MockChatBackend implements ChatBackend {
           later(delay + 260, () => {
             if (activeEpoch !== ep) return;
             emitJson({ type: 'tts.end', epoch: ep, ttfa_ms: 210, rtf: 0.28 });
-            emitJson({ type: 'turn.done', turn_id: turnId, epoch: ep, assistant_message_id: localId('m'), text: reply, reasoning: wantThink ? 'Checking live context and formulating a brief spoken answer.' : '', tool_calls: [], interrupted: false, ttfa_ms: 210, tts_rtf: 0.28 });
+            emitJson({ type: 'turn.done', status: 'completed', turn_id: turnId, epoch: ep, assistant_message_id: localId('m'), text: reply, reasoning: wantThink ? 'Checking live context and formulating a brief spoken answer.' : '', tool_calls: [], interrupted: false, ttfa_ms: 210, tts_rtf: 0.28 });
             emitJson({ type: 'state', state: 'listening', epoch: ep });
           });
         }

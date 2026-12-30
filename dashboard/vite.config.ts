@@ -1,21 +1,25 @@
-import { defineConfig } from 'vite';
+import { defineConfig, runnerImport } from 'vite';
 import { minifySync, type Plugin } from 'vite';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-// The mock harness is a dev/preview middleware only. It is loaded through a dynamic
-// import inside the plugin hooks, so nothing from `mock/` is ever part of `dist/` (the build
-// test in tests/build.test.ts checks that).
+// Let Vite load the mock TypeScript and JSON only in mock mode. Native config
+// loading then needs no knowledge of the dashboard's bundler-only imports.
+async function mockMiddleware() {
+  const path = fileURLToPath(new URL('./mock/server.ts', import.meta.url));
+  const { module } = await runnerImport<typeof import('./mock/server.ts')>(path);
+  return module.createMockMiddleware();
+}
+
 function mockPlugin(): Plugin {
   return {
     name: 'qse-mock-harness',
     async configureServer(server) {
-      const { createMockMiddleware } = await import('./mock/server.ts');
-      server.middlewares.use(createMockMiddleware());
+      server.middlewares.use(await mockMiddleware());
     },
     async configurePreviewServer(server) {
-      const { createMockMiddleware } = await import('./mock/server.ts');
-      server.middlewares.use(createMockMiddleware());
+      server.middlewares.use(await mockMiddleware());
     },
   };
 }

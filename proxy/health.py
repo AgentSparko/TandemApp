@@ -99,6 +99,11 @@ def probe(backend: dict, key: str | None, log=None) -> dict:
     return out
 
 
+def unloaded(card: dict) -> dict:
+    meta = card.get("tandem") if isinstance(card.get("tandem"), dict) else {}
+    return dict(card, loaded=False, tandem=dict(meta, loaded=False))
+
+
 class Health:
     """The poller: one thread, every backend in turn."""
 
@@ -133,6 +138,13 @@ class Health:
                 self._due[k] = 0.0
                 self._models_due[k] = 0.0
         self._wake.set()
+
+    def invalidate_load(self, bid: str) -> None:
+        """Keep discovery metadata but withdraw a previous positive load claim."""
+        doc = self.docs.get(bid)
+        if doc:
+            cards = [unloaded(m) for m in doc.get("data") or [] if isinstance(m, dict)]
+            self.docs[bid] = dict(doc, data=cards)
 
     def view(self, bid: str) -> dict:
         s = self.state.get(bid) or {}
@@ -176,7 +188,9 @@ class Health:
         else:
             r = probe(b, key, log=self.svc.log)
         now = self.clock()
-        if r.get("doc") is not None:
+        if not r["ok"]:
+            self.invalidate_load(bid)
+        elif r.get("doc") is not None:
             self.docs[bid] = r["doc"]
         prev = self.state.get(bid) or {}
         st = "up" if r["ok"] else "down"

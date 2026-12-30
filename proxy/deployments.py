@@ -832,6 +832,7 @@ class Deployments:
                                              if fb not in mine and fb[0] != m0["backend"]
                                              and fb[0] not in bad]
         r.deployment = rec["id"]
+        r.routable = m0["routable"]
         r.no_replay = constrained(body)
         if key is not None:
             r.on_served = lambda got, did=rec["id"], k=key: self._served(did, k, got)

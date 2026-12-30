@@ -76,7 +76,7 @@ def default_max_output(cls, m: dict) -> int | None:
 
 class Route:
     __slots__ = ("backend", "model", "public", "fallbacks", "price", "rule", "deployment",
-                 "no_replay", "on_served")
+                 "no_replay", "on_served", "routable")
 
     def __init__(self, backend: str, model: str, public: str, fallbacks=(), price=None,
                  rule=None):
@@ -88,6 +88,7 @@ class Route:
         self.rule = rule
         # SRV-731 (proxy/deployments.py): the deployment a request goes to, whether a member that
         # took its body may hand it on (a constrained request: never), the turn's callback
+        self.routable = True
         self.deployment = None
         self.no_replay = False
         self.on_served = None

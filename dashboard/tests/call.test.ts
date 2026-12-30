@@ -1803,3 +1803,150 @@ describe('Speaker-safe echo guard, post-playback echo-tail cooldown, and iOS Saf
     await ctrl.end();
   });
 });
+
+describe('Call readiness and terminal outcomes', () => {
+  function waiting(state: 'standby' | 'waking' | 'loading' | 'busy' | 'unavailable' | 'failed') {
+    return {
+      status: 'waiting' as const, model: 'qwen-omni',
+      availability: { state, ready: false, node_id: 'node-a', reason: state, retry_after_s: 4, can_wake: state === 'standby' },
+    };
+  }
+
+  it('waits from second 120 to 164 without capture or inference, then connects to the selected model', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', { mediaDevices: {} });
+    const { ctrl, socket, backend, audio, capture } = makeSessionRig();
+    try {
+      const start = vi.mocked(backend.startCall);
+      for (let i = 0; i < 11; i++) start.mockResolvedValueOnce(waiting('loading'));
+      await ctrl.start('conv_01', { model: 'qwen-omni' });
+      await vi.advanceTimersByTimeAsync(43_999);
+      expect(ctrl.snapshot.phase).toBe('waiting');
+      expect(ctrl.snapshot.model).toBe('qwen-omni');
+      expect(ctrl.snapshot.callId).toBeNull();
+      expect(start).toHaveBeenCalledTimes(11);
+      await ctrl.toggleCamera();
+      await ctrl.toggleScreen();
+      await ctrl.sendText('discard');
+      for (let i = 0; i < 8; i++) ctrl.handleMicChunk(sineInt16(1600, 0.3));
+      expect(audio.startMic).not.toHaveBeenCalled();
+      expect(capture.startCamera).not.toHaveBeenCalled();
+      expect(capture.startScreen).not.toHaveBeenCalled();
+      expect(capture.startSampling).not.toHaveBeenCalled();
+      expect(backend.callWsUrl).not.toHaveBeenCalled();
+      expect(socket.sentBinary).toEqual([]);
+      expect(socket.sentText).toEqual([]);
+      expect(ctrl.snapshot.turnsFailed).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(start).toHaveBeenCalledTimes(12);
+      expect(start.mock.calls.every(([, options]) => options?.model === 'qwen-omni')).toBe(true);
+      socket.onopen?.();
+      expect(ctrl.snapshot.phase).toBe('listening');
+      expect(audio.startMic).toHaveBeenCalledOnce();
+      expect(capture.startCamera).toHaveBeenCalledOnce();
+      expect(socket.sentText).toEqual([]);
+    } finally {
+      await ctrl.end();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('only wakes on request, polls through waking and busy, and cancels polling on teardown', async () => {
+    vi.useFakeTimers();
+    const { ctrl, backend, audio } = makeSessionRig();
+    try {
+      backend.wakeCallNode = vi.fn(async () => undefined);
+      const start = vi.mocked(backend.startCall);
+      start.mockResolvedValueOnce(waiting('standby')).mockResolvedValueOnce(waiting('waking')).mockResolvedValueOnce(waiting('busy'));
+      await ctrl.start('conv_01');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(start).toHaveBeenCalledOnce();
+      expect(backend.wakeCallNode).not.toHaveBeenCalled();
+      await ctrl.wake();
+      expect(backend.wakeCallNode).toHaveBeenCalledWith('node-a');
+      expect(ctrl.snapshot.availability?.state).toBe('waking');
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(ctrl.snapshot.availability?.state).toBe('busy');
+      await ctrl.end();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(start).toHaveBeenCalledTimes(3);
+      expect(backend.endCall).not.toHaveBeenCalled();
+      expect(audio.startMic).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['failed', 'unavailable'] as const)('does not open a socket for %s', async state => {
+    const { ctrl, backend, audio, capture } = makeSessionRig();
+    vi.mocked(backend.startCall).mockResolvedValueOnce(waiting(state));
+    await ctrl.start('conv_01');
+    expect(ctrl.snapshot.phase).toBe('error');
+    expect(ctrl.snapshot.error).toMatch(/retry/i);
+    expect(backend.callWsUrl).not.toHaveBeenCalled();
+    expect(audio.startMic).not.toHaveBeenCalled();
+    expect(capture.startCamera).not.toHaveBeenCalled();
+    await ctrl.end();
+  });
+
+  it('counts outcomes once, including empty errors, and disables VAD and uploads in error', async () => {
+    const { ctrl, socket } = makeSessionRig();
+    await ctrl.start('conv_01');
+    socket.onopen?.();
+    const done = (epoch: number, status: 'error' | 'partial' | 'completed' | 'interrupted') => socket.emitServerJson({
+      type: 'turn.done', status, epoch, turn_id: String(epoch), text: '', reasoning: '',
+      assistant_message_id: null, tool_calls: [], interrupted: status === 'interrupted', ttfa_ms: null, tts_rtf: null,
+    });
+    for (const epoch of [1, 2]) {
+      socket.emitServerJson({ type: 'turn.error', epoch, code: 'connect_error', message: '[Errno 111] 203.0.113.1:8000' });
+      done(epoch, 'error');
+      socket.emitServerJson({ type: 'state', epoch, state: 'error' });
+    }
+    done(2, 'error');
+    expect(ctrl.snapshot).toMatchObject({ turnsFailed: 2, turnsCompleted: 0, phase: 'error' });
+    expect(ctrl.snapshot.error).not.toMatch(/Errno|203\.0|8000/);
+    for (let i = 0; i < 5; i++) ctrl.handleMicChunk(sineInt16(1600, 0.3));
+    await ctrl.sendText('ignored');
+    expect(ctrl.snapshot.micSpeaking).toBe(false);
+    expect(socket.sentBinary).toEqual([]);
+    expect(socket.sentText).toEqual([]);
+    done(3, 'partial');
+    done(4, 'completed');
+    done(0, 'interrupted');
+    expect(ctrl.snapshot).toMatchObject({ turnsFailed: 2, turnsCompleted: 1, turnsPartial: 1, turnsInterrupted: 1 });
+    await ctrl.end();
+  });
+
+  it('renders Screen only with getDisplayMedia, and keeps notices and camera controls in one stack', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { ctrl } = makeSessionRig();
+    const stage = new TandemCallStage();
+    // Read the active Lit template branches without requiring browser APIs in this Node suite.
+    function markup(value: unknown): string {
+      if (Array.isArray(value)) return value.map(markup).join('');
+      if (!value || typeof value !== 'object' || !('strings' in value)) return typeof value === 'string' ? value : '';
+      const t = value as { strings: string[]; values: unknown[] };
+      return t.strings.map((part, i) => part + markup(t.values[i])).join('');
+    }
+    Object.assign(stage, { controller: ctrl, snap: { ...ctrl.snapshot, phase: 'listening', cameraOn: true, error: 'Test', mediaNotice: 'Warning' } });
+    try {
+      for (const navigator of [undefined, { mediaDevices: {} }]) {
+        vi.stubGlobal('navigator', navigator);
+        expect(markup(stage.render())).not.toContain('>Screen<');
+      }
+      vi.stubGlobal('navigator', { mediaDevices: { getDisplayMedia: vi.fn() } });
+      const html = markup(stage.render());
+      expect(html).toContain('>Screen<');
+      expect(html).toMatch(/cs-stage-overlays[\s\S]*cs-notice-warn[\s\S]*cs-notice-err[\s\S]*cs-cam-tools[\s\S]*cs-captions-bar/);
+      Object.assign(stage, { snap: { ...ctrl.snapshot, phase: 'error' } });
+      expect(markup(stage.render())).toContain('Retry');
+      expect(markup(stage.render())).not.toContain('Speak naturally');
+      Object.assign(stage, { snap: { ...ctrl.snapshot, phase: 'waiting', availability: waiting('loading').availability } });
+      expect(markup(stage.render())).toContain('Loading the voice and vision model');
+      expect(markup(stage.render())).toContain('Cancel');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

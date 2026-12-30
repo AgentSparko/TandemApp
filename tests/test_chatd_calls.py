@@ -239,6 +239,9 @@ class _MockOmniEngine:
                 },
             },
         ]
+        for model in self.models:
+            model.setdefault("tandem", {}).setdefault("loaded", True)
+        self.capabilities = None
         self.chat_requests: list[dict] = []
         self.speech_requests: list[dict] = []
         self.chat_aborts = 0
@@ -274,6 +277,8 @@ class _MockOmniEngine:
                 self.wfile.write(raw)
 
             def do_GET(self):
+                if self.path == "/v1/capabilities" and eng.capabilities is not None:
+                    return self._send_json(200, eng.capabilities)
                 if self.path.startswith("/v1/models"):
                     return self._send_json(200, {"object": "list", "data": eng.models})
                 if self.path == "/health":
@@ -1507,6 +1512,7 @@ def test_tts_timeout_aborts_stream_drains_clauses_and_emits_error():
 
             terr = next(e for e in evs if e["type"] == "turn.error")
             assert terr["code"] == "tts_timeout"
+            assert next(e for e in evs if e["type"] == "turn.done")["status"] == "partial"
             state_err = next(e for e in evs if e["type"] == "state" and e["state"] == "error")
             assert state_err["epoch"] > 1  # epoch bumped to invalidate timed-out turn audio!
 
@@ -2076,6 +2082,7 @@ def test_tts_synthesis_error_bumps_epoch_drains_queue_and_persists_partial_turn(
             assert terr["epoch"] > 1  # epoch bumped!
             tdone = next(e for e in evs if e.get("type") == "turn.done")
             assert tdone.get("tts_error"), tdone
+            assert tdone["status"] == "partial" and "tts crashed" not in json.dumps(evs)
             state_l = next(e for e in reversed(evs) if e.get("type") == "state" and e.get("state") == "listening")
             assert state_l["epoch"] > 1
 
@@ -2087,6 +2094,7 @@ def test_tts_synthesis_error_bumps_epoch_drains_queue_and_persists_partial_turn(
             st_g, view, _ = c.call("GET", f"/conversations/{cid}/calls/{info['call_id']}")
             assert st_g == 200 and len(view["turns"]) == 1
             assert view["turns"][0]["status"] == "partial"
+            assert view["stats"]["turns_partial"] == 1 and view["stats"]["turns_completed"] == 0
             assert view["turns"][0]["stats"]["tts_error"]
         finally:
             ws.close()
@@ -2267,7 +2275,8 @@ def test_displaced_ws_expected_ws_setup_exception_and_turn_exception_cleanup():
                 timeout=5.0,
             )
             assert any(
-                e.get("type") == "turn.error" and "prompt builder crashed" in e.get("message", "")
+                e.get("type") == "turn.error" and e.get("code") == "engine_error"
+                and "prompt builder crashed" not in e.get("message", "")
                 for e in evs_c
             ), evs_c
             tdone_c = next(e for e in evs_c if e.get("type") == "turn.done")
@@ -2625,3 +2634,198 @@ def test_call_system_prompt_invariant_and_post_tool_speaking_state():
 
 
 
+
+
+def test_call_selection_never_invents_operational_readiness():
+    other = {"id": "other-omni", "loaded": True}
+    for cards in ([], [{"id": "selected-omni"}],
+                  [{"id": "selected-omni", "tandem": {"loaded": False}}, other]):
+        chosen, _, speech = select_call_model(cards, "selected-omni", None)
+        assert chosen["id"] == "selected-omni"
+        assert not chosen["loaded"] and not speech
+    assert not inspect_model_modalities({"id": "minicpm-o-test"})["loaded"]
+    for listing in (cards, [other]):
+        chosen, _, _ = select_call_model(listing, None, "selected-omni")
+        assert chosen["id"] == "selected-omni" and not chosen["loaded"]
+
+
+def _in_process_call(tmp_path):
+    """Use the production session, SQLite store and workers without a listening socket."""
+    engine = Engine("http://localhost/chat-engine")
+    model = "selected-omni"
+    engine.models = lambda: [{"id": model, "loaded": True}, {"id": "other-omni", "loaded": True}]
+    state = {"state": "ready", "ready": True, "vision": True, "node_id": "node-a",
+             "reason": "model_ready", "can_wake": False, "retry_after_s": None}
+
+    def get(path, timeout=3):
+        if path.startswith("/v1/calls/readiness?"):
+            return 200, dict(state)
+        return 404, {}
+
+    engine.get_json = get
+    engine.facts = lambda: {}
+    svc = Service(str(tmp_path), engine.base, engine=engine, titles=False)
+    svc.sandboxes.available = lambda: False  # no local container runtime in the call fixture
+    cid = svc.create({"settings": {"model": model}})["id"]
+    return svc, cid, state
+
+
+def test_call_cold_start_admission_and_recheck(tmp_path):
+    svc, cid, state = _in_process_call(tmp_path)
+    opts = {"model": "selected-omni", "tools_enabled": False}
+    try:
+        # Discovery keeps reporting loaded, even 120 seconds into a cold boot.
+        for value in ("standby", "waking", "loading", "busy", "failed", "unavailable"):
+            state.update(state=value, ready=False, can_wake=value == "standby", retry_after_s=5)
+            assert svc.calls.readiness(cid, opts["model"])["availability"] == state
+            assert svc.calls.start(cid, opts) == {
+                "status": "waiting", "model": opts["model"], "availability": state}
+            assert not svc.calls.by_id and not svc.store.all("SELECT * FROM call_sessions")
+        state.update(state="ready", ready=True)
+        started = svc.calls.start(cid, opts)
+        session = svc.calls.by_id[started["call_id"]]
+        events = []
+        session._send_json = events.append
+        state.update(state="loading", ready=False)
+        session._update_settings({"model": "other-omni"})
+        assert session.model == opts["model"]
+        session._mic_buf.extend(b"\x00\x01")
+        session._commit_input({"text": "never replay"})
+        assert events[-1]["state"] == "error" and not session._mic_buf
+        assert not svc.store.all("SELECT * FROM call_turns")
+        assert session.end()["stats"]["turns_failed"] == 0
+    finally:
+        svc.close()
+
+
+def test_call_two_connect_errors_reconcile_session_and_wire(tmp_path):
+    from chatd.engine import EngineError
+
+    svc, cid, state = _in_process_call(tmp_path)
+    diagnostic = "[Errno 111] 203.0.113.1:8000"
+    logs, events = [], []
+    svc._log = logs.append
+
+    def fail(*args, **kwargs):
+        raise EngineError(502, diagnostic, True, code="connect_error")
+
+    svc.engine.stream = fail
+    try:
+        view = svc.calls.start(cid, {"tools_enabled": False})
+        session = svc.calls.by_id[view["call_id"]]
+        session._send_json = events.append
+        for _ in range(2):
+            session._commit_input({"text": "test"})
+            session._turn_thread.join(timeout=3)
+            assert not session._turn_thread.is_alive()
+        assert [e["status"] for e in events if e["type"] == "turn.done"] == ["error", "error"]
+        assert [e["code"] for e in events if e["type"] == "turn.error"] == ["connect_error"] * 2
+        assert diagnostic not in json.dumps(events) and any(diagnostic in line for line in logs)
+        for result in (session.view(), session.end(), svc.calls.get(cid, session.id)):
+            assert result["stats"]["turns_completed"] == 0 and result["stats"]["turns_failed"] == 2
+            assert diagnostic not in json.dumps(result)
+        stored = svc.store.one("SELECT stats FROM call_sessions WHERE id=?", (session.id,))
+        assert json.loads(stored["stats"])["turns_failed"] == 2
+        # A stale historical aggregate must never override finalized rows.
+        svc.store.run("UPDATE call_sessions SET stats=? WHERE id=?", ('{"turns_completed":2}', session.id))
+        assert svc.calls.get(cid, session.id)["stats"]["turns_completed"] == 0
+    finally:
+        svc.close()
+
+
+def test_call_readiness_distinct_routes_and_unroutable_member(monkeypatch):
+    from proxy import chatengine
+    from proxy.health import Health
+    from proxy.route import Route
+    from proxy.service import Service as ProxyService
+
+    svc = object.__new__(ProxyService)
+    svc.cfg = SimpleNamespace(backend=lambda bid: {"id": bid, "enabled": True})
+    svc.health = Health(svc)
+    svc.health.docs["voice"] = {"data": [{"id": "speaker", "loaded": True}]}
+    chat, speech = Route("vision", "listener", "call"), Route("voice", "speaker", "call")
+    svc.resolve = lambda body, path: speech if path == "/v1/audio/speech" else chat
+    seen = []
+    voice_status = 503
+
+    def fetch(service, backend, method, path, timeout):
+        assert 0 < timeout <= 1.5
+        voice = backend["id"] == "voice"
+        seen.append((backend["id"], path))
+        if path == "/v1/models":
+            return 200, json.dumps({"data": [{"id": "speaker" if voice else "listener"}]}).encode()
+        if voice and voice_status != 200:
+            return voice_status, b'{}'
+        return 200, json.dumps({"ready": True, "features": {"tts": voice, "audio_in": not voice,
+                                                               "vision": not voice}}).encode()
+
+    monkeypatch.setattr(chatengine, "call", fetch)
+    assert svc.call_readiness("call", "call")["state"] == "unavailable"
+    assert ("voice", "/v1/capabilities") in seen and not svc.health.docs["voice"]["data"][0]["loaded"]
+    voice_status = 200
+    assert svc.call_readiness("call", "call")["ready"]
+    speech.routable = False
+    assert svc.call_readiness("call", "call")["reason"] == "member_not_serving"
+
+
+def test_call_gateway_http_wait_then_ready():
+    from proxy_util import Proxy
+
+    engine = _MockOmniEngine()
+    engine.capabilities = {"version": "1.0", "ready": False, "reasons": ["weights_loading"]}
+    url = engine.start()
+    try:
+        with Proxy() as px:
+            px.svc.cfg.create_backend({"id": "local-voice", "kind": "tandemllm", "label": "Voice",
+                                       "url": url + "/v1"})
+            px.svc.health.check(px.svc.cfg.backend("local-voice"))
+            from proxy import app, tokens
+            key = app.STATE["accounts"].tokens.mint_service(
+                tokens.CHATD_SERVICE, tokens.CHATD_SCOPES, memory_user=tokens.CHATD_LABEL)
+            chat = Chat(engine_url=f"http://127.0.0.1:{px.port}/chat-engine", engine_key=key)
+            try:
+                cid = chat.new()
+                path = f"/conversations/{cid}/calls"
+                model = "minicpm-o-4.5"
+                status, result, _ = chat.call("GET", path + "/readiness?model=" + model)
+                assert status == 200 and result["availability"]["state"] == "loading", result
+                status, result, _ = chat.call("POST", path, {"model": model})
+                assert status == 202 and result["status"] == "waiting", result
+                assert not chat.svc.store.all("SELECT * FROM call_sessions")
+                assert not engine.chat_requests and not engine.speech_requests
+                engine.capabilities.update(ready=True, reasons=[], features={
+                    "audio_in": True, "tts": True, "vision": True})
+                status, result, _ = chat.call("POST", path, {"model": model})
+                assert status == 201 and result["availability"]["ready"] and result["model"] == model, result
+                chat.call("DELETE", path + "/" + result["call_id"])
+            finally:
+                chat.close()
+    finally:
+        engine.close()
+
+
+def test_end_before_worker_finalization_reconciles_interrupted(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    started, release = threading.Event(), threading.Event()
+
+    def delayed_stream(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        raise ConnectionError("closed")
+
+    svc.engine.stream = delayed_stream
+    try:
+        view = svc.calls.start(cid, {"tools_enabled": False})
+        session = svc.calls.by_id[view["call_id"]]
+        session._commit_input({"text": "test"})
+        assert started.wait(3)
+        session.end()
+        release.set()
+        session._turn_thread.join(timeout=3)
+        stored = svc.store.one("SELECT stats FROM call_sessions WHERE id=?", (session.id,))
+        assert json.loads(stored["stats"])["turns_interrupted"] == 1
+        stats = svc.calls.get(cid, session.id)["stats"]
+        assert stats["turns_interrupted"] == 1 and stats["turns_completed"] == stats["turns_failed"] == 0
+    finally:
+        release.set()
+        svc.close()

@@ -101,8 +101,6 @@ def test_the_pin_reads():
         assert re.fullmatch(r"[0-9a-f]{40}", pin.get(name, "")), (name, pin)
     for key in ("engine_api", "ext_api", "ctl_api", "pair_api"):
         assert re.fullmatch(r"[0-9]+\.[0-9]+", pin.get(key, "")), (key, pin)
-    return (f"engine {pin['engine_commit'][:12]}, engine API {pin['engine_api']}, "
-            f"ext {pin['ext_api']}, ctl {pin['ctl_api']}, pair {pin['pair_api']}")
 
 
 def test_the_copy_is_the_pinned_tree():
@@ -115,7 +113,6 @@ def test_the_copy_is_the_pinned_tree():
                        f"or is not the engine's at {pin['engine_commit'][:12]}; copy the folders "
                        f"again from that commit (or a newer one) and write PIN anew")
     assert not bad, bad
-    return " ".join(f"{n} {pin[n][:12]}" for n in FOLDERS)
 
 
 def test_the_versions_agree():
@@ -132,7 +129,6 @@ def test_the_versions_agree():
     with open(os.path.join(CONTRACTS, "engine-pair-v1", "README.md"), "rb") as f:
         pair = engine_pin_check.version_of("README.md", f.read())
     assert pair and pin["pair_api"] == pair, (pin["pair_api"], pair)
-    return f"engine API {api} = SPEAKS, ext {ext}, ctl {ctl['version']}, pair {pair}"
 
 
 def test_the_hasher_sees_every_edit():
@@ -164,7 +160,6 @@ def test_the_hasher_sees_every_edit():
         assert tree_id(top) != base, "a removed file"
         # PIN is left out only at the folder's top
         assert tree_id(src) == tree_id(src, leave_out=("PIN",))
-    return "edit, new, removed and mode change seen; a cache file not"
 
 
 def test_head_matches_the_disk():
@@ -172,7 +167,7 @@ def test_head_matches_the_disk():
                             capture_output=True, text=True)
     if inside.returncode != 0 or os.path.realpath(inside.stdout.strip()) != os.path.realpath(ROOT):
         print("    (no checkout here: the disk is the copy under test)")
-        return "no checkout"
+        return
     for name in ("engine-ext-v1", "engine-ctl-v1", "engine-pair-v1"):
         git = subprocess.run(["git", "-C", ROOT, "rev-parse", f"HEAD:contracts/{name}"],
                              capture_output=True, text=True)
@@ -180,7 +175,6 @@ def test_head_matches_the_disk():
         got = git.stdout.strip()
         assert got == tree_id(os.path.join(CONTRACTS, name)), (name, got)
         assert got == read_pin()[name], (name, got)
-    return "HEAD's engine-ext-v1, engine-ctl-v1 and engine-pair-v1 are the disk's"
 
 
 if __name__ == "__main__":

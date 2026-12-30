@@ -392,3 +392,123 @@ def test_node_gpu_summary_schema_is_explicitly_typed():
         "util": 55.0, "temp_c": 52.0, "power_w": 90.0,
     }, gpu_item, root=CONTRACT)
     assert contract_check.validate({"index": 0, "unknown_garbage": True}, gpu_item, root=CONTRACT)
+
+
+def test_external_engine_process_requires_matching_executable_port_and_live_state(tmp_path, monkeypatch):
+    from proxy import nodeengines
+
+    proc = tmp_path / "proc"
+    pid = proc / "123"
+    pid.mkdir(parents=True)
+    (proc / "uptime").write_text("164.0 0.0")
+    (pid / "stat").write_text("123 (tengine_serve) S " + "0 " * 18 + "0")
+    (pid / "exe").symlink_to("/opt/bin/tengine_serve")
+    (pid / "cmdline").write_bytes(b"tengine_serve\0--port\x008123\0")
+    external = nodeengines.external_start
+    monkeypatch.setattr(nodeengines, "external_start", lambda port: external(port, proc))
+    engine = nodeengines.Engine({"id": "ext", "port": 8123}, str(tmp_path))
+    engines = nodeengines.Engines([engine])
+    monkeypatch.setattr(engines, "health", lambda e: None)
+    assert engines.view_one(engine)["state"] == "starting"
+    assert engines.view_one(engine)["startup_age_s"] == 164
+    for args in (b"tengine_serve\0--port=81230\0", b"tengine_serve\0--other-port=8123\0"):
+        (pid / "cmdline").write_bytes(args)
+        assert engines.view_one(engine)["state"] == "down"
+    (pid / "cmdline").write_bytes(b"tengine_serve\0--port=8123\0")
+    (pid / "stat").write_text("123 (tengine_serve) Z " + "0 " * 19)
+    assert engines.view_one(engine)["state"] == "down"
+    (pid / "exe").unlink()
+    assert engines.view_one(engine)["state"] == "down"
+
+
+def test_failed_discovery_and_capabilities_clear_loaded_cards():
+    response = [200, b'{"data":[{"id":"omni","tandem":{"loaded":true}},{"id":"unknown"}]}']
+    probe = nodesource.EngineProbe({"id": "engine", "kind": "tandemllm", "url": "http://localhost/v1"},
+                                   fetch=lambda *args: tuple(response))
+    assert [m["loaded"] for m in probe.cards(0)] == [True, False]
+    response[0] = 503
+    assert probe.capabilities() is None
+    assert not probe.cards(1)[0]["loaded"]
+    response[0] = 200
+    assert probe.cards(31)[0]["loaded"]
+    response[0] = 502
+    assert not probe.cards(62)[0]["loaded"] and not probe.cards(63)[0]["loaded"]
+
+
+@pytest.mark.parametrize("stop,age", [("down", 165), ("starting", 240), ("up", 164)])
+def test_bounded_cold_start_watch_and_summary(tmp_path, monkeypatch, stop, age):
+    from proxy import fleetstate
+
+    clock = [1000.]
+    store = fleetstore.Store(str(tmp_path / "watch.db"), clock=lambda: clock[0]).open()
+    watch = fleetwatch.Watch(store, clock=lambda: clock[0], log=lambda m: None)
+    engine = {"id": "eng", "label": "Engine", "state": "starting"}
+    node = {"id": "node", "alias": "Node", "status": "up", "status_text": "up", "engines": [engine]}
+    member = {"node": "node", "backend": "eng", "routable": False}
+    dep = {"state": "serving", "status": "degraded", "member_states": [member]}
+    backend = {"id": "eng", "state": "down", "enabled": True}
+    op = {"backend": "eng", "http": "starting"}
+    node["operational"] = {"engines": [op]}
+    fleet = SimpleNamespace(ensure_local=lambda: None, nodes=lambda now: [node], watch=watch,
+                            deployments=lambda: [dep], svc=SimpleNamespace(backends_view=lambda: [backend]))
+    monkeypatch.setattr(fleetstate, "duplicate_local_nodes", lambda f: [])
+    try:
+        for t in (0, 60, 120, 163):
+            clock[0] = 1000 + t
+            watch.observe(clock[0], {"nodes": [node]})
+            assert not watch.alerts()
+            assert fleetstate.fleet_summary(fleet, clock[0])["readiness"] == "restarting"
+        dep["member_states"].append({"node": "other", "backend": "dead", "routable": False})
+        assert fleetstate.fleet_summary(fleet, clock[0])["readiness"] == "degraded"
+        dep["member_states"].pop()
+        clock[0] = 1000 + age
+        engine["state"] = stop
+        watch.observe(clock[0], {"nodes": [node]})
+        if stop == "up":
+            assert not watch.alerts()
+        else:
+            assert [a["id"] for a in watch.alerts()] == ["engine-down:eng"]
+            op["http"] = watch.engines["eng"]["state"]
+            assert fleetstate.fleet_summary(fleet, clock[0])["readiness"] == "degraded"
+    finally:
+        store.close()
+
+
+def test_call_readiness_on_demand_and_confirmed_startup(tmp_path, monkeypatch):
+    from proxy import chatengine
+    from proxy.health import Health
+    from proxy.route import Route
+    from proxy.service import Service
+
+    clock = [1000.]
+    store = fleetstore.Store(str(tmp_path / "watch.db"), clock=lambda: clock[0]).open()
+    watch = fleetwatch.Watch(store, clock=lambda: clock[0], log=lambda m: None)
+    backend = {"id": "eng", "enabled": True}
+    row = {"id": "node", "availability_policy": "on_demand", "wol_mac": "02:00:00:00:00:01"}
+    node = {"row": row, "src": object(), "status": "off", "probes": []}
+    ctx = {"nodes": {"node": node}, "by_backend": {"eng": "node"}}
+    fleet = SimpleNamespace(watch=watch, clock=lambda: clock[0], waking_until={},
+                            deps=SimpleNamespace(_context=lambda age: ctx))
+    svc = object.__new__(Service)
+    svc.cfg = SimpleNamespace(nodes=lambda: [row], backend=lambda bid: backend)
+    svc.resolve = lambda body, path: Route("eng", "omni", "omni")
+    svc.health = Health(svc)
+    lifecycle = {"state": "down"}
+    monkeypatch.setattr(nodesource, "engine_lifecycle", lambda *args: lifecycle)
+    monkeypatch.setattr(chatengine, "call", lambda *args, **kwargs: (0, b""))
+
+    def check():
+        return svc.call_readiness("omni", "omni", fleet)
+
+    try:
+        assert check()["state"] == "standby" and check()["can_wake"]
+        fleet.waking_until["node"] = clock[0] + 240
+        assert check()["state"] == "waking" and not check()["can_wake"]
+        node["status"] = "up"
+        assert check()["state"] == "unavailable"
+        lifecycle.update(state="starting", startup_age_s=164)
+        assert check()["state"] == "loading"
+        clock[0] += 76
+        assert check()["state"] == "failed"
+    finally:
+        store.close()

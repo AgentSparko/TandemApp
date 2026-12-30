@@ -161,7 +161,6 @@ def test_stopped_engine_start(tmp_path, monkeypatch):
         assert [e["id"] for e in all_["engines"]] == [hid] and all_["controller"]["id"] == "controller"
         assert set(all_["actions"]) == set(fleethealth.ACTIONS)
         assert all_["setup"]["engines"] == 1 and not all_["setup"]["needs_setup"]
-    return "stopped engine: the sentence and Start; Start clears it, audited"
 
 
 # ---------------------------------------------------------------------------- 2 Gherkin: host key
@@ -197,7 +196,6 @@ def test_changed_host_key(tmp_path, monkeypatch):
         assert d["finding"]["code"] == "host_key_changed"
         # nothing changed on the host or here: the pin is the old key
         assert [c["tokens"][:1] for c in r.calls()].count(["start"]) == 0
-    return "both fingerprints, only the how-to, Start and Rotate refused, no token sent"
 
 
 # ---------------------------------------------------------------------------- 3 every finding
@@ -360,8 +358,6 @@ def test_engine_findings(tmp_path, monkeypatch):
         assert codes(v) == ["ssh_unreachable"], v["findings"]
         f = one(v, "ssh_unreachable")
         assert f["severity"] == "error" and "does not answer either" in f["detail"], f
-    return "no model, token refused/missing, too old with plan+confirm, major, allow-from, " \
-           "key refused, SSH down, refused code, port blocked"
 
 
 # ---------------------------------------------------------------------------- 4 the controller
@@ -560,8 +556,6 @@ def test_controller_findings(tmp_path, monkeypatch):
             rt2.close()
         finally:
             r.close()
-    return "no engine, chat elsewhere, chatd down/silent + Restart, sandbox x3, cgroup, disk, " \
-           "backend"
 
 
 class FakeExternalChat:
@@ -697,8 +691,6 @@ def test_controller_sandbox_as_chatd_says(tmp_path, monkeypatch):
         finally:
             ext.close()
             r.close()
-    return "kubernetes ready/unknown/failed, podman ready/no image/chatd says no, missing, " \
-        "off, external"
 
 
 class FakePluginHost:
@@ -770,8 +762,6 @@ def test_state_view_chatd_job_and_worst_plugin(tmp_path, monkeypatch):
             assert st == 404, e
         finally:
             r.close()
-    return "state view: unknown, counts, nothing checked; chatd job read, failed later; " \
-        "plugins worst"
 
 
 def tf_free_port() -> int:
@@ -830,7 +820,6 @@ def test_cache_and_limits(tmp_path, monkeypatch):
             assert st == 400 and e["error"]["code"] == "bad_request", (body, e)
         clk.tick(36)
         assert fix(r, hid, "retry")[0] == 200
-    return "cached with age, fresh limited, not offered, 400s, 404, not_ssh, 429"
 
 
 # ---------------------------------------------------------------------------- 6 the rights
@@ -871,7 +860,6 @@ def test_auth_rules(tmp_path, monkeypatch):
                 assert st == 200 and d["cleared"], d
             finally:
                 r.close()
-    return "reads and retry open to a viewer; Start the Setup Guide's; Rotate pairing's"
 
 
 # ---------------------------------------------------------------------------- 7 no secret
@@ -901,7 +889,6 @@ def test_no_secret(tmp_path, monkeypatch):
         for line in pem_lines(pem):
             assert line not in seen and line.encode() not in files, "the private key leaked"
         assert any(c[2] for c in r.engine.calls if c[1] == "/v1/models"), "sent as the bearer"
-    return "no token, rotated token or private key anywhere"
 
 
 # ---------------------------------------------------------------------------- 8 the tables
@@ -952,7 +939,6 @@ def test_tables_and_cgroup(tmp_path):
     assert fleethealth.route_for("POST", ["health", "x", "fix"], {"action": "start"}) == "setup"
     assert fleethealth.route_for("POST", ["health", "x", "fix"], {"action": "nope"}) == "dashboard"
     assert fleethealth.route_for("GET", ["health"], None) == "dashboard"
-    return f"{len(fleethealth.FINDINGS)} findings, {len(fleethealth.ACTIONS)} actions, cgroup v1/v2"
 
 
 if __name__ == "__main__":

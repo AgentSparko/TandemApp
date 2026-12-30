@@ -80,7 +80,23 @@ export interface CallTurnView {
   stats?: Record<string, unknown> | null;
 }
 
+export interface CallAvailability {
+  state: 'standby' | 'waking' | 'loading' | 'ready' | 'busy' | 'unavailable' | 'failed';
+  ready: boolean;
+  retry_after_s: number | null;
+  reason: string;
+  node_id: string | null;
+  can_wake: boolean;
+}
+
+export interface CallWaiting {
+  status: 'waiting';
+  model: string;
+  availability: CallAvailability;
+}
+
 export interface CallSessionView {
+  availability?: CallAvailability;
   call_id: string;
   conversation_id: string;
   ws_path: string;
@@ -165,6 +181,7 @@ export type CallServerMsg =
   | { type: 'tts.end'; epoch: number; ttfa_ms: number | null; rtf: number | null }
   | {
       type: 'turn.done';
+      status?: 'completed' | 'interrupted' | 'error' | 'partial';
       turn_id: string;
       epoch: number;
       assistant_message_id: string | null;
@@ -176,7 +193,7 @@ export type CallServerMsg =
       tts_rtf: number | null;
       tts_error?: string | null;
     }
-  | { type: 'turn.error'; epoch: number; code: string; message: string }
+  | { type: 'turn.error'; epoch: number; code: string; message: string; availability?: CallAvailability; model?: string }
   | { type: 'pong'; t?: number };
 
 // ---- Binary frame types & codecs --------------------------------------------------------------

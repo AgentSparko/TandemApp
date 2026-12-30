@@ -14,6 +14,8 @@ import {
   MIC_SAMPLE_RATE,
   parseServerJson,
   type CallAvailableTool,
+  type CallAvailability,
+  type CallWaiting,
   type CallClientMsg,
   type CallLiveState,
   type CallServerMsg,
@@ -22,7 +24,7 @@ import {
   type CallToolSummary,
 } from './call-wire';
 
-export type CallPhase = 'idle' | 'connecting' | CallLiveState;
+export type CallPhase = 'idle' | 'connecting' | 'waiting' | CallLiveState;
 export type CallInputMode = 'vad' | 'ptt';
 
 export interface CallSocket {
@@ -70,6 +72,8 @@ export interface CallTranscriptTurn {
 
 export interface CallSnapshot {
   phase: CallPhase;
+  availability: CallAvailability | null;
+  vision: boolean;
   callId: string | null;
   conversationId: string | null;
   model: string;
@@ -105,6 +109,9 @@ export interface CallSnapshot {
   ttfaMs: number | null;
   ttsRtf: number | null;
   turnsCompleted: number;
+  turnsFailed: number;
+  turnsPartial: number;
+  turnsInterrupted: number;
   framesSent: number;
   micSpeaking: boolean;
   assistantAudioActive: boolean;
@@ -141,6 +148,8 @@ function emptyBars(): number[] {
 function initialSnapshot(): CallSnapshot {
   return {
     phase: 'idle',
+    availability: null,
+    vision: true,
     callId: null,
     conversationId: null,
     model: '',
@@ -175,6 +184,9 @@ function initialSnapshot(): CallSnapshot {
     ttfaMs: null,
     ttsRtf: null,
     turnsCompleted: 0,
+    turnsFailed: 0,
+    turnsPartial: 0,
+    turnsInterrupted: 0,
     framesSent: 0,
     micSpeaking: false,
     assistantAudioActive: false,
@@ -216,6 +228,15 @@ export class CallSessionController {
   private playbackCooldownUntilMs = 0;
   private recordedAssistantTurns = new Set<string>();
   private unloadBound = false;
+  private admissionTimer: ReturnType<typeof setTimeout> | null = null;
+  private admissionGeneration = 0;
+  private admissionOptions: CallStartOptions = {};
+  private pollCount = 0;
+
+  private get acceptsInput(): boolean {
+    return !this.ended && !!this.snap.callId && this.snap.phase !== 'error'
+      && this.snap.phase !== 'waiting' && this.snap.phase !== 'connecting';
+  }
 
   constructor(deps: CallSessionDeps) {
     this.backend = deps.backend;
@@ -302,6 +323,14 @@ export class CallSessionController {
   }
 
   private patch(p: Partial<CallSnapshot>): void {
+    if (p.phase === 'error') {
+      this.vad.reset();
+      this.preRoll = [];
+      this.vadSentChunks = this.pttSentChunks = 0;
+      this.pendingUserText = null;
+      this.awaitingTurnStart = false;
+      p = { ...p, micSpeaking: false, pttActive: false, inputBars: emptyBars() };
+    }
     this.snap = { ...this.snap, ...p };
     this.emit();
   }
@@ -315,6 +344,8 @@ export class CallSessionController {
     // Unlock playback AudioContext synchronously within the user gesture before any awaits (iOS Safari)
     this.audio.unlockPlayback?.();
     this.ended = false;
+    this.admissionGeneration++;
+    this.pollCount = 0;
     this.endRestSent = false;
     this.minValidEpoch = 0;
     this.micSeq = 0;
@@ -339,28 +370,80 @@ export class CallSessionController {
       toolsEnabled: opts.tools_enabled ?? true,
       videoEnabled: wantVideo,
       speakToolCues: opts.speak_tool_cues ?? true,
-      startedAtMs: Date.now(),
     });
+    this.admissionOptions = {
+      ...opts,
+      mode: opts.mode ?? (wantVideo ? 'video' : 'audio'),
+      video_enabled: wantVideo,
+      replace: opts.replace ?? true,
+    };
+    return this.admit(this.admissionGeneration);
+  }
 
-    let view: CallSessionView;
+  private waitForModel(a: CallAvailability): void {
+    const failed = a.state === 'failed' || a.state === 'unavailable';
+    this.patch({
+      availability: a,
+      phase: failed ? 'error' : 'waiting',
+      error: failed ? (a.state === 'failed' ? 'The model failed to start. Please retry.' : 'The call model is unavailable. Please retry.') : null,
+    });
+    if (failed || a.state === 'standby' || this.ended) return;
+    const generation = this.admissionGeneration;
+    const seconds = Math.max(1, Math.min(15, a.retry_after_s || 2 ** Math.min(this.pollCount, 4)));
+    this.pollCount++;
+    this.admissionTimer = setTimeout(() => {
+      this.admissionTimer = null;
+      void this.admit(generation);
+    }, seconds * 1000);
+  }
+
+  async wake(): Promise<void> {
+    const a = this.snap.availability;
+    if (this.ended || a?.state !== 'standby' || !a.can_wake || !a.node_id || !this.backend.wakeCallNode) return;
+    const generation = this.admissionGeneration;
+    const waking = { ...a, state: 'waking' as const, can_wake: false, retry_after_s: 3 };
+    this.patch({ availability: waking });
     try {
-      view = await this.backend.startCall(conversationId, {
-        ...opts,
-        mode: opts.mode ?? (wantVideo ? 'video' : 'audio'),
-        video_enabled: wantVideo,
-        replace: opts.replace ?? true,
-      });
-    } catch (e) {
-      this.patch({ phase: 'error', error: (e as Error)?.message || 'Failed to start call session' });
+      await this.backend.wakeCallNode(a.node_id);
+      if (generation === this.admissionGeneration) this.waitForModel(waking);
+    } catch {
+      if (generation === this.admissionGeneration) this.patch({ phase: 'error', availability: null, error: 'Could not wake the workstation. Check your access and retry.' });
+    }
+  }
+
+  private async admit(generation: number): Promise<CallSessionView | null> {
+    const conversationId = this.snap.conversationId;
+    if (!conversationId || generation !== this.admissionGeneration || this.ended) return null;
+    // POST is itself the admission check. A waiting response owns no server session.
+    let view: CallSessionView | CallWaiting;
+    try {
+      view = await this.backend.startCall(conversationId, this.admissionOptions);
+    } catch {
+      if (generation === this.admissionGeneration) {
+        this.patch({ phase: 'error', error: 'Could not reach the call service. Please retry.' });
+      }
       return null;
     }
-    if (this.ended) {
-      void this.backend.endCall(conversationId, view.call_id).catch(() => undefined);
+    if (this.ended || generation !== this.admissionGeneration) {
+      if ('call_id' in view) void this.backend.endCall(conversationId, view.call_id).catch(() => undefined);
+      return null;
+    }
+    if (!('call_id' in view) || (view.availability && (view.availability.state !== 'ready' || view.availability.ready !== true))) {
+      if ('call_id' in view) void this.backend.endCall(conversationId, view.call_id).catch(() => undefined);
+      const model = this.admissionOptions.model || view.model;
+      this.admissionOptions.model = model;
+      this.patch({ model });
+      if (view.availability) this.waitForModel(view.availability);
+      else this.patch({ phase: 'error', error: 'Could not confirm model readiness. Please retry.' });
       return null;
     }
 
     this.minValidEpoch = view.epoch ?? 0;
     this.patch({
+      phase: 'connecting',
+      availability: view.availability ?? null,
+      vision: view.modalities?.vision !== false,
+      startedAtMs: Date.now(),
       callId: view.call_id,
       conversationId: view.conversation_id,
       model: view.model,
@@ -376,10 +459,16 @@ export class CallSessionController {
     });
 
     this.bindUnload();
-    this.connectSocket(view);
+    try {
+      this.connectSocket(view);
+    } catch {
+      await this.end();
+      this.patch({ phase: 'error', error: 'Could not connect to the call. Please retry.' });
+      return null;
+    }
 
     // Best-effort media initialization: failures show an actionable banner without blocking text-in + audio-out
-    await this.initLocalMedia(wantVideo);
+    await this.initLocalMedia(view.video_enabled && this.snap.vision);
     return view;
   }
 
@@ -392,12 +481,12 @@ export class CallSessionController {
     }
     const notices: string[] = [];
     try {
-      await this.audio.startMic();
+      if (this.snap.audioIn) await this.audio.startMic();
       if (this.ended) {
         this.disposeMediaAndSocket();
         return;
       }
-      this.patch({ micReady: true });
+      this.patch({ micReady: this.snap.audioIn });
     } catch (err) {
       if (!this.ended) {
         notices.push(diagnoseMediaError(err, 'microphone').message);
@@ -556,6 +645,9 @@ export class CallSessionController {
 
   /** Idempotent terminal cleanup of mic, camera/screen, timers, VAD buffers, and WebSocket. */
   private disposeMediaAndSocket(): void {
+    this.admissionGeneration++;
+    if (this.admissionTimer !== null) clearTimeout(this.admissionTimer);
+    this.admissionTimer = null;
     this.videoGen += 1;
     this.switchingCamera = false;
     this.unbindUnload();
@@ -633,7 +725,7 @@ export class CallSessionController {
   }
 
   private sendVideoFrame(frame: CapturedFrame): boolean {
-    if (!this.snap.videoEnabled || !this.ws || this.ws.readyState !== WS_OPEN) return false;
+    if (!this.acceptsInput || !this.snap.vision || !this.snap.videoEnabled || !this.ws || this.ws.readyState !== WS_OPEN) return false;
     try {
       this.videoSeq = (this.videoSeq + 1) >>> 0;
       this.ws.send(encodeVideoFrame(this.videoSeq, frame.width, frame.height, frame.jpeg));
@@ -676,6 +768,8 @@ export class CallSessionController {
           callId: msg.call_id,
           conversationId: msg.conversation_id,
           model: msg.model,
+          audioIn: msg.modalities?.audio_in ?? this.snap.audioIn,
+          vision: msg.modalities?.vision ?? this.snap.vision,
           node: msg.node ?? null,
           thinking: msg.thinking,
           toolsEnabled: msg.tools_enabled,
@@ -704,8 +798,8 @@ export class CallSessionController {
         this.patch({
           phase: msg.state,
           epoch: Math.max(this.snap.epoch, msg.epoch),
-          detail: msg.detail ?? null,
-          ...(msg.state === 'listening' ? { pendingPermission: null } : {}),
+          detail: msg.state === 'error' ? null : msg.detail ?? null,
+          ...(msg.state === 'listening' ? { pendingPermission: null, error: null } : {}),
         });
         return;
 
@@ -830,10 +924,18 @@ export class CallSessionController {
 
       case 'turn.done': {
         const turnKey = msg.turn_id || `ep_${msg.epoch}`;
+        if (this.recordedAssistantTurns.has(turnKey)) return;
+        this.recordedAssistantTurns.add(turnKey);
+        const status = msg.status ?? (msg.interrupted ? 'interrupted' : msg.tts_error ? 'partial' : this.snap.error ? 'error' : 'completed');
+        const counts = {
+          turnsCompleted: this.snap.turnsCompleted + Number(status === 'completed'),
+          turnsFailed: this.snap.turnsFailed + Number(status === 'error'),
+          turnsInterrupted: this.snap.turnsInterrupted + Number(status === 'interrupted'),
+          turnsPartial: this.snap.turnsPartial + Number(status === 'partial'),
+        };
         const hasBody = Boolean(msg.text || msg.reasoning || (msg.tool_calls && msg.tool_calls.length));
         let transcript = this.snap.transcript;
-        if (hasBody && !this.recordedAssistantTurns.has(turnKey)) {
-          this.recordedAssistantTurns.add(turnKey);
+        if (hasBody) {
           transcript = [
             ...transcript,
             {
@@ -852,7 +954,7 @@ export class CallSessionController {
         }
         // Stale interrupted turn.done only appends transcript; never overwrites active epoch UI
         if (msg.epoch < this.minValidEpoch) {
-          if (transcript !== this.snap.transcript) this.patch({ transcript });
+          this.patch({ transcript, ...counts });
           return;
         }
         this.awaitingTurnStart = false;
@@ -864,7 +966,7 @@ export class CallSessionController {
           pendingPermission: null,
           ttfaMs: msg.ttfa_ms ?? this.snap.ttfaMs,
           ttsRtf: msg.tts_rtf ?? this.snap.ttsRtf,
-          turnsCompleted: this.snap.turnsCompleted + 1,
+          ...counts,
         });
         return;
       }
@@ -877,7 +979,18 @@ export class CallSessionController {
           this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), detail: msg.message });
           return;
         }
-        this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), error: msg.message });
+        if (msg.code === 'tts_error' || msg.code === 'tts_invalid_audio') {
+          this.patch({ epoch: msg.epoch, mediaNotice: 'Speech is unavailable. Read the reply in the transcript.' });
+          return;
+        }
+        this.patch({
+          phase: 'error', epoch: Math.max(this.snap.epoch, msg.epoch),
+          model: msg.model || this.snap.model, availability: msg.availability ?? null,
+          error: msg.code === 'connect_error' ? 'The call service is unavailable. Reconnect to try again.'
+            : msg.code === 'model_loading' || msg.code === 'loading' ? 'The model is loading. Retry shortly.'
+            : msg.code === 'tts_timeout' ? 'Speech timed out. The transcript is still available.'
+            : 'Could not complete the turn. Please retry.',
+        });
         return;
 
       case 'pong':
@@ -900,7 +1013,7 @@ export class CallSessionController {
 
   /** Feed an incoming 16 kHz PCM16 mic frame (also callable directly in unit tests). */
   handleMicChunk(pcm16: Int16Array): void {
-    if (this.ended || this.snap.micMuted) return;
+    if (!this.acceptsInput || !this.snap.audioIn || this.snap.micMuted) return;
     if (this.snap.inputMode === 'ptt') {
       // In PTT mode, compute live meter levels without auto-committing
       this.vad.process(pcm16, MIC_SAMPLE_RATE, { enabled: false, assistantSpeaking: false });
@@ -951,7 +1064,7 @@ export class CallSessionController {
 
     const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
       assistantSpeaking: false,
-      enabled: this.snap.phase === 'listening' || this.snap.phase === 'error',
+      enabled: this.snap.phase === 'listening',
     });
 
     // If VAD is actively in speech (not just started — onSpeechStart already flushed preRoll including current frame)
@@ -990,6 +1103,7 @@ export class CallSessionController {
 
   /** Instant local + server barge-in: flushes playback (< 10 ms), bumps local epoch filter, sends turn.cancel. */
   interrupt(opts?: { keepVadSpeech?: boolean }): void {
+    if (!this.acceptsInput) return;
     this.audio.unlockPlayback?.();
     this.audio.flush();
     this.awaitingTurnStart = false;
@@ -1019,7 +1133,7 @@ export class CallSessionController {
 
   /** Commit buffered audio/video and/or explicit text to start a turn. */
   async commitInput(text?: string): Promise<void> {
-    if (this.ended) return;
+    if (!this.acceptsInput) return;
     const trimmed = text?.trim() ?? '';
     if (trimmed) {
       this.audio.unlockPlayback?.();
@@ -1036,7 +1150,7 @@ export class CallSessionController {
         this.sendVideoFrame(frame);
       }
     }
-    if (this.ended) {
+    if (!this.acceptsInput) {
       this.awaitingTurnStart = false;
       return;
     }
@@ -1121,7 +1235,7 @@ export class CallSessionController {
   }
 
   beginPtt(): void {
-    if (this.ended || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
+    if (!this.acceptsInput || !this.snap.audioIn || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
     this.audio.unlockPlayback?.();
     if (this.snap.micMuted) this.setMicMuted(false);
     if (this.isAssistantBusy()) this.interrupt();
@@ -1162,6 +1276,7 @@ export class CallSessionController {
   }
 
   async toggleCamera(on?: boolean): Promise<void> {
+    if (!this.acceptsInput || !this.snap.vision) return;
     const want = on ?? !this.snap.cameraOn;
     if (!want) {
       this.videoGen += 1;
@@ -1202,6 +1317,7 @@ export class CallSessionController {
   }
 
   async switchCamera(deviceId?: string): Promise<void> {
+    if (!this.acceptsInput || !this.snap.vision) return;
     this.switchingCamera = true;
     this.videoGen += 1;
     this.capture.disableVideo?.();
@@ -1257,6 +1373,7 @@ export class CallSessionController {
   }
 
   async toggleScreen(on?: boolean): Promise<void> {
+    if (!this.acceptsInput || !this.snap.vision) return;
     const want = on ?? !this.snap.screenOn;
     if (!want) {
       this.videoGen += 1;
@@ -1303,7 +1420,7 @@ export class CallSessionController {
     this.patch({
       ...(patch.thinking !== undefined ? { thinking: patch.thinking } : {}),
       ...(patch.tools !== undefined ? { toolsEnabled: patch.tools } : {}),
-      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(patch.model !== undefined ? { phase: 'connecting' as const } : {}),
       ...(patch.video_enabled !== undefined ? { videoEnabled: patch.video_enabled } : {}),
       ...(patch.speak_tool_cues !== undefined ? { speakToolCues: patch.speak_tool_cues } : {}),
     });

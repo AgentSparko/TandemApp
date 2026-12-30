@@ -62,6 +62,7 @@ import http.client
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -206,6 +207,37 @@ def merge_unmanaged_engine(state_dir: str, eid: str, kind: str, port: int, *,
         os.close(lfd)
 
 
+def external_start(port: int, proc: Path = Path("/proc")) -> tuple[int, float] | None:
+    """Linux only. Require the actual server executable and an exact port argument.
+
+    Use process age, so restarting the controller cannot renew a stuck server's grace.
+    Missing permissions, a disappearing pid and zombie processes give no evidence.
+    """
+    try:
+        uptime = float((proc / "uptime").read_text().split()[0])
+        ticks = os.sysconf("SC_CLK_TCK")
+        entries = list(proc.iterdir())
+    except (OSError, ValueError, IndexError):
+        return None
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if os.path.basename(os.readlink(entry / "exe")) != "tengine_serve":
+                continue
+            args = (entry / "cmdline").read_bytes().split(b"\0")[1:]
+            ports = [args[i + 1] if arg == b"--port" else arg[7:]
+                     for i, arg in enumerate(args) if arg == b"--port" or arg.startswith(b"--port=")]
+            if ports != [str(port).encode()]:
+                continue
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] in ("R", "S", "D"):
+                return int(entry.name), max(0., uptime - int(fields[19]) / ticks)
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
+
+
 class Engine:
     def __init__(self, doc: dict, logs_dir: str, stage_dir: str | None = None):
         eid = doc.get("id")
@@ -313,18 +345,25 @@ class Engines:
     def view_one(self, e: Engine) -> dict:
         h = self.health(e)
         job = e.job
+        external = external_start(e.port) if (
+            h is None and not e.managed and e.kind == "tandemllm") else None
         if job is not None and job["state"] == "running":
             state = {"start": "starting", "stop": "stopping", "restart": "restarting"}[
                 job["action"]]
         elif h is None:
-            state = "down"
+            state = "starting" if external else "down"
+        elif h.get("status") in ("starting", "loading"):
+            state = "starting"
         elif h["http"] == 200 and h["api_ok"] is not False and (
                 h["status"] in ("ok", "busy") or (h["status"] == "degraded" and h.get("stage"))):
             state = "up"                    # a tail whose link is down still runs: `degraded`
         else:
             state = "unhealthy"
         pid = e.proc.pid if e.proc is not None and e.proc.poll() is None else None
+        if external:
+            pid = external[0]
         return {"id": e.id, "kind": e.kind, "port": e.port, "managed": e.managed,
+                **({"startup_age_s": external[1]} if external else {}),
                 "state": state, "health": h, "pid": pid, "job": dict(job) if job else None,
                 "stage": dict(e.stage) if e.stage else None}
 

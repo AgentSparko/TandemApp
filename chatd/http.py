@@ -68,6 +68,7 @@ ROUTES = [
     ("GET", rf"/conversations/{_ID}/tasks/{_ID}", "task"),
     # live video + voice calls (protocol v2)
     ("POST", rf"/conversations/{_ID}/calls", "start_call"),
+    ("GET", rf"/conversations/{_ID}/calls/readiness", "call_readiness"),
     ("GET", rf"/conversations/{_ID}/calls/{_ID}", "get_call"),
     ("DELETE", rf"/conversations/{_ID}/calls/{_ID}", "end_call"),
     ("POST", rf"/conversations/{_ID}/calls/{_ID}/cancel", "cancel_call"),
@@ -442,8 +443,12 @@ class Handler(BaseHTTPRequestHandler):
     def r_task(self, cid, task_id):
         self._json(200, self.svc.get_task(cid, task_id))
 
+    def r_call_readiness(self, cid):
+        self._json(200, self.svc.calls.readiness(cid, self.query.get("model")))
+
     def r_start_call(self, cid):
-        self._json(201, self.svc.calls.start(cid, self._body()))
+        result = self.svc.calls.start(cid, self._body())
+        self._json(202 if result["status"] == "waiting" else 201, result)
 
     def r_get_call(self, cid, call_id):
         self._json(200, self.svc.calls.get(cid, call_id))

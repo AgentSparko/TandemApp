@@ -262,12 +262,17 @@ def node_operational(fleet, row: dict, src, drain: dict | None) -> tuple[dict, d
     for b in backends:
         h = fleet.svc.health.view(b["id"])
         hst = h.get("state") or "unknown"
+        info = nodesource.engine_lifecycle(src, b, hst)
+        if info.get("state") in nodesource.STARTING_STATES:
+            hst = fleet.watch.startup_state(b["id"], fleet.clock(), info.get("startup_age_s", 0))
         if hst == "up":
             any_engine_up = True
         res = resolver.resolve_engine(row, src, backend=b)
         reason = None
         if hst == "down":
             reason = "local_engine_unreachable" if is_local else "engine_down"
+        elif hst == "starting":
+            reason = "weights_loading"
         elif res.reason:
             reason = res.reason
         engines_out.append({
@@ -380,7 +385,33 @@ def fleet_summary(fleet, now: float) -> dict:
     dups = {d["id"] for d in duplicate_local_nodes(fleet)}
 
     real_nodes = [n for n in nodes if n["id"] not in dups]
-    expected_deps = [d for d in deps if d.get("state") != "stopped"]
+    standby_nodes = {n["id"] for n in real_nodes if n.get("expected_offline")}
+    standby_backends = set()
+    starting = set()
+    for n in real_nodes:
+        for eng in (n.get("operational") or {}).get("engines") or []:
+            if n["id"] in standby_nodes:
+                standby_backends.add(eng["backend"])
+            elif eng.get("http") == "starting":
+                starting.add(eng["backend"])
+
+    # Ignore only the missing members accounted for by standby or confirmed startup.
+    # A separate broken member, drain or deployment failure must stay visible.
+    expected_deps = []
+    for d in deps:
+        if d.get("state") == "stopped":
+            continue
+        members = d.get("member_states") or []
+        active = [m for m in members if m.get("node") not in standby_nodes
+                  and m.get("backend") not in standby_backends]
+        if members and not active:
+            continue
+        missing = [m for m in active if not m.get("routable")]
+        if missing and all(m.get("backend") in starting for m in missing):
+            d = dict(d, status="starting")
+        elif len(active) < len(members) and not missing:
+            d = dict(d, status="serving")
+        expected_deps.append(d)
     stopped_deps = [d for d in deps if d.get("state") == "stopped"]
     serving_deps = [d for d in expected_deps if d.get("status") == "serving"]
     degraded_deps = [d for d in expected_deps if d.get("status") == "degraded"]
@@ -390,14 +421,7 @@ def fleet_summary(fleet, now: float) -> dict:
     members_eligible = sum(1 for d in expected_deps for m in (d.get("member_states") or [])
                            if m.get("routable"))
     drained_nodes = [n for n in real_nodes if n.get("drain") is not None]
-
-    # Identify primary blocker & target (ignore on-demand nodes that are intentionally in standby)
-    standby_backends: set[str] = set()
-    for n in real_nodes:
-        if n.get("expected_offline"):
-            for eng in (n.get("operational") or {}).get("engines") or []:
-                if eng.get("backend"):
-                    standby_backends.add(eng["backend"])
+    expected_offline = standby_backends | starting
     primary_reason: str | None = None
     primary_target: str | None = None
     for n in real_nodes:
@@ -432,9 +456,9 @@ def fleet_summary(fleet, now: float) -> dict:
     # 9-level status hierarchy
     enabled_backends = [b for b in fleet.svc.backends_view() if b.get("enabled", True)]
     down_backends = [b for b in enabled_backends
-                     if b.get("state") == "down" and b.get("id") not in standby_backends]
+                     if b.get("state") == "down" and b.get("id") not in expected_offline]
     unknown_backends = [b for b in enabled_backends
-                        if b.get("state") in (None, "unknown") and b.get("id") not in standby_backends]
+                        if b.get("state") in (None, "unknown") and b.get("id") not in expected_offline]
     has_configured = bool(deps) or any(b.get("enabled") for b in fleet.cfg.backends())
     active_err_alerts = [a for a in alerts if a.get("severity") == "err" and not a.get("acked_at")]
     active_nodes = [n for n in real_nodes if not n.get("expected_offline")]
@@ -448,9 +472,12 @@ def fleet_summary(fleet, now: float) -> dict:
         readiness = "setup_required"
     elif deps and not expected_deps and stopped_deps:
         readiness = "idle"
+    elif starting and not (down_backends or active_err_alerts or dups or drained_nodes
+                           or primary_reason or len(serving_deps) + len(starting_deps) < len(expected_deps)):
+        readiness = "restarting"
     elif expected_deps and not serving_deps and not degraded_deps:
         # Distinguish intentional maintenance (all engines up, only drained) vs outage
-        if starting_deps:
+        if len(starting_deps) == len(expected_deps) and not (down_backends or active_err_alerts or primary_reason):
             readiness = "restarting"
         elif drained_nodes and all_engines_up:
             readiness = "maintenance"

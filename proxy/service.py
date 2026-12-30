@@ -59,6 +59,7 @@ from proxy import relay as relay_mod
 from proxy import route as route_mod
 from proxy.measure import RelayRecord
 from tandemapp import ledger as ledger_mod
+from tandemapp.call_readiness import availability, runtime
 
 PROXY_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses",
                "/v1/audio/speech")
@@ -532,6 +533,111 @@ class Service:
                 if alt is not None:
                     return alt
         return r
+
+    def call_readiness(self, model: str, speech: str, fleet=None) -> dict:
+        """Check the primary destinations without sending an inference or taking a hold."""
+        from proxy import deployments
+        if not model:
+            return availability("unavailable", "unknown_model")
+        deadline = time.monotonic() + 4
+        probes = {}
+        chat = None
+        for role, name in (("chat", model), ("speech", speech or model)):
+            try:
+                route = self.resolve({"model": name}, path="/v1/audio/speech"
+                                     if role == "speech" else "/v1/chat/completions")
+            except (route_mod.NotFound, deployments.Refused):
+                return availability("unavailable", role + "_route_unavailable")
+            key = route.backend, route.model
+            if key not in probes:
+                probes[key] = self._call_destination(route, fleet, deadline)
+            result, features = probes[key]
+            if not result["ready"]:
+                return result
+            if not route.routable:
+                return availability("unavailable", "member_not_serving", result["node_id"])
+            if role == "chat":
+                if features.get("audio_in") is not True:
+                    return availability("unavailable", "audio_input_unavailable", result["node_id"])
+                chat = dict(result, vision=features.get("vision") is True)
+            elif features.get("tts", features.get("audio_out")) is not True:
+                return availability("unavailable", "speech_unavailable", result["node_id"])
+        return chat
+
+    def _call_destination(self, route, fleet, deadline):
+        from proxy import chatengine, nodesource
+        bid = route.backend
+        backend = self.cfg.backend(bid)
+        if not backend or not backend["enabled"]:
+            return availability("unavailable", "backend_disabled"), {}
+        node_id = src = probe = None
+        if fleet and self.cfg.nodes():
+            ctx = fleet.deps._context(2)
+            node_id = ctx["by_backend"].get(bid)
+            node = ctx["nodes"].get(node_id)
+            if not node:
+                host = config_mod.url_host(backend["url"])
+                node = next((n for n in ctx["nodes"].values()
+                             if host and n["row"].get("address") == host), None)
+            if node and not node.get("backend"):
+                row, src = node["row"], node["src"]
+                node_id = row["id"]
+                probe = next((p for p in node["probes"] if p.id == bid), None)
+                if row.get("drain") or node["status"] == "draining":
+                    return availability("unavailable", "node_drained", node_id), {}
+                if node["status"] == "off" and row.get("availability_policy") == "on_demand":
+                    if fleet.waking_until.get(node_id, 0) > fleet.clock():
+                        return availability("waking", "wake_requested", node_id), {}
+                    return availability("standby", "node_asleep", node_id,
+                                        can_wake=bool(row.get("wol_mac"))), {}
+                fleet.waking_until.pop(node_id, None)
+
+        def fetch(path):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 0, {}
+            status, data = chatengine.call(self, backend, "GET", path, timeout=min(1.5, remaining))
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                obj = None
+            return status, obj if isinstance(obj, dict) else {}
+
+        def invalidate():
+            self.health.invalidate_load(bid)
+            if probe:
+                probe.invalidate_load()
+
+        status, doc = fetch("/v1/capabilities")
+        result = runtime(status, doc, node_id)
+        if not result["ready"]:
+            if result["state"] == "busy":
+                return result, {}
+            invalidate()
+            if src and (status == 0 or result["state"] == "loading"):
+                info = nodesource.engine_lifecycle(src, backend, "down")
+                if info.get("state") in nodesource.STARTING_STATES:
+                    if fleet.watch.startup_state(bid, fleet.clock(), info.get("startup_age_s", 0)) == "down":
+                        return availability("failed", "startup_timeout", node_id), {}
+                    return availability("loading", "weights_loading", node_id), {}
+            return result, {}
+        # Bind the fresh features to the upstream id, even when the public name is an alias.
+        status, listing = fetch("/v1/models")
+        cards = listing.get("data")
+        card = next((m for m in cards if isinstance(m, dict) and m.get("id") == route.model),
+                    None) if isinstance(cards, list) else None
+        if status != 200 or not card:
+            invalidate()
+            return availability("unavailable", "model_not_served", node_id), {}
+        meta = card.get("tandem") if isinstance(card.get("tandem"), dict) else {}
+        if meta.get("loaded") is False or card.get("loaded") is False or meta.get("cloud"):
+            invalidate()
+            return availability("unavailable", "model_not_loaded", node_id), {}
+        if route.deployment and not route.routable and self.health.view(bid)["state"] != "up":
+            self.health.kick(bid)
+            return availability("loading", "checking_member", node_id), {}
+        features = doc.get("features")
+        return result, features if isinstance(features, dict) else {}
 
     def _resolve_speech(self, body: dict, model: str, *, headers=None, check_token: bool = True):
         """Resolve `/v1/audio/speech` strictly to a speech/TTS-capable destination.
@@ -1080,6 +1186,8 @@ class Service:
         doc = self.health.docs.get(bid)
         for m in (doc or {}).get("data") or []:
             if isinstance(m, dict) and m.get("id") == model:
+                if self.health.view(bid)["state"] != "up":
+                    return health_mod.unloaded(m)
                 return m
         return None
 

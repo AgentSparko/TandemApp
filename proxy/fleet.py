@@ -432,6 +432,7 @@ class Fleet:
         self.store = store or fleetstore.Store(clock=clock, log=self.log).open()
         self.rings = self.store.rings
         self._lock = self.store.lock
+        self.waking_until: dict[str, float] = {}
         self.watch = fleetwatch.Watch(self.store, clock=clock, log=self.log)
         self._deps_at = -math.inf
         self.may_sleep = sys.platform == "darwin"   # the controller's machine (a Mac) may sleep
@@ -696,16 +697,23 @@ class Fleet:
                     k = math.ceil(now / 2)
                     got = r.slot(2, k) or r.slot(2, k - 1) or r.slot(2, k - 2)
                     temp = got[2] if got else None
-            jobs = {}
-            if isinstance(src, nodesource.AgentNode):
-                jobs = {e.get("id"): e.get("job") for e in src.agent_engines()}
             engines = []
             for p in src.engines() if hasattr(src, "engines") else []:
                 h = self.svc.health.view(p.id)
-                engines.append({"id": p.id, "label": labels.get(p.id, p.id),
-                                "state": h["state"], "error": h["last_error"],
-                                "restarts": getattr(p, "restarts", 0),
-                                "job": jobs.get(getattr(p, "via", None))})
+                info = nodesource.engine_lifecycle(src, p.backend, h["state"]) if status != "off" else {}
+                lifecycle = info.get("state")
+                state = lifecycle if lifecycle in nodesource.STARTING_STATES else h["state"]
+                if self.watch.is_starting(p.id) and lifecycle in ("up", "down"):
+                    # The agent can witness a bind (or death) before the next /models poll.
+                    if lifecycle != h["state"]:
+                        self.svc.health.kick(p.id)
+                    state = lifecycle
+                if state == "down" or lifecycle in nodesource.STARTING_STATES:
+                    p.invalidate_load()
+                engines.append({"id": p.id, "label": labels.get(p.id, p.id), "state": state,
+                                "startup_age_s": info.get("startup_age_s", 0),
+                                "error": h["last_error"], "restarts": getattr(p, "restarts", 0),
+                                "job": info.get("job")})
             lease = row["lease_end_ms"]
             policy = row.get("availability_policy") or "always_on"
             expected_offline = (policy == "on_demand" and status == "off")
@@ -1123,6 +1131,7 @@ class Fleet:
             raise FleetError(409, f"{row['alias']} has no Wake-on-LAN MAC address configured",
                              "no_wol_mac")
         self.wol_sender(mac, node_ip=row.get("address"))
+        self.waking_until[nid] = now + 240
         self.store.add_event("node", nid, f"Wake-on-LAN sent to {row['alias']}",
                              f"magic packet to {mac} by {who}", at=now)
         self.log(f"[fleet] Wake-on-LAN sent to {row['alias']} ({nid}, {mac}) by {who}")
