@@ -29,6 +29,7 @@ from chatd_util import KEY, Chat
 
 from chatd.call_speech import (
     ClauseChunker,
+    _spoken_units,
     parse_wav_header,
     pcm16_to_wav,
     spoken_tool_cue,
@@ -468,6 +469,45 @@ def test_short_greeting_streams_without_trailing_space():
     assert ch.feed("Hallo! Wie geht es") == []
     assert ch.feed(" dir?") == ["Hallo! Wie geht es dir?"]
     assert ch.flush() == []
+    assert ClauseChunker().feed("Hallo! Wie geht es dir?") == ["Hallo! Wie geht es dir?"]
+
+
+def test_unspaced_chinese_streams_before_flush():
+    text = "你好！我很好，谢谢你的关心。今天天气不错，我可以帮你看看画面里的内容。"
+    for width in (1, 4, len(text)):
+        ch = ClauseChunker()
+        clauses = [c for i in range(0, len(text), width) for c in ch.feed(text[i:i + width])]
+        assert clauses[0] == "你好！我很好，"
+        assert len(clauses) >= 2
+        assert "".join(clauses + ch.flush()) == text
+    for punct in "。！？；：，、":
+        ch = ClauseChunker()
+        assert ch.feed("今天天气不错" + punct + "接着说") == ["今天天气不错" + punct]
+        assert ch.flush() == ["接着说"]
+
+
+def test_spoken_units_and_hard_splits_preserve_mixed_text():
+    assert _spoken_units("Hallo! Wie geht es dir?") == 5
+    assert _spoken_units("Use USB-C连接电脑。") == 4
+    assert _spoken_units("カメラ画像，한글！") == 4
+    for char in "中あア한𠀀":
+        ch = ClauseChunker()
+        assert ch.feed(char * 75) == [char * 20, char * 44]
+        assert ch.flush() == [char * 11]
+    ch = ClauseChunker()
+    assert ch.feed("中" * 19 + "Supercal") == ["中" * 19]
+    assert ch.feed("ifragilistic。") == []
+    assert ch.flush() == ["Supercalifragilistic。"]
+    ch = ClauseChunker()
+    assert ch.feed("中" * 20) == []
+    assert ch.feed("？！然后") == ["中" * 20 + "？！"]
+    assert ch.flush() == ["然后"]
+
+
+def test_latin_clauses_keep_words_and_decimals():
+    ch = ClauseChunker()
+    assert ch.feed("It costs 3.14 today, with more") == ["It costs 3.14 today,"]
+    assert ch.flush() == ["with more"]
     assert ClauseChunker().feed("Hallo! Wie geht es dir?") == ["Hallo! Wie geht es dir?"]
 
 

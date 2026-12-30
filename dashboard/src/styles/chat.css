@@ -4435,6 +4435,7 @@ tandem-call-stage.cs-host.is-minimized {
   font-size: var(--fs-xs);
 }
 .cs-notice {
+  backdrop-filter: blur(8px);
   align-self: center;
   overflow-wrap: anywhere;
   display: flex;
@@ -4448,12 +4449,12 @@ tandem-call-stage.cs-host.is-minimized {
 }
 .cs-notice-warn {
   border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent);
-  background: color-mix(in srgb, var(--warn-wash) 70%, var(--bg-2));
+  background: color-mix(in srgb, var(--warn-wash) 30%, var(--bg-2));
   color: var(--ink);
 }
 .cs-notice-err {
   border: 1px solid color-mix(in srgb, var(--err) 55%, transparent);
-  background: color-mix(in srgb, var(--err-wash) 75%, var(--bg-2));
+  background: color-mix(in srgb, var(--err-wash) 30%, var(--bg-2));
   color: var(--err);
 }
 .cs-overlay-stack {

@@ -81,8 +81,28 @@ def clean_speakable_text(text: str) -> str:
     return s.strip()
 
 
-def _word_count(text: str) -> int:
-    return len(text.split())
+# Count a Han, Kana or Hangul character as half a spoken word. Keep runs
+# such as "USB-C" and "3.14" intact even when they touch a CJK character.
+_CJK = (r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
+        r"\u3041-\u3096\u30a1-\u30fa\u30fc\uff66-\uff9d\u31f0-\u31ff"
+        r"\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3")
+_CJK_STRONG = "。！？"
+_CJK_SOFT = "；：，、"
+_CJK_PUNCT = _CJK_STRONG + _CJK_SOFT
+_SPOKEN_RE = re.compile(rf"([{_CJK}])|[^\s{_CJK}{_CJK_PUNCT}]+")
+
+
+def _spoken_parts(text: str) -> Iterator[tuple[int, int]]:
+    """Yield raw end offsets and half-word counts, skipping standalone punctuation."""
+    for match in _SPOKEN_RE.finditer(text):
+        if match[1]:
+            yield match.end(), 1
+        elif _HAS_WORD_RE.search(match[0]):
+            yield match.end(), 2
+
+
+def _spoken_units(text: str) -> int:
+    return (sum(weight for _, weight in _spoken_parts(text)) + 1) // 2
 
 
 def _is_abbreviation_dot(text: str, dot_pos: int) -> bool:
@@ -289,62 +309,55 @@ class ClauseChunker:
 
         # 1. Scan for natural punctuation / newline boundaries in `view`
         cut_pos = self._find_boundary(view, min_w=min_w, first=not self.first_emitted, final=final)
-        if cut_pos is not None and _word_count(clean_speakable_text(view[:cut_pos])) <= hard_w:
-            raw = self._buf[:cut_pos]
-            self._buf = self._buf[cut_pos:].lstrip(" \t\n")
-            cleaned = clean_speakable_text(raw)
-            if cleaned and _HAS_WORD_RE.search(cleaned):
-                self.first_emitted = True
-                return cleaned
-            return None if not self._buf else self._split_next(
-                len(self._buf) if final else _has_incomplete_tail(self._buf), final=final)
+        if cut_pos is None or _spoken_units(clean_speakable_text(view[:cut_pos])) > hard_w:
+            cut_pos = self._hard_boundary(view, hard_w, final=final)
+            if self.first_emitted and _spoken_units(clean_speakable_text(view)) >= self.NEXT_COMMA_WORDS:
+                comma = self._find_comma_boundary(view, min_w=self.NEXT_MIN_WORDS)
+                if comma is not None:
+                    cut_pos = comma
+            if cut_pos is None:
+                if not final:
+                    return None
+                cut_pos = limit
 
-        # 2. Hard flush when accumulating too many words without punctuation
-        # Keep any trailing partial word buffered when not final
-        if final:
-            raw = self._buf
-            self._buf = ""
-            cleaned = clean_speakable_text(raw)
-            if cleaned and _HAS_WORD_RE.search(cleaned):
-                self.first_emitted = True
-                return cleaned
-            return None
+        cleaned = clean_speakable_text(view[:cut_pos])
+        self._buf = self._buf[cut_pos:].lstrip()
+        if cleaned and _HAS_WORD_RE.search(cleaned):
+            self.first_emitted = True
+            return cleaned
+        return None
 
-        # Only consider complete words (followed by whitespace) for hard-flush
-        last_ws = max(view.rfind(" "), view.rfind("\n"), view.rfind("\t"))
-        if last_ws <= 0:
-            return None
-        complete_view = view[:last_ws]
-        cleaned_complete = clean_speakable_text(complete_view)
-        wc = _word_count(cleaned_complete)
-
-        # Subsequent clauses: allow comma fallback once >= NEXT_COMMA_WORDS
-        if self.first_emitted and wc >= self.NEXT_COMMA_WORDS:
-            comma_cut = self._find_comma_boundary(complete_view, min_w=self.NEXT_MIN_WORDS)
-            if comma_cut is not None:
-                raw = self._buf[:comma_cut]
-                self._buf = self._buf[comma_cut:].lstrip(" \t\n")
-                cleaned = clean_speakable_text(raw)
-                if cleaned and _HAS_WORD_RE.search(cleaned):
-                    return cleaned
-
-        if wc >= hard_w:
-            # Flush up to `hard_w` complete words cleanly at a whitespace boundary
-            cut = self._nth_word_end(complete_view, hard_w)
-            raw = self._buf[:cut]
-            self._buf = self._buf[cut:].lstrip(" \t\n")
-            cleaned = clean_speakable_text(raw)
-            if cleaned and _HAS_WORD_RE.search(cleaned):
-                self.first_emitted = True
-                return cleaned
+    @staticmethod
+    def _hard_boundary(view: str, words: int, *, final: bool) -> int | None:
+        # Keep one character of lookahead at a streaming edge. A word may
+        # continue or punctuation may arrive in the next delta.
+        total = 0
+        prev = 0
+        for end, weight in _spoken_parts(view):
+            total += weight
+            if total >= 2 * words:
+                cut = prev if total > 2 * words else end
+                while cut < len(view) and view[cut] in _CJK_PUNCT + ".!?;:,」』”’":
+                    cut += 1
+                if cut == len(view) and not final:
+                    return None
+                return cut
+            prev = end
         return None
 
     def _find_boundary(self, view: str, *, min_w: int, first: bool, final: bool) -> int | None:
         n = len(view)
         for idx, ch in enumerate(view):
+            if ch in _CJK_STRONG or (first and ch in _CJK_SOFT):
+                end = idx + 1
+                while end < n and view[end] in _CJK_PUNCT + "」』”’":
+                    end += 1
+                if _spoken_units(clean_speakable_text(view[:end])) >= min_w:
+                    return end
+                continue
             if ch == "\n":
                 prefix = clean_speakable_text(view[:idx])
-                if _word_count(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
+                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
                     return idx + 1
                 continue
             if ch in ".!?;:":
@@ -369,7 +382,7 @@ class ClauseChunker:
                     if _is_abbreviation_dot(view, idx):
                         continue
                 prefix = clean_speakable_text(view[:end_pos])
-                if _word_count(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
+                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
                     return end_pos
                 continue
             if first and ch == ",":
@@ -377,7 +390,7 @@ class ClauseChunker:
                 if not nxt.isspace():
                     continue
                 prefix = clean_speakable_text(view[:idx + 1])
-                if _word_count(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
+                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
                     return idx + 1
         return None
 
@@ -385,12 +398,12 @@ class ClauseChunker:
         best = None
         n = len(view)
         for idx, ch in enumerate(view):
-            if ch != ",":
+            if ch != "," and ch not in _CJK_SOFT:
                 continue
-            if idx + 1 < n and not view[idx + 1].isspace():
+            if ch == "," and (idx + 1 == n or not view[idx + 1].isspace()):
                 continue
             prefix = clean_speakable_text(view[:idx + 1])
-            wc = _word_count(prefix)
+            wc = _spoken_units(prefix)
             if wc > self.NEXT_HARD_WORDS:
                 break
             if wc >= min_w and _HAS_WORD_RE.search(prefix):
@@ -398,15 +411,6 @@ class ClauseChunker:
                 if wc >= self.NEXT_COMMA_WORDS:
                     return best
         return best
-
-    @staticmethod
-    def _nth_word_end(text: str, n_words: int) -> int:
-        count = 0
-        for m in re.finditer(r"\S+", text):
-            count += 1
-            if count >= n_words:
-                return m.end()
-        return len(text)
 
 
 # ---------------------------------------------------------------------- WAV / PCM16 helpers

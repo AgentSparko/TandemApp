@@ -28,6 +28,7 @@ from chatd import tools as tools_mod
 from chatd.agent import ToolCtx
 from chatd.call_speech import (
     ClauseChunker,
+    _spoken_units,
     pcm16_to_wav,
     spoken_tool_cue,
     wav_stream_to_pcm16,
@@ -2446,7 +2447,7 @@ class CallSession:
     def _enqueue_tts(self, turn: _TurnContext, clause: str) -> None:
         if clause and turn.telemetry["first_clause_ready_ms"] is None:
             turn.mark("first_clause_ready_ms")
-            turn.telemetry.update(first_clause_words=len(clause.split()), first_clause_chars=len(clause))
+            turn.telemetry.update(first_clause_words=_spoken_units(clause), first_clause_chars=len(clause))
         if (
             not turn.tts_available
             or not clause
