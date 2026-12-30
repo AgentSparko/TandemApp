@@ -484,6 +484,9 @@ export class TandemCallStage extends LightElement {
                 ? html`<div class="cs-notice cs-notice-warn" role="status">
                     ${I.warn()}
                     <span>${s.mediaNotice}</span>
+                    ${s.canRetryCamera && !s.cameraOn && s.vision && !disabled
+                      ? html`<button type="button" class="btn btn-primary btn-sm" @click=${() => void ctrl.retryCamera()}>Retry camera</button>`
+                      : nothing}
                     <button type="button" class="btn btn-ghost btn-icon" aria-label="Dismiss notice" @click=${() => (this.noticeDismissed = true)}>${I.x()}</button>
                   </div>`
                 : nothing}

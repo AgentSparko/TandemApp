@@ -1,5 +1,6 @@
 import { html, nothing } from 'lit';
 import { callModes, aecModes } from '../chat/call-duplex';
+import { acquireMedia } from '../chat/call-media';
 import { customElement, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import { call } from '../chat/remote';
@@ -179,7 +180,7 @@ export class Omni extends LightElement {
     try {
       const ctx = this.meter = new AudioContext();
       const id = this.prefs?.preferred_mic_id;
-      const mic = await navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { ideal: id } } : true });
+      const mic = await acquireMedia('audio', id ? [{ deviceId: { ideal: id } }] : [], () => generation === this.generation);
       if (generation !== this.generation) return mic.getTracks().forEach(t => t.stop());
       this.mic = mic;
       void this.listDevices();

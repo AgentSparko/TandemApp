@@ -2,6 +2,7 @@
 // and actionable secure-context / permission diagnostics.
 
 import { MAX_VIDEO_FRAME_BYTES } from './call-wire';
+import { acquireMedia } from './call-media';
 
 export interface MediaDeviceOption {
   deviceId: string;
@@ -89,6 +90,9 @@ export function diagnoseMediaError(err: unknown, what: 'camera' | 'microphone' |
   }
   if (name === 'AbortError') {
     return { kind: 'cancelled', message: `${what === 'screen' ? 'Screen share' : what} request was cancelled.` };
+  }
+  if (name === 'OverconstrainedError' || /invalid constraint/i.test(e?.message ?? '')) {
+    return { kind: 'error', message: `Could not match the selected ${what} settings. Retry or choose another device.` };
   }
   const msg = e?.message?.trim();
   return { kind: 'error', message: msg ? `${what}: ${msg}` : `Could not start ${what}.` };
@@ -190,7 +194,7 @@ export class CallMediaCapture implements CallCaptureController {
     }
   }
 
-  private async acquireCamera(opts?: { deviceId?: string; facingMode?: 'user' | 'environment' }): Promise<MediaStream> {
+  private async acquireCamera(opts?: { deviceId?: string; facingMode?: 'user' | 'environment' }, flip = false): Promise<MediaStream> {
     const diag = checkMediaSupport(false);
     if (diag) throw Object.assign(new Error(diag.message), { diagnostic: diag });
 
@@ -199,13 +203,20 @@ export class CallMediaCapture implements CallCaptureController {
     const gen = ++this.cameraGen;
     const dispGen = this.acquisitionGen;
     const facing = opts?.facingMode ?? this.preferredFacing;
-    const videoConstraint: MediaTrackConstraints = {
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-      ...(opts?.deviceId ? { deviceId: { exact: opts.deviceId } } : { facingMode: facing }),
-    };
-    const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
-    if (gen !== this.cameraGen || dispGen !== this.acquisitionGen || this.disposed) {
+    const resolution = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    const preferences: MediaTrackConstraints[] = [];
+    if (opts?.deviceId) {
+      const deviceId = { exact: opts.deviceId };
+      preferences.push({ ...resolution, deviceId }, { deviceId }, { ...resolution, deviceId: { ideal: opts.deviceId } });
+    } else {
+      if (flip) preferences.push({ ...resolution, facingMode: { exact: facing } });
+      const facingMode = { ideal: facing };
+      preferences.push({ ...resolution, facingMode }, { facingMode });
+    }
+    preferences.push(resolution);
+    const current = () => gen === this.cameraGen && dispGen === this.acquisitionGen && !this.disposed;
+    const stream = await acquireMedia('video', preferences, current, 300);
+    if (!current()) {
       for (const t of stream.getTracks()) t.stop();
       return stream;
     }
@@ -217,7 +228,7 @@ export class CallMediaCapture implements CallCaptureController {
     // Browsers can ignore a facing preference. Mirror only a confirmed front camera.
     this._facingMode = actual === 'user' || actual === 'environment' ? actual : null;
     this.preferredFacing = this._facingMode ?? facing;
-    this._cameraDeviceId = settings?.deviceId || opts?.deviceId || null;
+    this._cameraDeviceId = settings?.deviceId || null;
     if (track) {
       track.onended = () => {
         if (this._cameraStream === stream) {
@@ -252,7 +263,7 @@ export class CallMediaCapture implements CallCaptureController {
     if (this.disposed) return null;
     // Leave selection among multiple lenses on the same side to the device picker.
     const nextFacing = this.preferredFacing === 'user' ? 'environment' : 'user';
-    return this.startCamera({ facingMode: nextFacing });
+    return this.acquireCamera({ facingMode: nextFacing }, true);
   }
 
   async startScreen(): Promise<MediaStream> {

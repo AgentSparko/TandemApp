@@ -3,6 +3,7 @@
 
 import { CallEchoCanceller } from './call-aec';
 import { CallAudioRuntime, type CallAudioState } from './call-audio-runtime';
+import { acquireMedia } from './call-media';
 import { MIC_SAMPLE_RATE, TTS_SAMPLE_RATE } from './call-wire';
 import { computeMeterBars, computeRms } from './call-vad';
 
@@ -237,15 +238,26 @@ export class CallAudioEngine implements CallAudioController {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone access requires a browser with mediaDevices support');
     }
-    const audioConstraint: MediaTrackConstraints = {
+    const processing: MediaTrackConstraints = {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
-      channelCount: 1,
-      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      channelCount: { ideal: 1 },
     };
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
-    if (gen !== this.acquisitionGen || this.disposed) {
+    const preferences = [processing, { echoCancellation: true }];
+    if (deviceId) preferences.unshift(
+      { ...processing, deviceId: { exact: deviceId } },
+      { ...processing, deviceId: { ideal: deviceId } },
+    );
+    const current = () => gen === this.acquisitionGen && !this.disposed;
+    let stream: MediaStream;
+    try {
+      stream = await acquireMedia('audio', preferences, current, 250);
+    } catch (err) {
+      if (!current()) return;
+      throw err;
+    }
+    if (!current()) {
       for (const t of stream.getTracks()) t.stop();
       return;
     }

@@ -48,6 +48,26 @@ describe('one-shot device location', () => {
 });
 
 describe('Omni & Voice', () => {
+  it.each(['OverconstrainedError', 'NotFoundError'])('tests the default mic after %s on a saved device', async name => {
+    const stop = vi.fn();
+    const stream = { getTracks: () => [{ stop }] };
+    const getUserMedia = vi.fn().mockRejectedValueOnce(new DOMException('Unavailable', name)).mockResolvedValueOnce(stream);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    vi.stubGlobal('AudioContext', class {
+      createAnalyser = () => ({ fftSize: 32, getFloatTimeDomainData: vi.fn() });
+      createMediaStreamSource = () => ({ connect: vi.fn() });
+      close = vi.fn();
+    });
+    vi.stubGlobal('requestAnimationFrame', vi.fn());
+    const page = Object.assign(new Omni(), { querySelector: () => null, prefs: { preferred_mic_id: 'stale' } });
+    const test = page as unknown as { testMic(): Promise<void> };
+    await test.testMic();
+    expect(getUserMedia.mock.calls).toEqual([[{ audio: { deviceId: { ideal: 'stale' } } }], [{ audio: true }]]);
+    expect(stop).not.toHaveBeenCalled();
+    await test.testMic();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
   it('loads settings, saves defaults, auditions and manages reference audio on the selected model', async () => {
     const custom = { id: 'voice_a', builtin: false, language: 'en' };
     const catalog = { model: 'node/omni', models: ['node/omni'], omni_models: ['node/omni'], voice: custom.id, voices: [custom] };

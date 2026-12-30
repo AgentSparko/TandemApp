@@ -2651,9 +2651,10 @@ describe('Shared native-rate capture, playback and recovery', () => {
       constructor() { worklets.push(this); }
     });
     const first = audio.startMic();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(addModule).toHaveBeenCalledOnce();
     const second = audio.startMic('replacement');
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     expect(addModule).toHaveBeenCalledOnce();
     finish();
     await Promise.all([first, second]);
@@ -2772,9 +2773,8 @@ describe('Shared native-rate capture, playback and recovery', () => {
     let finish!: () => void;
     ctx.state = 'suspended';
     ctx.resume.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    await Promise.resolve();
-    expect(capture.startCamera).toHaveBeenCalledOnce();
     await start;
+    expect(capture.startCamera).toHaveBeenCalledOnce();
     socket.onopen?.();
     expect(ctx.resume).toHaveBeenCalledOnce();
     expect(ctrl.snapshot).toMatchObject({ audioState: 'activating', micReady: false });
@@ -2840,6 +2840,195 @@ describe('Shared native-rate capture, playback and recovery', () => {
     expect(ctx.close).not.toHaveBeenCalled();
     await ctrl.end();
     expect(tracks[1].onended).toBeNull();
+  });
+});
+
+describe('Safari Continuity Camera acquisition and refresh', () => {
+  const invalid = new DOMException('Invalid constraint', 'OverconstrainedError');
+  const resolution = { width: { ideal: 1280 }, height: { ideal: 720 } };
+  const processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: { ideal: 1 } };
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['default', 'device', 'flip'])('relaxes %s camera constraints all the way to bare video', async mode => {
+    const camera = makeFakeStream('video');
+    const getUserMedia = vi.fn(async ({ video }: MediaStreamConstraints) => {
+      if (video !== true) throw invalid;
+      return camera.stream;
+    });
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const capture = new CallMediaCapture();
+    if (mode === 'flip') await capture.flipCamera();
+    else await capture.startCamera(mode === 'device' ? { deviceId: 'stale' } : undefined);
+    const facingMode = { ideal: mode === 'flip' ? 'environment' : 'user' };
+    const deviceId = { exact: 'stale' };
+    const preferred: MediaTrackConstraints[] = mode === 'device'
+      ? [{ ...resolution, deviceId }, { deviceId }, { ...resolution, deviceId: { ideal: 'stale' } }]
+      : [{ ...resolution, facingMode }, { facingMode }];
+    if (mode === 'flip') preferred.unshift({ ...resolution, facingMode: { exact: 'environment' } });
+    expect(getUserMedia.mock.calls.map(([c]) => c)).toEqual([...preferred, resolution, true].map(video => ({ video })));
+    expect(capture.cameraStream).toBe(camera.stream);
+    expect(capture.cameraDeviceId).toBe('video-dev-1');
+    capture.dispose();
+  });
+
+  it.each([undefined, 'stale'])('relaxes microphone preferences for device %s down to bare audio', async id => {
+    const { getUserMedia, contexts } = audioBrowser();
+    const preferred = id ? [{ ...processing, deviceId: { exact: id } }, { ...processing, deviceId: { ideal: id } }] : [];
+    const expected = [...preferred, processing, { echoCancellation: true }, true];
+    for (let i = 1; i < expected.length; i++) getUserMedia.mockRejectedValueOnce(invalid);
+    const audio = new CallAudioEngine();
+    await audio.startMic(id);
+    expect(getUserMedia.mock.calls).toEqual(expected.map(audio => [{ audio }]));
+    expect(contexts[0].createMediaStreamSource).toHaveBeenCalledOnce();
+    audio.dispose();
+  });
+
+  it('retries bare audio once after 250 ms and stops a late stream after disposal', async () => {
+    const { getUserMedia } = audioBrowser();
+    const mic = makeFakeStream('audio');
+    let finish!: (stream: MediaStream) => void;
+    getUserMedia.mockRejectedValueOnce(new TypeError()).mockRejectedValueOnce(new Error('INVALID CONSTRAINT'))
+      .mockRejectedValueOnce(new DOMException('Busy', 'NotReadableError'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const audio = new CallAudioEngine();
+    const start = audio.startMic();
+    await vi.advanceTimersByTimeAsync(249);
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(getUserMedia.mock.calls.slice(2)).toEqual([[{ audio: true }], [{ audio: true }]]);
+    audio.dispose();
+    finish(mic.stream);
+    await start;
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+  });
+
+  it('cancels the delayed bare retry when the mic or camera is stopped', async () => {
+    const getUserMedia = vi.fn().mockRejectedValue(invalid);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const audio = new CallAudioEngine();
+    const capture = new CallMediaCapture();
+    const mic = audio.startMic();
+    const camera = expect(capture.startCamera()).rejects.toBe(invalid);
+    await vi.advanceTimersByTimeAsync(200);
+    audio.stopMic();
+    capture.stopCamera();
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.all([mic, camera]);
+    expect(getUserMedia).toHaveBeenCalledTimes(7);
+    audio.dispose();
+    capture.dispose();
+  });
+
+  it('does not retry permission denials', async () => {
+    const denied = new DOMException('Denied', 'NotAllowedError');
+    const getUserMedia = vi.fn().mockRejectedValue(denied);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const { backend, socket, audio } = makeSessionRig();
+    const ctrl = new CallSessionController({ backend, createAudio: () => audio, createSocket: () => socket, pingIntervalMs: 0 });
+    await ctrl.start('conv_01');
+    socket.onopen?.();
+    expect(ctrl.snapshot).toMatchObject({ canRetryCamera: false, mediaNotice: expect.stringMatching(/permission was denied/) });
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    await ctrl.end();
+  });
+
+  it('waits for the mic before opening video and releases both tracks once on pagehide', async () => {
+    const { getUserMedia } = audioBrowser();
+    vi.stubGlobal('document', undefined);
+    const removeCall = vi.fn(async () => ({}));
+    vi.stubGlobal('fetch', removeCall);
+    const mic = makeFakeStream('audio');
+    const camera = makeFakeStream('video');
+    let finish!: (stream: MediaStream) => void;
+    getUserMedia.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(camera.stream);
+    const { backend, socket } = makeSessionRig();
+    const ctrl = new CallSessionController({ backend, createSocket: () => socket, pingIntervalMs: 0 });
+    const start = ctrl.start('conv_01');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getUserMedia.mock.calls).toEqual([[{ audio: processing }]]);
+    finish(mic.stream);
+    await start;
+    expect(getUserMedia).toHaveBeenNthCalledWith(2, { video: { ...resolution, facingMode: { ideal: 'user' } } });
+    expect(ctrl.snapshot).toMatchObject({ cameraOn: true, micReady: true });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(socket.closed).toBe(true);
+    window.dispatchEvent(new Event('beforeunload'));
+    expect(removeCall).toHaveBeenCalledOnce();
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+    expect(camera.track.stop).toHaveBeenCalledOnce();
+  });
+
+  it('skips the camera when pagehide interrupts microphone setup', async () => {
+    const { getUserMedia } = audioBrowser();
+    vi.stubGlobal('fetch', vi.fn());
+    const { backend, socket } = makeSessionRig();
+    const ctrl = new CallSessionController({ backend, createSocket: () => socket, pingIntervalMs: 0 });
+    const mic = makeFakeStream('audio');
+    let finish!: (stream: MediaStream) => void;
+    getUserMedia.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const start = ctrl.start('conv_01');
+    await vi.advanceTimersByTimeAsync(0);
+    window.dispatchEvent(new Event('pagehide'));
+    finish(mic.stream);
+    await start;
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+    expect(getUserMedia).toHaveBeenCalledOnce();
+  });
+
+  it('continues to video after exhausting a saved mic and recovers from a transient camera abort', async () => {
+    const { getUserMedia } = audioBrowser();
+    vi.stubGlobal('document', undefined);
+    const { backend, socket } = makeSessionRig();
+    const view = await backend.getCall('conv_01', 'call_01');
+    vi.mocked(backend.startCall).mockResolvedValueOnce({ ...view, preferred_mic_id: 'stale' });
+    const ctrl = new CallSessionController({ backend, createSocket: () => socket, pingIntervalMs: 0 });
+    for (let i = 0; i < 6; i++) getUserMedia.mockRejectedValueOnce(invalid);
+    for (let i = 0; i < 3; i++) getUserMedia.mockRejectedValueOnce(new DOMException('Missing', 'NotFoundError'));
+    getUserMedia.mockRejectedValueOnce(new DOMException('Busy', 'AbortError')).mockResolvedValueOnce(makeFakeStream('video').stream);
+    const start = ctrl.start('conv_01');
+    await vi.advanceTimersByTimeAsync(550);
+    await start;
+    expect(getUserMedia).toHaveBeenCalledTimes(11);
+    expect(getUserMedia).toHaveBeenLastCalledWith({ video: true });
+    expect(ctrl.snapshot).toMatchObject({
+      micReady: false, micNotice: expect.stringMatching(/selected microphone settings/), cameraOn: true, mediaNotice: null,
+    });
+    await ctrl.end();
+  });
+
+  it('retries bare video once after 300 ms, then offers Retry camera and clears the notice on recovery', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { backend, socket, audio } = makeSessionRig();
+    const getUserMedia = vi.fn().mockRejectedValue(invalid);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const ctrl = new CallSessionController({ backend, createAudio: () => audio, createSocket: () => socket, pingIntervalMs: 0 });
+    const stage = new TandemCallStage();
+    Object.assign(stage, { controller: ctrl });
+    ctrl.subscribe(snap => Object.assign(stage, { snap }));
+    const start = ctrl.start('conv_01');
+    await vi.advanceTimersByTimeAsync(299);
+    expect(getUserMedia).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await start;
+    socket.onopen?.();
+    expect(getUserMedia.mock.calls.slice(3)).toEqual([[{ video: true }], [{ video: true }]]);
+    expect(ctrl.snapshot.mediaNotice).toContain('selected camera settings');
+    const template = stage.render() as TemplateResult;
+    const banner = template.values.find(v => markup(v).includes('Dismiss notice')) as TemplateResult;
+    const button = banner.values.find(v => markup(v).includes('Retry camera')) as TemplateResult;
+    getUserMedia.mockResolvedValueOnce(makeFakeStream('video').stream);
+    (binding(button, '@click') as () => void)();
+    expect(ctrl.snapshot.mediaNotice).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctrl.snapshot).toMatchObject({ cameraOn: true, mediaNotice: null });
+    expect(markup(stage.render())).not.toContain('Retry camera');
+    await ctrl.end();
   });
 });
 
@@ -2920,7 +3109,7 @@ describe('Responsive call stage and camera framing', () => {
     for (const facingMode of ['user', 'environment', 'user']) {
       await ctrl.switchCamera();
       const request = getUserMedia.mock.calls.at(-1)![0].video;
-      expect(request).toMatchObject({ facingMode });
+      expect(request).toMatchObject({ facingMode: { exact: facingMode } });
       expect(request).not.toHaveProperty('deviceId');
       expect(capture.facingMode).toBe(facingMode);
     }
@@ -2941,7 +3130,7 @@ describe('Responsive call stage and camera framing', () => {
     await capture.flipCamera();
     await capture.flipCamera();
     expect(getUserMedia.mock.calls.map(([c]) => (c.video as MediaTrackConstraints).facingMode))
-      .toEqual(['user', 'environment', 'user']);
+      .toEqual([{ ideal: 'user' }, { exact: 'environment' }, { exact: 'user' }]);
     expect(capture.facingMode).toBeNull();
     capture.dispose();
   });
@@ -3079,7 +3268,7 @@ describe('Responsive call stage and camera framing', () => {
 describe('Live voice and location settings', () => {
   mockMediaSupport();
 
-  it('applies saved modes, falls back from an unplugged mic and confirms each call', async () => {
+  it('applies saved modes, delegates mic fallback to the engine and confirms each call', async () => {
     const { ctrl, socket, audio, capture, backend } = makeSessionRig();
     const view = await backend.getCall('conv_01', 'call_01');
     vi.mocked(backend.startCall).mockResolvedValueOnce({
@@ -3093,7 +3282,8 @@ describe('Live voice and location settings', () => {
     vi.mocked(audio.startMic).mockRejectedValueOnce({ name: 'OverconstrainedError' });
     await ctrl.start('conv_01');
     expect(audio.startMic).toHaveBeenNthCalledWith(1, 'gone');
-    expect(audio.startMic).toHaveBeenNthCalledWith(2);
+    expect(audio.startMic).toHaveBeenCalledOnce();
+    expect(ctrl.snapshot.micNotice).toContain('selected microphone settings');
     expect(audio.setOutput).toHaveBeenCalledWith('headset');
     expect(capture.startCamera).not.toHaveBeenCalled();
     expect(ctrl.snapshot).toMatchObject({ inputMode: 'ptt', autoBargeIn: true, voice: 'saved' });

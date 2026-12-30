@@ -109,6 +109,7 @@ export interface CallSnapshot {
   detail: string | null;
   error: string | null;
   mediaNotice: string | null;
+  canRetryCamera: boolean;
   thinking: boolean;
   toolsEnabled: boolean;
   videoEnabled: boolean;
@@ -185,6 +186,14 @@ function emptyBars(): number[] {
   return new Array<number>(12).fill(0);
 }
 
+function cameraWarning(err: unknown) {
+  const diagnostic = checkMediaSupport() ?? diagnoseMediaError(err, 'camera');
+  return {
+    mediaNotice: diagnostic.message,
+    canRetryCamera: !['permission_denied', 'unsupported', 'insecure_context'].includes(diagnostic.kind),
+  };
+}
+
 function initialSnapshot(): CallSnapshot {
   return {
     phase: 'idle',
@@ -201,6 +210,7 @@ function initialSnapshot(): CallSnapshot {
     detail: null,
     error: null,
     mediaNotice: null,
+    canRetryCamera: false,
     thinking: true,
     toolsEnabled: true,
     videoEnabled: true,
@@ -459,6 +469,8 @@ export class CallSessionController {
     }
     this.snap = { ...this.snap, ...p };
     const s = this.snap;
+    // Audio, screen sharing and camera warnings share the same banner.
+    if ('mediaNotice' in p) s.canRetryCamera = p.canRetryCamera ?? false;
     // A failed output source need not stop a healthy mic on the same context.
     const micReady = this.micState === 'ready' && this.audio.contextRunning !== false && !this.ended;
     if (s.micReady && !micReady && !this.ended) {
@@ -647,13 +659,14 @@ export class CallSessionController {
       this.patch({ mediaNotice: support.message, micReady: false });
       return;
     }
-    await Promise.all([
-      this.snap.audioIn && this.startMicrophone(),
-      wantVideo && this.startCamera(),
-    ]);
-    if (this.ended) return;
+    // Both tracks may share one Continuity Camera session. Open them in sequence.
+    const generation = this.admissionGeneration;
+    if (this.snap.audioIn) await this.startMicrophone();
+    if (this.ended || generation !== this.admissionGeneration) return;
+    if (wantVideo && this.snap.videoEnabled && !this.capture.cameraStream) await this.startCamera();
+    if (this.ended || generation !== this.admissionGeneration) return;
     const devices = await this.capture.listDevices().catch(() => ({ cameras: [], mics: [] }));
-    if (!this.ended) {
+    if (!this.ended && generation === this.admissionGeneration) {
       this.patch({
         cameras: devices.cameras,
         mics: devices.mics,
@@ -665,13 +678,14 @@ export class CallSessionController {
   }
 
   private async startCamera(): Promise<void> {
+    const generation = this.videoGen;
     try {
       await this.capture.startCamera();
-      if (!this.ended && (this.capture.activeStream || this.capture.cameraStream)) {
+      if (!this.ended && generation === this.videoGen && (this.capture.activeStream || this.capture.cameraStream)) {
         this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
       }
     } catch (err) {
-      if (!this.ended) this.patch({ mediaNotice: diagnoseMediaError(err, 'camera').message });
+      if (!this.ended && generation === this.videoGen) this.patch(cameraWarning(err));
     }
   }
 
@@ -682,13 +696,7 @@ export class CallSessionController {
     this.micState = null;
     this.patch({ micNotice: null });
     try {
-      try {
-        await audio.startMic(this.preferredMic);
-      } catch (e) {
-        if (!this.preferredMic || this.ended || audio !== this.audio ||
-            !['OverconstrainedError', 'NotFoundError'].includes((e as Error).name)) throw e;
-        await audio.startMic();
-      }
+      await audio.startMic(this.preferredMic);
       if (this.ended || audio !== this.audio) return;
       this.micState ??= 'ready';
       this.patch({});
@@ -773,15 +781,18 @@ export class CallSessionController {
     if (this.unloadBound || typeof window === 'undefined') return;
     this.unloadBound = true;
     window.addEventListener('beforeunload', this.onBeforeUnload);
+    window.addEventListener('pagehide', this.onBeforeUnload);
   }
 
   private unbindUnload(): void {
     if (!this.unloadBound || typeof window === 'undefined') return;
     this.unloadBound = false;
     window.removeEventListener('beforeunload', this.onBeforeUnload);
+    window.removeEventListener('pagehide', this.onBeforeUnload);
   }
 
   private onBeforeUnload = (): void => {
+    if (this.ended) return;
     const cid = this.snap.conversationId;
     const callId = this.snap.callId;
     this.ended = true;
@@ -1600,6 +1611,12 @@ export class CallSessionController {
     this.patch({ speakerMuted: muted });
   }
 
+  async retryCamera(): Promise<void> {
+    if (!this.acceptsInput || !this.snap.vision || this.snap.cameraOn) return;
+    this.patch({ mediaNotice: null });
+    await this.toggleCamera(true);
+  }
+
   async toggleCamera(on?: boolean): Promise<void> {
     if (!this.acceptsInput || !this.snap.vision) return;
     const want = on ?? !this.snap.cameraOn;
@@ -1621,12 +1638,13 @@ export class CallSessionController {
       }
       return;
     }
+    const generation = this.videoGen;
     try {
       await this.capture.startCamera();
-      if (this.ended) return;
+      if (this.ended || generation !== this.videoGen || !this.capture.cameraStream) return;
       this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
       const devices = await this.capture.listDevices().catch(() => ({ cameras: this.snap.cameras, mics: this.snap.mics }));
-      if (this.ended) return;
+      if (this.ended || generation !== this.videoGen || !this.capture.cameraStream) return;
       this.patch({
         cameraOn: true,
         videoEnabled: true,
@@ -1637,7 +1655,8 @@ export class CallSessionController {
       });
       this.updateSettings({ video_enabled: true });
     } catch (err) {
-      this.patch({ mediaNotice: diagnoseMediaError(err, 'camera').message, cameraOn: false });
+      if (this.ended || generation !== this.videoGen) return;
+      this.patch({ ...cameraWarning(err), cameraOn: false });
     }
   }
 
@@ -1683,7 +1702,7 @@ export class CallSessionController {
         screenOn: Boolean(this.capture.screenStream),
         selectedCameraId: this.capture.cameraDeviceId,
         videoEnabled: hasVideo,
-        mediaNotice: diagnoseMediaError(err, 'camera').message,
+        ...cameraWarning(err),
       });
       if (hasVideo) {
         this.sendJson({ type: 'media.clear', video: true });
