@@ -15,6 +15,7 @@ import base64
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import queue
 import re
 import threading
@@ -61,10 +62,51 @@ _CALL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
 def _turn_totals(turns):
-    counts = collections.Counter(t["status"] for t in turns if t["ended"] is not None)
+    finished = [t for t in turns if t["ended"] is not None]
+    counts = collections.Counter(t["status"] for t in finished)
+    measured = {}
+    for turn in finished:
+        stats = json.loads(turn["stats"]) if turn["stats"] else None
+        if isinstance(stats, dict) and stats.get("telemetry"):
+            measured[turn["epoch"]] = stats["telemetry"]
+    summary = {}
+    for key in ("first_content_token_ms", "first_pcm_sent_ms", "first_tts_synth_ms", "turn_total_ms"):
+        values = [data[key] for data in measured.values() if data.get(key) is not None]
+        if values:
+            summary[key] = {"n": len(values), "avg": round(sum(values) / len(values))}
     return {"turns_completed": counts["completed"], "turns_interrupted": counts["interrupted"],
             "turns_failed": counts["error"], "turns_partial": counts["partial"],
-            "tool_calls_total": sum(t["tool_calls_count"] or 0 for t in turns if t["ended"] is not None)}
+            "tool_calls_total": sum(t["tool_calls_count"] or 0 for t in finished),
+            "latest_telemetry": measured[max(measured)] if measured else None,
+            "telemetry_summary": summary}
+
+
+_TOKEN_FIELDS = ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens")
+
+
+def _read_usage(event: dict, tokens: dict, timings: dict) -> None:
+    """Merge cumulative SSE snapshots within one request, including choices=[] frames."""
+    usage = event.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    for key in _TOKEN_FIELDS:
+        value = usage.get(key)
+        if key in ("cached_tokens", "reasoning_tokens"):
+            details = usage.get("prompt_tokens_details" if key == "cached_tokens"
+                                else "completion_tokens_details")
+            if isinstance(details, dict) and type(details.get(key)) is int:
+                value = details[key]
+        if type(value) is int and value >= 0:
+            tokens[key] = value
+    # Keep numeric engine measurements only. Never copy arbitrary provider payloads.
+    for source in (usage, usage.get("timings"), event.get("timings")):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if (re.fullmatch(r"[a-zA-Z0-9_]{1,48}", key)
+                    and (source is not usage or key.endswith(("_ms", "_ns", "_us", "_tps", "_tps_x10", "_per_second")))
+                    and type(value) in (float, int) and 0 <= value < math.inf):
+                timings[key] = value
 
 
 def _call_error(code=None, status=None):
@@ -477,6 +519,7 @@ class _TurnContext:
         frames: list[dict],
         include_video: bool,
         video_gen: int = 0,
+        commit_received: float | None = None,
     ) -> None:
         self.id = ulid()
         self.epoch = epoch  # Immutable key for call_turns and _inflight_turns.
@@ -495,6 +538,18 @@ class _TurnContext:
         self.video_gen = video_gen
         self.started_ms = now_ms()
         self.started_mono = time.monotonic()
+        # Keep the existing TTFA/duration clock separate from commit receipt (before admission).
+        self.commit_received = self.started_mono if commit_received is None else commit_received
+        self.telemetry = dict.fromkeys((
+            "tools_resolved_ms", "engine_request_started_ms", "first_reasoning_token_ms",
+            "first_content_token_ms", "first_clause_ready_ms", "tts_enqueued_ms",
+            "first_pcm_received_ms", "first_pcm_sent_ms", "first_tts_synth_ms",
+            "turn_total_ms", "cancel_origin", *_TOKEN_FIELDS,
+        ))
+        self.telemetry.update(tool_schema_count=0, tool_schema_bytes=0, current_images=0,
+                              prior_images=0, audio_bytes=len(pcm), first_clause_words=0,
+                              first_clause_chars=0, clauses_synthesized=0)
+        self.first_speech_request: float | None = None
         self.cancel_event = threading.Event()
         self.tts_done_event = threading.Event()
         self.lock = threading.Lock()
@@ -516,6 +571,16 @@ class _TurnContext:
         self.tts_audio_s = 0.0
         self.tts_synth_s = 0.0
         self.finalized = False
+
+    def mark(self, key: str, now: float | None = None) -> None:
+        if self.telemetry[key] is None:
+            stamp = time.monotonic() if now is None else now
+            self.telemetry[key] = int((stamp - self.commit_received) * 1000)
+
+    def finish_telemetry(self) -> dict:
+        self.mark("turn_total_ms")
+        # A cancelled speech worker may still be unwinding. Freeze the wire/DB snapshot.
+        return self.telemetry.copy()
 
     def wire_identity(self) -> dict:
         fields = {"turn_id": self.id, "epoch": self.wire_epoch}
@@ -848,7 +913,8 @@ class CallSession:
         if mtype == "ping":
             self._send_json({"type": "pong", "t": obj.get("t")})
         elif mtype == "turn.cancel":
-            self.cancel_turn()
+            origin = obj.get("origin")
+            self.cancel_turn(origin=origin if origin in ("barge_in", "new_turn") else "user_interrupt")
         elif mtype == "call.settings":
             self._update_settings(obj)
         elif mtype == "media.clear":
@@ -944,7 +1010,7 @@ class CallSession:
             wait["event"].set()
 
     # ------------------------------------------------------------------ barge-in cancellation
-    def cancel_turn(self, *, emit_listening: bool = True) -> int:
+    def cancel_turn(self, *, emit_listening: bool = True, origin: str = "user_interrupt") -> int:
         """Immediate barge-in / interrupt: bump epoch, set cancel_event, clear pending TTS
         queue, and shut per-turn LLM and TTS HTTP connections from any thread."""
         with self.lock:
@@ -954,6 +1020,8 @@ class CallSession:
             if self._active_turn is not None and self._active_turn not in turns:
                 turns.append(self._active_turn)
             for t in turns:
+                if t.telemetry["cancel_origin"] is None:
+                    t.telemetry["cancel_origin"] = origin
                 t.cancel_event.set()
                 t.tts_aborted = True
                 t.tts_done_event.set()
@@ -1050,7 +1118,8 @@ class CallSession:
                 }
         if skip:
             return self.view()
-        self.cancel_turn(emit_listening=False)
+        self.cancel_turn(emit_listening=False, origin=reason if reason in (
+            "replaced", "conversation_deleted", "shutdown") else "client_close")
         if has_tts_worker:
             self._tts_queue.put((0, "stop", None))
         if ws is not None and not ws.closed:
@@ -1074,7 +1143,7 @@ class CallSession:
                 if not row:
                     return
                 stats = json.loads(row["stats"] or "{}")
-            rows = db.execute("SELECT status, ended, tool_calls_count FROM call_turns WHERE call_id=?",
+            rows = db.execute("SELECT status, ended, tool_calls_count, epoch, stats FROM call_turns WHERE call_id=?",
                               (self.id,)).fetchall()
             stats.update(_turn_totals(rows))
             db.execute("UPDATE call_sessions SET status='ended', ended=?, stats=? WHERE id=?",
@@ -1082,6 +1151,7 @@ class CallSession:
 
     # ------------------------------------------------------------------ turn initiation
     def _commit_input(self, obj: dict) -> None:
+        commit_received = time.monotonic()
         commit_id = obj.get("commit_id") if isinstance(obj.get("commit_id"), str) else None
         correlation = {"commit_id": commit_id} if commit_id is not None else {}
         text = obj["text"].strip() if isinstance(obj.get("text"), str) else ""
@@ -1099,7 +1169,7 @@ class CallSession:
                              "code": "turn_busy", "message": "A turn is already in progress."})
             return
         if busy:
-            self.cancel_turn(emit_listening=False)
+            self.cancel_turn(emit_listening=False, origin="new_turn" if text else "barge_in")
 
         selection = self._check_model(self.model, commit_id)
         if not selection:
@@ -1161,6 +1231,7 @@ class CallSession:
                 frames=frames,
                 include_video=include_video,
                 video_gen=video_gen,
+                commit_received=commit_received,
             )
             self._active_turn = turn
             self._inflight_turns[turn.epoch] = turn
@@ -1362,6 +1433,7 @@ class CallSession:
     # ------------------------------------------------------------------ turn execution loop
     def _finish_unstarted_turn(self, turn: _TurnContext, *, interrupted: bool) -> None:
         """Close the wire transaction even if no user or assistant row was created."""
+        telemetry = turn.finish_telemetry()
         with self.lock:
             current = self._active_turn is turn
             if current:
@@ -1378,6 +1450,7 @@ class CallSession:
             "assistant_message_id": turn.assistant_message_id,
             "text": "", "reasoning": "", "tool_calls": [],
             "interrupted": interrupted, "ttfa_ms": None, "tts_rtf": None,
+            "telemetry": telemetry, "ttft_ms": None,
         })
         if current and not interrupted:
             self._emit_state("error", turn.wire_epoch, detail=message)
@@ -1403,9 +1476,9 @@ class CallSession:
                     pass
                 try:
                     self.svc.store.run(
-                        "UPDATE call_turns SET ended = ?, status = 'error' "
+                        "UPDATE call_turns SET ended = ?, status = 'error', stats = ? "
                         "WHERE id = ? AND status = 'running'",
-                        (now_ms(), turn.id),
+                        (now_ms(), dumps({"telemetry": turn.finish_telemetry()}), turn.id),
                     )
                 except Exception:                                   # noqa: BLE001
                     pass
@@ -1464,6 +1537,10 @@ class CallSession:
             )
             tools_by_name = {t.name: t for t in active_tools}
             tool_schemas = [t.openai() for t in active_tools] if active_tools else None
+            turn.mark("tools_resolved_ms")
+            if tool_schemas:
+                turn.telemetry.update(tool_schema_count=len(tool_schemas),
+                                      tool_schema_bytes=len(dumps(tool_schemas).encode()))
 
             messages, active_b64_frames = self._build_messages(
                 branch_before,
@@ -1509,6 +1586,13 @@ class CallSession:
                         if self._media_clear_gen == gen_before or gen_before != turn.video_gen:
                             break
                 req_headers = render.headers(self.conversation_id)
+                if step == 1:
+                    # Measure the actual first payload after media generation revalidation.
+                    for message in messages:
+                        parts = message.get("content")
+                        if isinstance(parts, list):
+                            key = "current_images" if message is messages[-1] else "prior_images"
+                            turn.telemetry[key] += sum(p.get("type") == "image_url" for p in parts)
 
                 def _on_llm_open(conn) -> None:
                     with turn.lock:
@@ -1518,6 +1602,7 @@ class CallSession:
                         engine_mod.shut(conn)
 
                 try:
+                    turn.mark("engine_request_started_ms")
                     call = self.svc.engine.stream(
                         encoded_body, req_headers, opened=_on_llm_open
                     )
@@ -1544,6 +1629,8 @@ class CallSession:
                 in_thinking_state = False
                 saw_done = False
                 finish_reason: str | None = None
+                tokens: dict = {}
+                timings: dict = {}
 
                 try:
                     for ev_kind, obj in call.events():
@@ -1561,6 +1648,8 @@ class CallSession:
                             break
                         if ev_kind != "data" or not isinstance(obj, dict):
                             continue
+                        if obj.get("usage") or obj.get("timings"):
+                            _read_usage(obj, tokens, timings)
                         if obj.get("error") and not obj.get("choices"):
                             err = obj["error"]
                             self.svc.log(f"[call] {self.id} stream error: {str(err)[:500]}")
@@ -1579,6 +1668,7 @@ class CallSession:
 
                             r = delta.get("reasoning_content") or delta.get("reasoning")
                             if isinstance(r, str) and r:
+                                turn.mark("first_reasoning_token_ms")
                                 if not in_thinking_state:
                                     in_thinking_state = True
                                     turn.speaking_emitted = False
@@ -1595,6 +1685,7 @@ class CallSession:
                             if isinstance(c, str) and c:
                                 for piece_kind, piece in splitter.feed(c):
                                     if piece_kind == "thinking":
+                                        turn.mark("first_reasoning_token_ms")
                                         if not in_thinking_state:
                                             in_thinking_state = True
                                             turn.speaking_emitted = False
@@ -1607,6 +1698,7 @@ class CallSession:
                                             "text": piece,
                                         })
                                     else:
+                                        turn.mark("first_content_token_ms")
                                         step_text_chunks.append(piece)
                                         full_text_chunks.append(piece)
                                         self._send_json({
@@ -1622,6 +1714,14 @@ class CallSession:
                                 if isinstance(tc, dict):
                                     self._accum_tool_delta(step_tcs, tc)
                 finally:
+                    # Count each request once even if the engine repeats its usage snapshot.
+                    for key, value in tokens.items():
+                        turn.telemetry[key] = (turn.telemetry[key] or 0) + value
+                    if timings:
+                        if step == 1:
+                            turn.telemetry["timings"] = timings
+                        else:
+                            turn.telemetry.setdefault("step_timings", {})[str(step)] = timings
                     call.close()
                     with turn.lock:
                         if turn.llm_call is call:
@@ -1670,6 +1770,7 @@ class CallSession:
 
                 # Flush carry from splitter and chunker at end of this LLM step
                 for piece_kind, piece in splitter.flush():
+                    turn.mark("first_reasoning_token_ms" if piece_kind == "thinking" else "first_content_token_ms")
                     if piece_kind == "thinking":
                         step_reasoning_chunks.append(piece)
                         full_reasoning_chunks.append(piece)
@@ -1827,6 +1928,7 @@ class CallSession:
             finished = turn.tts_done_event.wait(timeout=self.TTS_WAIT_TIMEOUT_S)
             interrupted = turn.cancel_event.is_set() or self.ended
             if not finished and not interrupted:
+                turn.telemetry["cancel_origin"] = "timeout"
                 error_code = "tts_timeout"
                 error_message = "TTS synthesis timed out"
                 turn.tts_error = error_message
@@ -1873,7 +1975,9 @@ class CallSession:
             turn_status = "completed"
 
         ended_at = now_ms()
+        telemetry = turn.finish_telemetry()
         turn_stats = {
+            "telemetry": telemetry,
             "model": turn.model,
             "has_audio": has_audio,
             "frames_attached": frames_attached,
@@ -1916,6 +2020,9 @@ class CallSession:
 
         turn_done_ev: dict = {
             "type": "turn.done",
+            "telemetry": telemetry,
+            "ttft_ms": min((v for v in (telemetry["first_reasoning_token_ms"],
+                                        telemetry["first_content_token_ms"]) if v is not None), default=None),
             "status": turn_status,
             **turn.wire_identity(),
             "assistant_message_id": asst_mid,
@@ -2323,6 +2430,9 @@ class CallSession:
 
     # ------------------------------------------------------------------ concurrent TTS worker
     def _enqueue_tts(self, turn: _TurnContext, clause: str) -> None:
+        if clause and turn.telemetry["first_clause_ready_ms"] is None:
+            turn.mark("first_clause_ready_ms")
+            turn.telemetry.update(first_clause_words=len(clause.split()), first_clause_chars=len(clause))
         if (
             not turn.tts_available
             or not clause
@@ -2333,6 +2443,7 @@ class CallSession:
             return
         self._ensure_tts_worker()
         turn.tts_queued = True
+        turn.mark("tts_enqueued_ms")
         self._tts_queue.put((turn.wire_epoch, "clause", (turn, clause)))
 
     def _tts_loop(self) -> None:
@@ -2408,6 +2519,9 @@ class CallSession:
                     engine_mod.shut(conn)
 
             t0 = time.monotonic()
+            if turn.first_speech_request is None:
+                turn.first_speech_request = t0
+            received_pcm = False
             stream = None
             try:
                 stream = self.svc.engine.speech(
@@ -2434,6 +2548,14 @@ class CallSession:
                     default_sample_rate=default_sr,
                     allow_raw_pcm=allow_raw_pcm,
                 ):
+                    if pcm and not received_pcm:
+                        received_pcm = True
+                        received_at = time.monotonic()
+                        turn.telemetry["clauses_synthesized"] += 1
+                        if not turn.tts_started:
+                            turn.mark("first_pcm_received_ms", received_at)
+                            turn.telemetry["first_tts_synth_ms"] = int(
+                                (received_at - turn.first_speech_request) * 1000)
                     with self.lock:
                         if (
                             self.epoch != epoch
@@ -2469,6 +2591,7 @@ class CallSession:
                         ws = self.ws
                         if ws is None or not ws.send_tts_audio(epoch, sr, piece):
                             break
+                        turn.mark("first_pcm_sent_ms")
                 turn.tts_synth_s += time.monotonic() - t0
                 if turn.tts_audio_s > 0:
                     turn.tts_rtf = round(turn.tts_synth_s / turn.tts_audio_s, 3)

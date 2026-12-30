@@ -20,6 +20,7 @@ import {
   type CallClientMsg,
   type CallLiveState,
   type CallServerMsg,
+  type CallServerTelemetry,
   type CallSessionView,
   type CallStartOptions,
   type CallToolSummary,
@@ -71,7 +72,21 @@ export interface CallTranscriptTurn {
   at: number;
 }
 
+export interface CallTelemetry {
+  commitId?: string;
+  turnId?: string;
+  speechEndMs?: number;
+  commitSentMs?: number;
+  firstPcmScheduledMs?: number;
+  playbackStartedMs?: number;
+  playbackDrainedMs?: number;
+  audibleTtfaMs?: number;
+  outputUnderruns: number;
+  server?: CallServerTelemetry;
+}
+
 export interface CallSnapshot {
+  telemetry?: CallTelemetry;
   phase: CallPhase;
   availability: CallAvailability | null;
   vision: boolean;
@@ -242,7 +257,8 @@ export class CallSessionController {
   private pendingUserText: string | null = null;
   private pendingModel: string | null = null;
   private activeCommitId: string | null = null;
-  private pendingCommit: { id: string; generation: number; sentAt: number } | null = null;
+  private pendingCommit: { id: string; generation: number } | null = null;
+  private ttsActive = false;
   private commitGeneration = 0;
   private cancelCapture: (() => void) | null = null;
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -332,6 +348,28 @@ export class CallSessionController {
         this.patch({ micNotice: state === 'ended' ? 'Microphone disconnected.' : state === 'muted' ? 'Microphone interrupted.' : null });
       },
       onMicChunk: (pcm16) => this.handleMicChunk(pcm16),
+      onBurstScheduled: (missedEnd) => {
+        const t = this.snap.telemetry;
+        if (!t?.turnId) return;
+        // Confirm starvation only on a subsequent burst. A final drain can precede tts.end.
+        const gap = this.ttsActive && (missedEnd || t.playbackDrainedMs != null);
+        this.patch({ telemetry: { ...t, playbackDrainedMs: undefined,
+          firstPcmScheduledMs: t.firstPcmScheduledMs ?? this.nowFn(),
+          outputUnderruns: t.outputUnderruns + Number(gap) } });
+      },
+      onPlaybackStart: (lag) => {
+        const t = this.snap.telemetry;
+        if (t?.firstPcmScheduledMs == null || t.playbackStartedMs != null) return;
+        const start = Math.max(t.firstPcmScheduledMs, Math.round(this.nowFn() - lag));
+        this.patch({ telemetry: { ...t, playbackStartedMs: start,
+          audibleTtfaMs: t.commitSentMs == null ? undefined : start - t.commitSentMs } });
+      },
+      onPlaybackDrain: (lag) => {
+        const t = this.snap.telemetry;
+        if (t?.firstPcmScheduledMs != null) {
+          this.patch({ telemetry: { ...t, playbackDrainedMs: Math.round(this.nowFn() - lag) } });
+        }
+      },
       onOutputLevel: (rms, bars) => {
         this.lastOutputRms = rms;
         this.patch({ outputBars: bars });
@@ -438,11 +476,13 @@ export class CallSessionController {
     this.lastOutputRms = 0;
     this.resetCooldown();
     this.recordedAssistantTurns.clear();
+    this.ttsActive = false;
     this.vad.reset();
 
     const wantVideo = opts.video_enabled ?? opts.mode !== 'audio';
     this.patch({
       ...initialSnapshot(),
+      telemetry: undefined,
       audioState: this.audio.audioState ?? 'inactive',
       phase: 'connecting',
       conversationId,
@@ -913,7 +953,9 @@ export class CallSessionController {
         if (msg.commit_id !== undefined && msg.commit_id !== this.pendingCommit?.id) return;
         if (this.snap.activeTurnId !== null || this.recordedAssistantTurns.has(msg.turn_id)) return;
         this.advanceEpoch(msg.epoch);
+        this.ttsActive = false;
         const typed = this.pendingUserText;
+        const telemetry = this.pendingCommit ? this.snap.telemetry : undefined;
         this.activeCommitId = this.pendingCommit?.id ?? null;
         this.invalidateCommit();
         const userLabel =
@@ -935,6 +977,7 @@ export class CallSessionController {
         this.patch({
           epoch: msg.epoch,
           activeTurnId: msg.turn_id,
+          telemetry: { outputUnderruns: 0, ...telemetry, turnId: msg.turn_id },
           phase: 'thinking',
           detail: null,
           liveThinking: '',
@@ -1015,6 +1058,7 @@ export class CallSessionController {
       case 'tts.start': {
         if (msg.epoch < this.minValidEpoch) return;
         this.advanceEpoch(msg.epoch);
+        this.ttsActive = true;
         const toolBusy = this.snap.liveTools.some((t) => t.status === 'running' || t.status === 'asking');
         this.patch({
           epoch: Math.max(this.snap.epoch, msg.epoch),
@@ -1025,6 +1069,7 @@ export class CallSessionController {
 
       case 'tts.end':
         if (msg.epoch < this.minValidEpoch) return;
+        this.ttsActive = false;
         this.patch({
           ttfaMs: msg.ttfa_ms ?? this.snap.ttfaMs,
           ttsRtf: msg.rtf ?? this.snap.ttsRtf,
@@ -1063,6 +1108,11 @@ export class CallSessionController {
         }
         // Late outcomes count once, but epochs alone cannot establish ownership.
         const ownsPending = msg.commit_id !== undefined && msg.commit_id === this.pendingCommit?.id;
+        const t = this.snap.telemetry;
+        if (t && (t.turnId ? t.turnId === msg.turn_id : t.commitId === msg.commit_id)) {
+          this.ttsActive = false;
+          this.patch({ telemetry: { ...t, server: msg.telemetry } });
+        }
         if (msg.turn_id !== this.snap.activeTurnId && !ownsPending) {
           this.patch({ transcript, ...counts });
           return;
@@ -1182,11 +1232,16 @@ export class CallSessionController {
   }
 
   /** Instant local + server barge-in: flushes playback (< 10 ms), bumps local epoch filter, sends turn.cancel. */
-  interrupt(opts?: { keepVadSpeech?: boolean }): void {
+  interrupt(opts?: { keepVadSpeech?: boolean; newTurn?: boolean }): void {
+    // Keep the legacy cancel frame for turns without a correlated local commit.
+    const origin = this.activeCommitId || this.pendingCommit
+      ? opts?.keepVadSpeech ? 'barge_in' : opts?.newTurn ? 'new_turn' : undefined
+      : undefined;
     this.invalidateCommit();
     if (!this.acceptsInput) return;
     this.audio.unlockPlayback?.();
     this.audio.flush();
+    this.ttsActive = false;
     this.lastOutputRms = 0;
     if (opts?.keepVadSpeech) this.resetCooldown();
     if (!opts?.keepVadSpeech) {
@@ -1207,7 +1262,7 @@ export class CallSessionController {
       outputBars: emptyBars(),
     });
     this.sendJson({ type: 'media.clear', audio: true });
-    const sent = this.sendJson({ type: 'turn.cancel' });
+    const sent = this.sendJson({ type: 'turn.cancel', origin });
     if (!sent && this.snap.conversationId && this.snap.callId) {
       void this.backend.cancelCall(this.snap.conversationId, this.snap.callId).catch(() => undefined);
     }
@@ -1217,17 +1272,17 @@ export class CallSessionController {
   async commitInput(text?: string): Promise<boolean> {
     if (!this.acceptsInput) return false;
     const trimmed = text?.trim() ?? '';
+    const speechEndMs = trimmed ? undefined : this.nowFn();
     if (trimmed) {
       this.audio.unlockPlayback?.();
-      if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
+      if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt({ newTurn: true });
       this.pendingUserText = trimmed;
     } else if (!this.snap.canListen) {
       return false;
     }
     const generation = ++this.commitGeneration;
     const id = `${this.snap.callId}-${generation}`;
-    const pending = { id, generation, sentAt: 0 };
-    this.pendingCommit = pending;
+    this.pendingCommit = { id, generation };
     this.patch({ phase: 'thinking', detail: null });
 
     // Samples already stream into the server's frame ring. On timeout, commit with
@@ -1254,7 +1309,7 @@ export class CallSessionController {
       if (frame && vGen === this.videoGen) this.sendVideoFrame(frame);
     }
     if (generation !== this.commitGeneration) return false;
-    pending.sentAt = this.nowFn();
+    const commitSentMs = this.nowFn();
     this.ackTimer = setTimeout(() => {
       if (this.pendingCommit?.generation !== generation) return;
       this.invalidateCommit();
@@ -1274,6 +1329,7 @@ export class CallSessionController {
       this.patch({ detail: 'Could not send this turn.' });
       return false;
     }
+    this.patch({ telemetry: { commitId: id, speechEndMs, commitSentMs, outputUnderruns: 0 } });
     return true;
   }
 
@@ -1356,7 +1412,7 @@ export class CallSessionController {
     }
     this.audio.unlockPlayback?.();
     if (this.snap.micMuted) this.setMicMuted(false);
-    if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
+    if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt({ newTurn: true });
     this.resetCooldown(); // Holding PTT is an explicit request to speak immediately.
     // Keep any speech already uploaded by VAD as part of this same turn.
     this.pttSentChunks = this.vadSentChunks;

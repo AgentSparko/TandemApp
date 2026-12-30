@@ -143,6 +143,9 @@ export interface CallAudioCallbacks {
   onMicChunk?: (pcm16: Int16Array) => void;
   onOutputLevel?: (rms: number, bars: number[]) => void;
   onPlaybackChange?: (playing: boolean) => void;
+  onBurstScheduled?: (missedEnd: boolean) => void;
+  onPlaybackStart?: (elapsedMs: number) => void;
+  onPlaybackDrain?: (elapsedMs: number) => void;
 }
 
 export interface CallAudioController {
@@ -180,6 +183,7 @@ export class CallAudioEngine implements CallAudioController {
   private playGain: GainNode | null = null;
   private activeNodes = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
+  private burstStart = 0;
   private speakerMuted = false;
   private volume = 1;
   private playing = false;
@@ -442,7 +446,11 @@ export class CallAudioEngine implements CallAudioController {
       node.onended = () => {
         if (!this.activeNodes.delete(node)) return;
         try { node.disconnect(); } catch { /* already disconnected */ }
-        if (!this.activeNodes.size) this.flush();
+        if (!this.activeNodes.size) {
+          this.observeStart();
+          this.callbacks.onPlaybackDrain?.(Math.max(0, ctx.currentTime - this.nextStartTime) * 1000);
+          this.flush();
+        }
       };
       const now = ctx.currentTime;
       const startAt = this.nextStartTime > now ? this.nextStartTime : now + 0.045;
@@ -451,6 +459,11 @@ export class CallAudioEngine implements CallAudioController {
         this.flush();
         this.runtime.activate();
         return;
+      }
+      if (this.nextStartTime <= now) {
+        this.observeStart();
+        this.burstStart = startAt;
+        this.callbacks.onBurstScheduled?.(this.nextStartTime > 0);
       }
       this.nextStartTime = startAt + buffer.duration;
     } catch {
@@ -476,8 +489,22 @@ export class CallAudioEngine implements CallAudioController {
     this.ensureDecayTimer();
   }
 
+  // Sample the running audio clock on existing ticks and node endings. Backdate
+  // to the render boundary so neither the scheduling cushion nor callback lag is lost.
+  private observeStart(): void {
+    const ctx = this.runtime.context;
+    if (this.burstStart && ctx?.state === 'running' && ctx.currentTime >= this.burstStart) {
+      if (!this.speakerMuted && this.volume > 0) {
+        this.callbacks.onPlaybackStart?.((ctx.currentTime - this.burstStart) * 1000);
+      }
+      this.burstStart = 0;
+    }
+  }
+
   /** Instant (< 10 ms) barge-in flush: stops all active and queued TTS nodes synchronously. */
   flush(): void {
+    this.observeStart();
+    this.burstStart = 0;
     this.pending = [];
     const nodes = Array.from(this.activeNodes);
     this.activeNodes.clear();
@@ -526,6 +553,7 @@ export class CallAudioEngine implements CallAudioController {
   private ensureDecayTimer(): void {
     if (this.outDecayTimer) return;
     this.outDecayTimer = setInterval(() => {
+      this.observeStart();
       if (!this.playing) {
         this.stopDecayTimer();
         return;

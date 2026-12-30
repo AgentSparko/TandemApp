@@ -132,7 +132,7 @@ export interface CallCancelView {
 
 export type CallClientMsg =
   | { type: 'input.commit'; commit_id?: string; interrupt?: boolean; text?: string; include_video?: boolean; thinking?: boolean; tools?: boolean }
-  | { type: 'turn.cancel' }
+  | { type: 'turn.cancel'; origin?: 'barge_in' | 'new_turn' }
   | {
       type: 'call.settings';
       thinking?: boolean;
@@ -152,6 +152,34 @@ export interface CallToolSummary {
   name: string;
   status: string;
   summary: string;
+}
+
+export interface CallServerTelemetry {
+  tools_resolved_ms?: number | null;
+  engine_request_started_ms?: number | null;
+  first_reasoning_token_ms?: number | null;
+  first_content_token_ms?: number | null;
+  first_clause_ready_ms?: number | null;
+  tts_enqueued_ms?: number | null;
+  first_pcm_received_ms?: number | null;
+  first_pcm_sent_ms?: number | null;
+  first_tts_synth_ms?: number | null;
+  turn_total_ms?: number | null;
+  prompt_tokens?: number | null;
+  cached_tokens?: number | null;
+  completion_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  timings?: Record<string, number>;
+  step_timings?: Record<string, Record<string, number>>;
+  tool_schema_count?: number;
+  tool_schema_bytes?: number;
+  current_images?: number;
+  prior_images?: number;
+  audio_bytes?: number;
+  first_clause_words?: number;
+  first_clause_chars?: number;
+  clauses_synthesized?: number;
+  cancel_origin?: string | null;
 }
 
 export type CallServerMsg =
@@ -181,6 +209,8 @@ export type CallServerMsg =
   | { type: 'tts.end'; epoch: number; ttfa_ms: number | null; rtf: number | null }
   | {
       type: 'turn.done';
+      telemetry?: CallServerTelemetry;
+      ttft_ms?: number | null;
       commit_id?: string;
       status?: 'completed' | 'interrupted' | 'error' | 'partial';
       turn_id: string;

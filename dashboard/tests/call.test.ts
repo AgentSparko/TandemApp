@@ -2089,6 +2089,25 @@ describe('Turn ownership, acknowledgement, and local playback', () => {
     await ctrl.end();
   });
 
+  it('keeps speech end separate from commit and merges the interrupted turn after local release', async () => {
+    const { ctrl, capture, socket } = await connected(true);
+    vi.mocked(capture.captureNow).mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(frame), 80)));
+    const at = Date.now();
+    utterance(ctrl);
+    await vi.advanceTimersByTimeAsync(80);
+    const { commit_id } = commits(socket)[0];
+    start(socket, 'voice', 1, commit_id);
+    ctrl.interrupt({ keepVadSpeech: true });
+    expect(socket.sentText).toContainEqual({ type: 'turn.cancel', origin: 'barge_in' });
+    socket.emitServerJson({ type: 'turn.done', epoch: 1, turn_id: 'voice', commit_id, assistant_message_id: null,
+      text: '', reasoning: '', tool_calls: [], interrupted: true, ttfa_ms: null, tts_rtf: null,
+      telemetry: { cancel_origin: 'barge_in' } });
+    expect(ctrl.snapshot.telemetry).toMatchObject({
+      speechEndMs: at, commitSentMs: at + 80, server: { cancel_origin: 'barge_in' }, outputUnderruns: 0,
+    });
+    await ctrl.end();
+  });
+
   it('uses the already uploaded sample when JPEG capture stalls and ignores a late JPEG', async () => {
     const { ctrl, capture, socket, triggerFrame } = await connected(true);
     triggerFrame(frame);
@@ -2452,6 +2471,85 @@ describe('Shared native-rate capture, playback and recovery', () => {
     const start = ctrl.start('conv_01');
     return { ...browser, ctrl, socket, capture, start, ctx: browser.contexts[0] };
   }
+
+  it('merges turn measurements, tracks the audio clock through drain and counts only resumed gaps', async () => {
+    const { ctrl, socket, start, ctx } = realSession();
+    await start;
+    socket.onopen?.();
+    const at = Date.now();
+    expect(await ctrl.commitInput()).toBe(true);
+    const commit_id = ctrl.snapshot.telemetry?.commitId;
+    const identity = { epoch: 1, turn_id: 'measured', commit_id };
+    socket.emitServerJson({ type: 'turn.start', ...identity, user_message_id: 'input', has_audio: true, frames_attached: 0 });
+    socket.emitServerJson({ type: 'tts.start', epoch: 1, sample_rate: TTS_SAMPLE_RATE });
+    const frame = encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.3));
+    vi.advanceTimersByTime(200);
+    const offset = ctx.nodes.length; // Exclude the silent unlock frame.
+    socket.emitServerBinary(frame);
+    socket.emitServerBinary(frame);
+    expect(ctrl.snapshot.telemetry).toMatchObject({
+      speechEndMs: at, commitSentMs: at, firstPcmScheduledMs: at + 200, outputUnderruns: 0,
+    });
+    expect(ctrl.snapshot.telemetry?.audibleTtfaMs).toBeUndefined();
+    // Two contiguous 20 ms frames start 45 ms into the running context.
+    ctx.currentTime = 0.09;
+    vi.advanceTimersByTime(90);
+    ctx.nodes[offset].onended?.();
+    ctx.nodes[offset + 1].onended?.();
+    expect(ctrl.snapshot.telemetry).toMatchObject({
+      audibleTtfaMs: 245, playbackStartedMs: at + 245, playbackDrainedMs: at + 285, outputUnderruns: 0,
+    });
+    ctx.currentTime = 0.1;
+    vi.advanceTimersByTime(10);
+    socket.emitServerBinary(frame);
+    expect(ctrl.snapshot.telemetry?.outputUnderruns).toBe(1);
+    expect(ctrl.snapshot.telemetry?.playbackDrainedMs).toBeUndefined();
+    // Scheduling also detects starvation when the old node's onended callback is late.
+    ctx.currentTime = 0.17;
+    vi.advanceTimersByTime(70);
+    socket.emitServerBinary(frame);
+    ctx.nodes[offset + 2].onended?.();
+    socket.emitServerJson({ type: 'tts.end', epoch: 1, ttfa_ms: 160, rtf: 0.8 });
+    const server = { first_pcm_sent_ms: 180, cached_tokens: 42, turn_total_ms: 350 };
+    const done = { ...identity, assistant_message_id: null, text: '', reasoning: '', tool_calls: [],
+      interrupted: false, ttfa_ms: 160, tts_rtf: 0.8, telemetry: server };
+    socket.emitServerJson({ type: 'turn.done', ...done });
+    expect(ctrl.snapshot.telemetry?.playbackDrainedMs).toBeUndefined();
+    ctx.currentTime = 0.24;
+    vi.advanceTimersByTime(70);
+    ctx.nodes[offset + 3].onended?.();
+    expect(ctrl.snapshot.telemetry).toMatchObject({
+      server, audibleTtfaMs: 245, playbackDrainedMs: at + 435, outputUnderruns: 2,
+    });
+    await ctrl.sendText('another');
+    expect(ctrl.snapshot.telemetry?.speechEndMs).toBeUndefined();
+    expect(ctrl.snapshot.telemetry?.outputUnderruns).toBe(0);
+    expect(ctrl.snapshot.telemetry?.server).toBeUndefined();
+    expect(ctrl.snapshot.telemetry?.audibleTtfaMs).toBeUndefined();
+    await ctrl.end();
+  });
+
+  it('does not report a scheduled buffer flushed before playback, or merge a stale cancellation', async () => {
+    const { ctrl, socket, start, ctx } = realSession();
+    await start;
+    socket.onopen?.();
+    await ctrl.sendText('one');
+    const identity = { turn_id: 'old', epoch: 1, commit_id: ctrl.snapshot.telemetry?.commitId };
+    socket.emitServerJson({ type: 'turn.start', ...identity, user_message_id: 'one', has_audio: false, frames_attached: 0 });
+    socket.emitServerJson({ type: 'tts.start', epoch: 1, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.3)));
+    ctx.currentTime = 0.01;
+    ctrl.interrupt();
+    expect(ctrl.snapshot.telemetry?.playbackStartedMs).toBeUndefined();
+    expect(ctrl.snapshot.telemetry?.playbackDrainedMs).toBeUndefined();
+    await ctrl.sendText('two');
+    socket.emitServerJson({ type: 'turn.done', ...identity, assistant_message_id: null,
+      text: '', reasoning: '', tool_calls: [], interrupted: true, ttfa_ms: 123, tts_rtf: null,
+      telemetry: { cancel_origin: 'user_interrupt' } });
+    expect(ctrl.snapshot.telemetry?.server).toBeUndefined();
+    expect(ctrl.snapshot.telemetry?.firstPcmScheduledMs).toBeUndefined();
+    await ctrl.end();
+  });
 
   async function recoveryButton(ctrl: CallSessionController, text: string) {
     const { TandemCallStage } = await import('../src/chat/call-stage');

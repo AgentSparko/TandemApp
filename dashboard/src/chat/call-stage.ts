@@ -348,6 +348,8 @@ export class TandemCallStage extends LightElement {
     };
     const more = html`<button type="button" class="cs-ctl cs-more" aria-haspopup="dialog" aria-expanded=${this.moreOpen}
       aria-label="More call controls" @click=${() => (this.moreOpen = true)}><span aria-hidden="true">⋯</span><span>More</span></button>`;
+    const turn = s.telemetry;
+    const server = turn?.server;
     const telemetry = html`<div class="cs-telemetry num" aria-label="Live telemetry">
       <span class="cs-tel-item" title="Call duration">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
       ${s.ttfaMs != null ? html`<span class="cs-tel-item" title="Time to first audio">TTFA <strong>${s.ttfaMs} ms</strong></span>` : nothing}
@@ -573,6 +575,16 @@ export class TandemCallStage extends LightElement {
           }}>${I.drawer()} ${this.drawerOpen ? 'Close transcript' : 'Transcript'}</button>
           <details><summary>Diagnostics</summary>${telemetry}
             <div>${s.node} · Audio ${s.audioState} · ${s.framesSent} frames</div>
+            ${turn ? html`<div class="num">Audible TTFA ${turn.audibleTtfaMs ?? '—'} ms · Underruns ${turn.outputUnderruns}</div>` : nothing}
+            ${server ? html`<div class="num">
+              First text ${server.first_content_token_ms ?? '—'} ms · First clause ${server.first_clause_ready_ms ?? '—'} ms
+              · Synthesis ${server.first_tts_synth_ms ?? '—'} ms · PCM sent ${server.first_pcm_sent_ms ?? '—'} ms
+              · Total ${server.turn_total_ms ?? '—'} ms<br>
+              Tokens · Prompt ${server.prompt_tokens ?? '—'} · Cached ${server.cached_tokens ?? '—'}
+              · Reasoning ${server.reasoning_tokens ?? '—'} · Output ${server.completion_tokens ?? '—'}<br>
+              Tools ${server.tool_schema_count} · Images ${server.current_images} current, ${server.prior_images} prior
+              ${server.cancel_origin ? html`<br>Cancelled · ${server.cancel_origin.replaceAll('_', ' ')}` : nothing}
+            </div>` : nothing}
           </details>
         </div>
       </dialog>` : nothing}

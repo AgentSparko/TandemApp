@@ -2826,6 +2826,7 @@ def test_end_before_worker_finalization_reconciles_interrupted(tmp_path):
         assert json.loads(stored["stats"])["turns_interrupted"] == 1
         stats = svc.calls.get(cid, session.id)["stats"]
         assert stats["turns_interrupted"] == 1 and stats["turns_completed"] == stats["turns_failed"] == 0
+        assert stats["latest_telemetry"]["cancel_origin"] == "client_close"
     finally:
         release.set()
         svc.close()
@@ -2838,6 +2839,133 @@ def _call_stream(chunks):
         yield "data", {"choices": [{"delta": {}, "finish_reason": "stop"}]}
         yield "done", None
     return SimpleNamespace(events=events, close=lambda: None)
+
+
+def test_call_turn_telemetry_on_wire_and_in_stats(tmp_path, monkeypatch):
+    svc, cid, _ = _in_process_call(tmp_path)
+    events, requests, spoken = [], [], []
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("chatd.calls.time", clock)
+    schema = {"type": "function", "function": {"name": "lookup", "description": "°C"}}
+    tool = SimpleNamespace(name="lookup", description="", risk="read", source={}, openai=lambda: schema)
+    svc.tools_for = lambda *a: [tool]
+    answer = "A short answer."
+
+    def stream(body, *args, **kwargs):
+        requests.append(json.loads(body))
+
+        def chunks():
+            clock.now += 0.125
+            yield "data", {"choices": [{"delta": {"reasoning_content": "check"}}], "usage": None}
+            clock.now += 0.25
+            yield "data", {"choices": [{"delta": {"content": answer}}]}
+            finish = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+            if len(requests) == 1:
+                yield "data", {**finish, "usage": {"cached_tokens": 0, "reasoning_tokens": 3}}
+            else:
+                yield "data", finish
+                yield "data", {"choices": [], "usage": {
+                    "prompt_tokens": 123, "completion_tokens": 10, "cached_tokens": 1,
+                    "prompt_tokens_details": {"cached_tokens": 75},
+                    "completion_tokens_details": {"reasoning_tokens": 0}, "queue_ms": 8,
+                }, "timings": {"prompt_ms": 73.5, "note": "omitted"}}
+            yield "done", None
+
+        return SimpleNamespace(events=chunks, close=lambda: None)
+
+    def speech(body, **kwargs):
+        spoken.append(body["input"])
+        clock.now += 0.5
+        return SimpleNamespace(content_type="audio/wav", close=lambda: None,
+                               iter_chunks=lambda _: iter([_make_streaming_wav(b"\x00\x00" * 480)]))
+
+    def send_pcm(*args):
+        clock.now += 0.125
+        return True
+
+    svc.engine.stream, svc.engine.speech = stream, speech
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": True})["call_id"]]
+        session._send_json = events.append
+        session.ws = SimpleNamespace(send_tts_audio=send_pcm, closed=False, close=lambda **kw: None)
+        check = session._check_model
+
+        def admission(*args):
+            clock.now += 0.25
+            return check(*args)
+
+        session._check_model = admission
+        for seq in (1, 2):
+            session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
+            session._handle_binary(encode_mic_audio(seq, b"\x00\x01" * 128))
+            session._commit_input({"commit_id": str(seq)})
+            session._turn_thread.join(timeout=3)
+            assert not session._turn_thread.is_alive()
+        first, done = [e for e in events if e["type"] == "turn.done"]
+        assert first["telemetry"]["cached_tokens"] == 0 and first["telemetry"]["reasoning_tokens"] == 3
+        assert first["telemetry"]["prior_images"] == 0 and first["telemetry"]["prompt_tokens"] is None
+        assert done["status"] == "completed" and done["ttfa_ms"] == 875 and done["ttft_ms"] == 375
+        t = done["telemetry"]
+        assert [t[k] for k in ("tools_resolved_ms", "engine_request_started_ms",
+                               "first_reasoning_token_ms", "first_content_token_ms",
+                               "first_clause_ready_ms", "tts_enqueued_ms", "first_pcm_received_ms",
+                               "first_pcm_sent_ms", "turn_total_ms")] == [
+                                   250, 250, 375, 625, 625, 625, 1125, 1250, 1250]
+        assert t["first_tts_synth_ms"] == 500 and t["cancel_origin"] is None
+        assert requests[-1]["stream_options"] == {"include_usage": True}
+        assert requests[-1]["tools"] == [schema] and t["tool_schema_count"] == 1
+        assert t["tool_schema_bytes"] == len(json.dumps([schema], ensure_ascii=False, separators=(",", ":")).encode())
+        assert (t["current_images"], t["prior_images"], t["audio_bytes"]) == (1, 1, 256)
+        assert spoken == [answer, answer] and t["clauses_synthesized"] == 1
+        assert (t["first_clause_words"], t["first_clause_chars"]) == (3, len(answer))
+        assert (t["prompt_tokens"], t["cached_tokens"], t["completion_tokens"], t["reasoning_tokens"]) == (123, 75, 10, 0)
+        assert t["timings"] == {"queue_ms": 8, "prompt_ms": 73.5}
+        view = session.view()
+        assert view["stats"]["latest_telemetry"] == view["turns"][-1]["stats"]["telemetry"] == t
+        assert view["stats"]["telemetry_summary"]["first_pcm_sent_ms"] == {"n": 2, "avg": 1250}
+        session.end()
+        stored = svc.store.one("SELECT stats FROM call_sessions WHERE id=?", (session.id,))
+        assert json.loads(stored["stats"])["latest_telemetry"] == t
+    finally:
+        svc.close()
+
+
+def test_call_telemetry_sums_requests_once_and_keeps_unreached_stages_null(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    events = []
+    tool = {"index": 0, "id": "missing", "function": {"name": "unavailable", "arguments": "{}"}}
+    steps = iter([
+        [{"choices": [{"delta": {"content": "<think>checking</think>", "tool_calls": [tool]},
+                       "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 25}},
+         {"choices": [], "usage": {"prompt_tokens": 25, "cached_tokens": 10}}],
+        [{"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}],
+          "usage": {"prompt_tokens": 50, "cached_tokens": 20, "timings": {"decode_ms": 3}}}],
+    ])
+
+    def stream(*args, **kwargs):
+        data = next(steps)
+        return SimpleNamespace(events=lambda: (("data", chunk) for chunk in data), close=lambda: None)
+
+    svc.engine.stream = stream
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False, "speak_tool_cues": False})["call_id"]]
+        session._send_json = events.append
+        # A queued synthesis that never acquires the worker slot.
+        session._ensure_tts_worker = lambda: None
+        session.TTS_WAIT_TIMEOUT_S = 0
+        session._commit_input({"text": "test"})
+        session._turn_thread.join(timeout=3)
+        done, = [e for e in events if e["type"] == "turn.done"]
+        t = done["telemetry"]
+        assert done["status"] == "partial" and t["cancel_origin"] == "timeout"
+        assert (t["prompt_tokens"], t["cached_tokens"]) == (75, 30)
+        assert t["step_timings"] == {"2": {"decode_ms": 3}}
+        assert t["first_reasoning_token_ms"] <= t["first_content_token_ms"] <= t["tts_enqueued_ms"]
+        assert t["first_pcm_received_ms"] is t["first_pcm_sent_ms"] is t["first_tts_synth_ms"] is None
+        assert t["tool_schema_bytes"] == t["tool_schema_count"] == t["clauses_synthesized"] == 0
+    finally:
+        svc.close()
 
 
 def test_commit_busy_preserves_voice_turn_and_rejects_only_duplicate(tmp_path):
@@ -2931,6 +3059,14 @@ def test_explicit_interrupt_text_and_cancel_stop_active_turns(tmp_path):
         assert [e["has_audio"] for e in starts] == [False, True, False]
         assert not any(e["type"] == "turn.error" for e in events)
         assert session.view()["stats"]["turns_interrupted"] == 3
+        by_commit = {e.get("commit_id"): e["telemetry"] for e in events if e["type"] == "turn.done"}
+        assert {k: t["cancel_origin"] for k, t in by_commit.items()} == {
+            None: "barge_in", "voice": "new_turn", "text": "user_interrupt"}
+        assert session.view()["stats"]["latest_telemetry"] == by_commit["text"]
+        for t in by_commit.values():
+            assert t["engine_request_started_ms"] is not None
+            assert t["first_content_token_ms"] is t["first_pcm_sent_ms"] is t["first_tts_synth_ms"] is None
+            assert t["clauses_synthesized"] == 0
     finally:
         release.set()
         svc.close()
