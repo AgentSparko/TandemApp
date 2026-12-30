@@ -8,7 +8,8 @@
 import { html, nothing, svg, type SVGTemplateResult } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import type { FleetDeployment, FleetTopology } from '../../api/fleet';
-import { hwShort, topoLayout, type TBox, type TEdge, type THull, type TLayout } from '../../lib/topology';
+import { isStandbyNode } from '../../lib/sparks';
+import { topoLayout, topoNodeHwLine, type TBox, type TEdge, type THull, type TLayout } from '../../lib/topology';
 import { LightElement } from '../../ui/base';
 import { nodeColour, isHollow, STATUS_GLYPH, statusWords } from '../../ui/node-chip';
 
@@ -104,7 +105,8 @@ export class QseTopology extends LightElement {
     const n = b.node!;
     const x0 = b.x - b.w / 2;
     const y0 = b.y - b.h / 2;
-    const st = n.status;
+    const standby = isStandbyNode(n);
+    const st = standby ? 'standby' : n.status;
     const sel = this.selected === `node:${n.id}`;
     const deps = this.deployments.filter((d) => d.members.includes(n.id));
     const what = deps.length
@@ -114,12 +116,19 @@ export class QseTopology extends LightElement {
       const v = this.v(k, n.id);
       return v == null ? null : `${Math.round(v)} ${u}`;
     };
-    const figs = st === 'off' ? n.status_text : [f('tps', 'tok/s'), f('temp', '°C'), f('power', 'W')].filter(Boolean).join(' · ') || 'no figures yet';
+    const figs = standby
+      ? n.wol_mac
+        ? 'standby · WoL ready'
+        : 'standby (on-demand)'
+      : st === 'off'
+        ? n.status_text
+        : [f('tps', 'tok/s'), f('temp', '°C'), f('power', 'W')].filter(Boolean).join(' · ') || 'no figures yet';
+    const hwLine = topoNodeHwLine(n);
     const c = nodeColour(n.colour);
-    const label = `${n.alias}, ${statusWords(n)}. ${what}. ${figs}${b.controller ? '. Runs the controller' : ''}`;
+    const label = `${n.alias}, ${statusWords(n)}. ${hwLine}. ${what}. ${figs}${b.controller ? '. Runs the controller' : ''}`;
     const maxCh = Math.floor((b.w - 24) / 6.4);
     const cut = (s: string) => (s.length > maxCh ? `${s.slice(0, maxCh - 1)}…` : s);
-    return svg`<g class="node-g is-${st} ${sel ? 'is-sel' : ''}" data-node=${n.id} tabindex="0" role="button" aria-label=${label} @click=${() => this.pick({ kind: 'node', id: n.id })} @keydown=${(e: KeyboardEvent) => this.key(e, { kind: 'node', id: n.id })}>
+    return svg`<g class="node-g is-${st} ${sel ? 'is-sel' : ''}" data-node=${n.id} data-status=${st} tabindex="0" role="button" aria-label=${label} @click=${() => this.pick({ kind: 'node', id: n.id })} @keydown=${(e: KeyboardEvent) => this.key(e, { kind: 'node', id: n.id })}>
       <title>${label}</title>
       ${b.controller ? svg`<text class="t-lbl" x=${x0 + 2} y=${y0 - 7}>CONTROLLER · API</text>` : nothing}
       <rect class="node-box" x=${x0} y=${y0} width=${b.w} height=${b.h} rx="9" style=${`--nc:${c}`} />
@@ -127,7 +136,7 @@ export class QseTopology extends LightElement {
       <rect x=${x0 + 12} y=${y0 + 14} width="11" height="11" rx="2.5" fill=${isHollow(n.colour) ? 'none' : c} stroke=${c} stroke-width=${isHollow(n.colour) ? 2 : 0} />
       <text class="t-name" x=${x0 + 30} y=${y0 + 24}>${n.alias}</text>
       <text class="t-sub t-st is-${st}" x=${x0 + b.w - 12} y=${y0 + 24} text-anchor="end">${STATUS_GLYPH[st]} ${st === 'draining' && n.drain?.state === 'drained' ? 'drained' : st}</text>
-      <text class="t-sub" x=${x0 + 12} y=${y0 + 42}>${cut(`${hwShort(n)} · ${n.transport === 'tunnel' ? 'rented · tunnel' : 'LAN'}`)}</text>
+      <text class="t-sub" x=${x0 + 12} y=${y0 + 42}>${cut(hwLine)}</text>
       <text class="t-sub t-serves" x=${x0 + 12} y=${y0 + 60}>${cut(what)}</text>
       <text class="t-sub t-figs" x=${x0 + 12} y=${y0 + 78}>${cut(figs)}</text>
     </g>`;
@@ -186,7 +195,7 @@ export function legend() {
   return html`<div class="topo-legend small">
     <span>${ln('lg-lan')}LAN (mTLS)</span><span>${ln('lg-wan')}internet / SSH tunnel</span><span>${ln('lg-fab')}fabric</span><span>${ln('lg-flow')}traffic now</span>
     <span><svg viewBox="0 0 26 10" aria-hidden="true"><rect x="1" y="1" width="24" height="8" rx="3" class="lg-hull" /></svg>Split</span><span>${ln('lg-rep')}Replicas</span>
-    <span>● up · ◐ draining · ○ off · ⚠ alert</span>
+    <span>● up · ◐ draining · ◌ standby · ○ off · ⚠ alert</span>
   </div>`;
 }
 

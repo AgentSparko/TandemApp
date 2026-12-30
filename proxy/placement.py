@@ -265,7 +265,8 @@ class Planner:
             raise PlanError(400, "bad_request", "inspect_capabilities must be boolean")
         required = body.get("requires", [])
         if not isinstance(required, list) or any(k not in capabilities.FEATURES for k in required):
-            raise PlanError(400, "bad_request", "requires must list vision, speculation or graphs")
+            raise PlanError(400, "bad_request",
+                            f"requires must list {', '.join(capabilities.FEATURES)}")
         expected = body.get("generations", {})
         if not isinstance(expected, dict) or any(not isinstance(v, str) for v in expected.values()):
             raise PlanError(400, "bad_request", "generations must map nodes to load generations")

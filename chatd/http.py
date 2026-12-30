@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from chatd import __version__
+from chatd.call_wire import PROTOCOL_VERSION
 from chatd.events import HEARTBEAT, HEARTBEAT_S, control, frame
 from chatd.mcp import McpError
 from chatd.service import ApiError, Service, device_label
@@ -65,6 +66,12 @@ ROUTES = [
     # workers (VIS-E15)
     ("GET", rf"/conversations/{_ID}/tasks", "tasks"),
     ("GET", rf"/conversations/{_ID}/tasks/{_ID}", "task"),
+    # live video + voice calls (protocol v2)
+    ("POST", rf"/conversations/{_ID}/calls", "start_call"),
+    ("GET", rf"/conversations/{_ID}/calls/{_ID}", "get_call"),
+    ("DELETE", rf"/conversations/{_ID}/calls/{_ID}", "end_call"),
+    ("POST", rf"/conversations/{_ID}/calls/{_ID}/cancel", "cancel_call"),
+    ("GET", rf"/conversations/{_ID}/calls/{_ID}/ws", "call_ws"),
     ("GET", r"/events", "global_events"),
     ("POST", r"/attachments", "upload"),
     ("GET", rf"/attachments/{_ID}", "attachment"),
@@ -210,8 +217,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return False
 
-    def _json(self, code: int, obj) -> None:
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode())
+    def _json(self, code: int, obj, headers: tuple = ()) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), headers=headers)
 
     def _empty(self, code: int = 204) -> None:
         try:
@@ -273,6 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             # SRV-707: the run slots (how many, from the engine or QSE_CHAT_MAX_RUNS, how many
             # held); SRV-835: the sandboxes' backend and last known state, for the health page
             out = {"status": "ok", "service": "chatd", "version": __version__,
+                   "protocol_version": PROTOCOL_VERSION,
                    "runs": self.svc.slots.report()}
             # (its words only with the forward key: the route is open)
             try:
@@ -282,7 +290,8 @@ class Handler(BaseHTTPRequestHandler):
                 out["sandbox"] = sb
             except Exception:                                        # noqa: BLE001
                 out["sandbox"] = None
-            return self._json(200, out)
+            return self._json(200, out,
+                              headers=(("X-Tandem-Chatd-Protocol", str(PROTOCOL_VERSION)),))
         if not self._authorized():
             self.close_connection = True
             return self._json(403, {"error": {"type": "forbidden",
@@ -332,7 +341,8 @@ class Handler(BaseHTTPRequestHandler):
     def r_capabilities(self):
         pw = (self.headers.get("X-Tandem-Password-Set") or "0") == "1"
         signed = (self.headers.get("X-Tandem-Signed-In") or "1") == "1"
-        self._json(200, self.svc.capabilities(password_set=pw, signed_in=signed))
+        self._json(200, self.svc.capabilities(password_set=pw, signed_in=signed),
+                   headers=(("X-Tandem-Chatd-Protocol", str(PROTOCOL_VERSION)),))
 
     def r_session(self):
         pw = (self.headers.get("X-Tandem-Password-Set") or "0") == "1"
@@ -431,6 +441,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_task(self, cid, task_id):
         self._json(200, self.svc.get_task(cid, task_id))
+
+    def r_start_call(self, cid):
+        self._json(201, self.svc.calls.start(cid, self._body()))
+
+    def r_get_call(self, cid, call_id):
+        self._json(200, self.svc.calls.get(cid, call_id))
+
+    def r_end_call(self, cid, call_id):
+        self._json(200, self.svc.calls.end(cid, call_id))
+
+    def r_cancel_call(self, cid, call_id):
+        self._json(200, self.svc.calls.cancel(cid, call_id))
+
+    def r_call_ws(self, cid, call_id):
+        self.svc.calls.ws(self, cid, call_id)
 
     def r_upload(self):
         n = self._content_length(MAX_UPLOAD, "an attachment may be at most 50 MB")

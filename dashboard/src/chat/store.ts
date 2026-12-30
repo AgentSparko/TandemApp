@@ -35,7 +35,22 @@ export function applyEvent(c: Conversation, ev: ChatEvent): Conversation {
       return { ...c, messages, run: null, status: 'error', now: null };
     }
     case 'message.created':
-      return { ...c, messages: c.messages.some((m) => m.id === ev.message.id) ? c.messages : [...c.messages, ev.message], updated_at: ev.message.created_at, preview: ev.message.role === 'user' ? firstLine(ev.message) : c.preview, head_id: ev.message.id };
+    case 'message.updated': {
+      const existed = c.messages.some((m) => m.id === ev.message.id);
+      const messages = upsertMessage(c.messages, ev.message);
+      const keepHead = existed && c.head_id && c.head_id !== ev.message.id && c.messages[c.messages.length - 1]?.id !== ev.message.id;
+      return {
+        ...c,
+        messages,
+        updated_at: ev.message.created_at,
+        preview: ev.message.role === 'user' ? firstLine(ev.message) : c.preview,
+        head_id: keepHead ? c.head_id : ev.message.id,
+        turns:
+          ev.message.role === 'assistant' && ev.message.status !== 'streaming'
+            ? messages.filter((m) => m.role === 'assistant').length
+            : c.turns,
+      };
+    }
     case 'part.added':
     case 'part.delta':
     case 'part.done':
@@ -146,7 +161,7 @@ function applyMessageEvent(ms: Message[], ev: ChatEvent): Message[] {
 /** the task a worker's event belongs to: its `task_id` (parts, messages), else the task whose
  *  transcript holds its message (the tool events, a worker run's end); null for the main thread */
 function workerTask(c: Conversation, ev: ChatEvent): string | null {
-  if ((ev.type === 'part.added' || ev.type === 'part.delta' || ev.type === 'part.done' || ev.type === 'message.created') && ev.task_id) return ev.task_id;
+  if ((ev.type === 'part.added' || ev.type === 'part.delta' || ev.type === 'part.done' || ev.type === 'message.created' || ev.type === 'message.updated') && ev.task_id) return ev.task_id;
   if (!c.tasks?.length) return null;
   const mid = 'message_id' in ev && !ev.type.startsWith('task.') ? ev.message_id : null;
   if (!mid || c.messages.some((m) => m.id === mid)) return null;
@@ -161,7 +176,8 @@ function applyWorkerEvent(c: Conversation, tid: string, ev: ChatEvent): Conversa
   let ms = task.messages;
   switch (ev.type) {
     case 'message.created':
-      if (!ms.some((m) => m.id === ev.message.id)) ms = [...ms, ev.message];
+    case 'message.updated':
+      ms = upsertMessage(ms, ev.message);
       break;
     case 'part.added':
       // a worker's answer can start with its first part: the card needs no message.created
@@ -251,6 +267,34 @@ export function adopt(snap: Conversation, recent: StampedEvent[]): { conv: Conve
     floor = id;
   }
   return { conv: { ...conv, seq: String(floor) }, floor };
+}
+
+function mergeMessage(existing: Message, incoming: Message): Message {
+  // Keep already-streamed parts if an identical/stale empty streaming duplicate arrives on replay
+  const keepExistingParts =
+    incoming.status === 'streaming' &&
+    incoming.parts.length === 0 &&
+    existing.parts.length > 0;
+  // Never regress a finalized message back to 'streaming' on a duplicate replay
+  const status =
+    incoming.status === 'streaming' && existing.status !== 'streaming'
+      ? existing.status
+      : incoming.status;
+  return {
+    ...existing,
+    ...incoming,
+    status,
+    parts: keepExistingParts ? existing.parts : incoming.parts,
+    stats: incoming.stats !== undefined ? incoming.stats : existing.stats,
+  };
+}
+
+function upsertMessage(ms: Message[], incoming: Message): Message[] {
+  const i = ms.findIndex((m) => m.id === incoming.id);
+  if (i < 0) return [...ms, incoming];
+  const out = ms.slice();
+  out[i] = mergeMessage(ms[i], incoming);
+  return out;
 }
 
 function mapMessage(ms: Message[], id: string, f: (m: Message) => Message): Message[] {

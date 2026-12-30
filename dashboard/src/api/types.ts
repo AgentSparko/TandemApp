@@ -457,7 +457,56 @@ export interface HostGpu {
   temperature_c: number | null;
   sm_clock_mhz: number | null;
   mem_clock_mhz: number | null;
-  source: 'nvml' | 'nvidia-smi' | 'dcgm';
+  source: 'nvml' | 'nvidia-smi' | 'dcgm' | 'drm-sysfs' | 'iokit' | 'hal';
+  vendor?: string | null;
+  vendor_id?: string | null;
+  device_id?: string | null;
+  pci_bus_id?: string | null;
+  driver?: string | null;
+  memory_source?: string | null;
+  memory_pool?: string | null;
+}
+
+export interface ModelCapabilities {
+  vision?: boolean;
+  audio_in?: boolean;
+  audio_out?: boolean;
+  tts?: boolean;
+  thinking?: boolean;
+  tools?: boolean;
+  structured?: boolean;
+  effort_levels?: string[];
+  effort_default?: string | null;
+  effort_off?: string | null;
+  [k: string]: unknown;
+}
+
+export interface ApiModelCard {
+  id: string;
+  object?: string;
+  created?: number;
+  owned_by?: string;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  capabilities?: ModelCapabilities;
+  tandem?: {
+    deployment?: string;
+    type?: string;
+    name?: string;
+    model?: string;
+    pack?: string;
+    context_length?: number | null;
+    nodes?: string[];
+    cloud?: boolean;
+    capabilities?: ModelCapabilities;
+    [k: string]: unknown;
+  };
+  [k: string]: unknown;
+}
+
+export interface ApiModelsList {
+  object?: string;
+  data: ApiModelCard[];
 }
 
 export interface HostInfo {
@@ -478,7 +527,7 @@ export interface HostInfo {
   } | null;
   cpu: { count: number | null; utilization: number | null; load: (number | null)[]; temperature_c: number | null } | null;
   gpus: HostGpu[];
-  gpu_source: 'nvml' | 'nvidia-smi' | 'dcgm' | null;
+  gpu_source: 'nvml' | 'nvidia-smi' | 'dcgm' | 'drm-sysfs' | 'iokit' | 'hal' | 'mixed' | null;
   disks: { name: string; nvme: boolean; read_bps: number | null; write_bps: number | null; busy: number | null }[];
   fs: { path: string; total_bytes: number; free_bytes: number }[];
   net: { name: string; rx_bps: number | null; tx_bps: number | null }[];

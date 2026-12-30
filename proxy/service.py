@@ -60,7 +60,27 @@ from proxy import route as route_mod
 from proxy.measure import RelayRecord
 from tandemapp import ledger as ledger_mod
 
-PROXY_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses")
+PROXY_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses",
+               "/v1/audio/speech")
+
+_SPEECH_DEFAULT_MODELS = frozenset({"", "default", "tts-1", "tts-1-hd"})
+
+
+def has_input_audio(body) -> bool:
+    """True when a chat completions request body carries any `input_audio` message part."""
+    if not isinstance(body, dict):
+        return False
+    for msg in body.get("messages") or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and (part.get("type") == "input_audio"
+                                           or "input_audio" in part):
+                return True
+    return False
 
 MS_BUCKETS = (0.25, 0.5, 1, 2, 3, 5, 10, 20, 50, 100, 250, 1000)
 TTFT_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 60, 120)
@@ -479,26 +499,151 @@ class Service:
             return card
         return card if any(c.get("id") == name for c in self.visible_models(created)) else None
 
-    def resolve(self, body: dict, headers=None, check_token: bool = True):
+    def resolve(self, body: dict, headers=None, check_token: bool = True,
+                path: str | None = None):
         """The route of a request at the standalone proxy: a fleet deployment's (its members),
         else the table's. route.NotFound, or proxy.deployments.Refused for a deployment that
         serves nothing now, and (SRV-867) for a model the request's token may not use; a hook's
         own choice of model later (`check_token` False) is not the client's."""
+        model = body.get("model") or ""
+        if path == "/v1/audio/speech":
+            return self._resolve_speech(body, model, headers=headers, check_token=check_token)
         if check_token:
             self.check_model(body.get("model"))
-        model = body.get("model") or ""
+        r = None
         if self.place is not None:
             r = self.place(model, body, headers)
-            if r is not None:
-                return self.restrict(r) if check_token else r
-        r = self.table.resolve(model)
-        return self.restrict(r) if check_token else r
+        if r is None:
+            r = self.table.resolve(model)
+        r = self.restrict(r) if check_token else r
+        # Modality-aware fallback: only when the request actually carries input_audio parts AND
+        # the selected backend's model explicitly lacks audio_in while another enabled backend
+        # serves a matching or omni audio_in model. Explicit text/image calls are never altered.
+        if has_input_audio(body) and self.table.supports_audio_in(r.backend, r.model) is False:
+            cands = [(b, m) for b, m in self.table.audio_in_candidates(preferred_model=model or r.model)
+                     if b != r.backend]
+            if cands:
+                alt = route_mod.Route(cands[0][0], cands[0][1], r.public, cands[1:])
+                if check_token:
+                    try:
+                        alt = self.restrict(alt)
+                    except Exception:                              # noqa: BLE001
+                        alt = None
+                if alt is not None:
+                    return alt
+        return r
+
+    def _resolve_speech(self, body: dict, model: str, *, headers=None, check_token: bool = True):
+        """Resolve `/v1/audio/speech` strictly to a speech/TTS-capable destination.
+
+        Placeholder models (`""`, `"default"`, `"tts-1"`, `"tts-1-hd"`) NEVER fall back to a
+        generic/text-only `default_backend` or text-only/catch-all routing rule: they resolve
+        exclusively among TTS/speech-capable destinations unless a speech-capable backend or
+        specific rule explicitly serves that model. Explicit models that resolve to a known
+        text-only backend are rejected with 404.
+        """
+        norm = model.strip().lower() if isinstance(model, str) else ""
+        is_placeholder = norm in _SPEECH_DEFAULT_MODELS
+
+        def _check_speech_route(r):
+            if self.table.route_speech_support(r.backend, r.model) is False:
+                raise route_mod.NotFound(
+                    model or r.public,
+                    f"The model '{model or r.public}' on backend '{r.backend}' does not support "
+                    f"speech/TTS",
+                )
+            r.fallbacks = [(b, m) for b, m in r.fallbacks
+                           if self.table.route_speech_support(b, m) is not False]
+            return self.restrict(r) if check_token else r
+
+        if not is_placeholder:
+            if check_token:
+                self.check_model(model)
+            r = None
+            try:
+                r = self.table.resolve(model, default=False, speech=True)
+                if self.place is not None:
+                    pr = self.place(model, body, headers)
+                    if pr is not None:
+                        r = pr
+            except route_mod.NotFound:
+                # Only fall back to default_backend if it is explicitly TTS-capable, or unknown
+                # when no TTS-capable backend exists at all. Never route speech to a known
+                # text-only default_backend.
+                dflt = getattr(self.cfg, "default_backend", None)
+                s = self.table.snapshot()
+                dflt_sup = self.table.backend_speech_support(dflt) if dflt else False
+                if dflt and dflt in s["backends"] and (
+                    dflt_sup is True
+                    or (dflt_sup is None and not self.table.tts_candidates())
+                ):
+                    r = self.table._route(s, dflt, None, model)
+                else:
+                    raise
+            return _check_speech_route(r)
+
+        # Placeholder model ("", "default", "tts-1", "tts-1-hd"):
+        # 1. If explicitly served by a speech-capable model or specific routing rule (skipping
+        #    text-only and unproven catch-all wildcard rules, without falling back to
+        #    default_backend), honour it directly.
+        if model:
+            try:
+                r = self.table.resolve(model, default=False, speech=True, speech_placeholder=True)
+                if self.table.route_speech_support(r.backend, r.model) is not False:
+                    if check_token:
+                        self.check_model(model)
+                    if self.place is not None:
+                        pr = self.place(model, body, headers)
+                        if pr is not None and self.table.route_speech_support(pr.backend, pr.model) is not False:
+                            r = pr
+                    if r.rule is not None and self.table._row(self.table.snapshot(), r.backend, r.model) is None:
+                        b_tts = [mid for bid, mid in self.table.tts_candidates() if bid == r.backend]
+                        if len(b_tts) == 1:
+                            r.model = b_tts[0]
+                    return _check_speech_route(r)
+            except route_mod.NotFound:
+                pass
+
+        # 2. Otherwise resolve strictly among TTS/speech-capable backends (never a text-only
+        #    default_backend).
+        tts = self.table.tts_candidates()
+        if len(tts) > 1:
+            dflt = getattr(self.cfg, "default_backend", None)
+            dflt_tts = [c for c in tts if c[0] == dflt]
+            if len(dflt_tts) == 1:
+                tts = dflt_tts
+        if len(tts) == 1:
+            bid, mid = tts[0]
+            pub = model or mid
+            r = route_mod.Route(bid, mid, pub)
+            return self.restrict(r) if check_token else r
+        if len(tts) > 1:
+            names = ", ".join(f"{b}/{m}" for b, m in tts)
+            raise route_mod.NotFound(
+                model,
+                f"multiple TTS-capable backends are configured; ask for one of {names}",
+            )
+        if not model:
+            raise route_mod.NotFound("", "the request names no model and no single TTS-capable "
+                                         "backend is configured")
+        raise route_mod.NotFound(model, f"The model '{model}' does not exist or no TTS backend "
+                                        f"serves it")
 
     def route(self, path: str, body: dict):
         """The route of a request, or None when no backend's model is asked for. NotFound for a
         model the table knows is ambiguous."""
         if path not in PROXY_PATHS or not isinstance(body, dict):
             return None
+        if path == "/v1/audio/speech":
+            model = body.get("model")
+            if model is not None and not isinstance(model, str):
+                return None
+            try:
+                return self._resolve_speech(body, model or "", check_token=False)
+            except route_mod.NotFound as exc:
+                if "served by" in exc.message or "multiple TTS" in exc.message:
+                    raise
+                return None
         model = body.get("model")
         if not isinstance(model, str) or not model:
             return None
@@ -561,7 +706,7 @@ class Service:
                                                                rec)
                 except Exception as exc:                           # noqa: BLE001
                     self.log(f"[hooks] the request's stages failed: {type(exc).__name__}: {exc}")
-        if deny is None and self.harness is not None:
+        if deny is None and self.harness is not None and path != "/v1/audio/speech":
             try:
                 rec.hx = self.harness.begin(handler, path, body, route, rec)
             except Exception as exc:                               # noqa: BLE001
@@ -677,7 +822,8 @@ class Service:
             return body, raw, route, deny
         if body.get("model") != asked:
             try:
-                route = self.resolve(body, getattr(handler, "headers", None), check_token=False)
+                route = self.resolve(body, getattr(handler, "headers", None), check_token=False,
+                                     path=path)
             except route_mod.NotFound as exc:
                 return body, raw, route, {"hook": None, "status": 404,
                                           "code": "model_not_found", "message": exc.message}
@@ -788,6 +934,8 @@ class Service:
                 handler.end_headers()
                 handler.wfile.write(data)
                 handler._px_written = True
+            elif rec.stream and getattr(rec, "endpoint", None) == "audio_speech":
+                handler.close_connection = True
             elif rec.stream and getattr(rec, "native", False):
                 # SRV-881: a Messages stream that passes through ends with an `error` event
                 handler.wfile.write(("event: error\ndata: " + json.dumps(

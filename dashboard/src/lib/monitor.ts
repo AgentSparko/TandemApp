@@ -23,9 +23,9 @@ export function nowByNode(m: Pick<MetricSeries, 'series'>): Record<string, numbe
   return Object.fromEntries(m.series.map((s) => [s.node, lastValue(s.values)]));
 }
 
-/** The values now of the Sparks that answer: an off Spark's last sample is history, not now. */
-export function liveValues(values: Record<string, number | null>, nodes: Pick<FleetNode, 'id' | 'status'>[]): Record<string, number | null> {
-  const off = new Set(nodes.filter((n) => n.status === 'off').map((n) => n.id));
+/** The values now of the Sparks that answer: an off or standby node's last sample is history, not now. */
+export function liveValues(values: Record<string, number | null>, nodes: Pick<FleetNode, 'id' | 'status' | 'expected_offline'>[]): Record<string, number | null> {
+  const off = new Set(nodes.filter((n) => n.status === 'off' || n.status === 'standby' || n.expected_offline === true).map((n) => n.id));
   return Object.fromEntries(Object.entries(values).map(([id, v]) => [id, off.has(id) ? null : v]));
 }
 
@@ -170,6 +170,7 @@ export function exposes(metric: MetricKey, s: NodeSample | null | undefined): bo
  *  (no RTT to time), no ConnectX port, or no sample in the range yet. Without a sample to ask, a
  *  metric the node gave nothing of while its other figures came (`others`) is one it does not give. */
 export function absentWhy(metric: MetricKey, n: FleetNode, s: NodeSample | null | undefined, hostNode: string | null, others = false): string {
+  if (n.status === 'standby' || n.expected_offline) return 'standby (on-demand host offline)';
   if (metric === 'rtt' && hostNode === n.id) return 'the controller runs on this Spark: no network between them to time';
   if (metric === 'fabric' && !s?.net?.fabric?.length && n.inventory.cx7 == null) return `no ConnectX port: ${NOT_EXPOSED}`;
   if (metric === 'fabric' && s?.net?.fabric?.length && !s.net.fabric.some((p) => p.state === 'up')) return 'ConnectX ports without a cable';

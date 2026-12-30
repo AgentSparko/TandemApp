@@ -993,6 +993,18 @@ class Deployments:
         recs = self.records()
         members_by_rec = {rec["id"]: self.members(rec, ctx) for rec in recs}
         cov = self._coverage(ctx, recs, members_by_rec)
+        probe_by_id = {p.id: (nid, p) for nid, n in ctx["nodes"].items() for p in n["probes"]}
+        card_map: dict[tuple[str, str], dict] = {}
+        cards_by_bid: dict[str, list[dict]] = {}
+        for bid, (_nid, p) in probe_by_id.items():
+            if p.kind == "tandemllm":
+                # Read already-cached probe cards only so GET /v1/models never blocks on network I/O.
+                cached = getattr(p, "_cards", None)
+                if isinstance(cached, list):
+                    cards_by_bid[bid] = [c for c in cached if isinstance(c, dict)]
+                    for c in cards_by_bid[bid]:
+                        if isinstance(c.get("id"), str):
+                            card_map[(bid, c["id"])] = c
         out, ids = [], set()
         for rec in recs:
             ms = members_by_rec[rec["id"]]
@@ -1002,26 +1014,39 @@ class Deployments:
             o = rec.get("options") or {}
             api = o.get("api_id") or rec["id"]
             ids.add(api)
-            out.append({"id": api, "object": "model", "created": created, "owned_by": "fleet",
-                        "tandem": {"deployment": rec["id"], "type": rec["type"],
-                                   "name": rec["name"], "model": rec["model"],
-                                   "pack": rec["pack"], "context_length": o.get("ctx") or None,
-                                   "nodes": [m["alias"] for m in ms if m["state"] != "leaving"],
-                                   "cloud": False}})
-        probe_by_id = {p.id: (nid, p) for nid, n in ctx["nodes"].items() for p in n["probes"]}
+            tandem_meta = {"deployment": rec["id"], "type": rec["type"],
+                           "name": rec["name"], "model": rec["model"],
+                           "pack": rec["pack"], "context_length": o.get("ctx") or None,
+                           "nodes": [m["alias"] for m in ms if m["state"] != "leaving"],
+                           "cloud": False}
+            entry = {"id": api, "object": "model", "created": created, "owned_by": "fleet",
+                     "tandem": tandem_meta}
+            for m in ms:
+                bid = m.get("backend")
+                if not bid:
+                    continue
+                mcaps, min_mods, mout_mods = self.svc.table.model_capabilities(bid, rec["model"])
+                if mcaps is None and min_mods is None and mout_mods is None:
+                    c0 = next((c for c in cards_by_bid.get(bid) or ()
+                               if c.get("id") == rec["model"] or c.get("model") == rec["model"]),
+                              (cards_by_bid.get(bid) or [None])[0])
+                    if isinstance(c0, dict):
+                        mcaps = c0.get("capabilities")
+                        min_mods = c0.get("input_modalities")
+                        mout_mods = c0.get("output_modalities")
+                if isinstance(mcaps, dict):
+                    tandem_meta["capabilities"] = dict(mcaps)
+                if isinstance(min_mods, list):
+                    entry["input_modalities"] = list(min_mods)
+                if isinstance(mout_mods, list):
+                    entry["output_modalities"] = list(mout_mods)
+                if mcaps or min_mods or mout_mods:
+                    break
+            out.append(entry)
         rows = list(self.svc.table.listing_rows(created))
         row_counts: dict[str, int] = {}
         for bid, _upstream, _m in rows:
             row_counts[bid] = row_counts.get(bid, 0) + 1
-        card_map: dict[tuple[str, str], dict] = {}
-        for bid, (_nid, p) in probe_by_id.items():
-            if p.kind == "tandemllm":
-                # Read already-cached probe cards only so GET /v1/models never blocks on network I/O.
-                cached = getattr(p, "_cards", None)
-                if isinstance(cached, list):
-                    for c in cached:
-                        if isinstance(c, dict) and isinstance(c.get("id"), str):
-                            card_map[(bid, c["id"])] = c
         for bid, upstream, m in rows:
             if bid in fronts:
                 continue

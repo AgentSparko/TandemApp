@@ -45,9 +45,10 @@ CHAT = "/v1/chat/completions"
 COMPLETIONS = "/v1/completions"
 EMBEDDINGS = "/v1/embeddings"
 RESPONSES = "/v1/responses"
+SPEECH = "/v1/audio/speech"
 
 ENDPOINTS = {CHAT: "chat", COMPLETIONS: "completions", EMBEDDINGS: "embeddings",
-             RESPONSES: "responses"}
+             RESPONSES: "responses", SPEECH: "audio_speech"}
 
 # the client headers a local engine reads (our engine's conductor, session identity)
 LOCAL_HEADERS = ("x-tandem", "x-session-id", "x-conversation-id", "x-request-id")
@@ -565,12 +566,22 @@ class Adapter:
         data = obj.get("data") if isinstance(obj, dict) else None
         for m in data or []:
             if isinstance(m, dict) and isinstance(m.get("id"), str):
+                t = m.get("tandem") if isinstance(m.get("tandem"), dict) else {}
                 ctx = None
                 for k in ("context_length", "max_model_len", "context_window"):
                     if isinstance(m.get(k), int):
                         ctx = m[k]
                         break
+                if ctx is None and isinstance(t.get("context_length"), int):
+                    ctx = t["context_length"]
                 mods = m.get("input_modalities")
+                if not isinstance(mods, list) and isinstance(t.get("input_modalities"), list):
+                    mods = t["input_modalities"]
+                out_mods = m.get("output_modalities")
+                if not isinstance(out_mods, list) and isinstance(t.get("output_modalities"), list):
+                    out_mods = t["output_modalities"]
+                caps = t.get("capabilities") if isinstance(t.get("capabilities"), dict) else (
+                    m.get("capabilities") if isinstance(m.get("capabilities"), dict) else None)
                 eff = m.get("effort") if isinstance(m.get("effort"), dict) else {}
                 levels = eff.get("supported_levels")
                 ok_levels = isinstance(levels, list) and levels and \
@@ -580,6 +591,9 @@ class Adapter:
                             "max_output": _int(m.get("max_output_tokens")),
                             "input_modalities": [x for x in mods if isinstance(x, str)]
                             if isinstance(mods, list) else None,
+                            "output_modalities": [x for x in out_mods if isinstance(x, str)]
+                            if isinstance(out_mods, list) else None,
+                            "capabilities": dict(caps) if isinstance(caps, dict) else None,
                             "effort": {"levels": list(levels),
                                        "default": eff.get("default_level")
                                        if eff.get("default_level") in levels else None}

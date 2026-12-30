@@ -171,9 +171,44 @@ CREATE UNIQUE INDEX tasks_n ON tasks(conversation_id, n);
 CREATE INDEX tasks_call ON tasks(conversation_id, call_id)
 """
 
+# v9 (live video + voice calls): call sessions and per-turn telemetry/transcript links
+SCHEMA_V9 = """
+CREATE TABLE call_sessions (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  model TEXT,
+  status TEXT NOT NULL,
+  started INTEGER NOT NULL,
+  ended INTEGER,
+  mode TEXT NOT NULL DEFAULT 'video',
+  voice TEXT,
+  thinking INTEGER NOT NULL DEFAULT 1,
+  tools_enabled INTEGER NOT NULL DEFAULT 1,
+  stats TEXT
+);
+CREATE INDEX call_sessions_conv ON call_sessions(conversation_id, started);
+CREATE TABLE call_turns (
+  id TEXT PRIMARY KEY,
+  call_id TEXT NOT NULL REFERENCES call_sessions(id),
+  conversation_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  user_message_id TEXT,
+  assistant_message_id TEXT,
+  started INTEGER NOT NULL,
+  ended INTEGER,
+  status TEXT NOT NULL,
+  ttfa_ms INTEGER,
+  tts_rtf REAL,
+  tool_calls_count INTEGER NOT NULL DEFAULT 0,
+  interrupted INTEGER NOT NULL DEFAULT 0,
+  stats TEXT
+);
+CREATE INDEX call_turns_call ON call_turns(call_id, started)
+"""
+
 # version n: the SQL that takes a file from n-1 to n
 MIGRATIONS: dict[int, str] = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5,
-                              6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8}
+                              6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8, 9: SCHEMA_V9}
 BACKUPS_KEPT = 7
 
 
@@ -191,9 +226,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         with self.lock:
+            self.db.execute("PRAGMA busy_timeout=5000")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
-            self.db.execute("PRAGMA busy_timeout=5000")
             self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         if path != ":memory:":
             try:
@@ -211,25 +246,36 @@ class Store:
         """Forward-only: every migration above the file's version, each in its own transaction.
         Returns the versions applied (empty when the file was current)."""
         target = max(self.migrations)
+        done: list[int] = []
         with self.lock:
-            have = self.schema_version
-            if have > target:
-                raise StoreError(f"{self.path} is at schema version {have}, newer than this chatd "
-                                 f"({target}); refusing to read it")
-            done = []
-            for v in range(have + 1, target + 1):
+            while True:
                 self.db.execute("BEGIN IMMEDIATE")
                 try:
+                    have = self.schema_version
+                    if have > target:
+                        self.db.execute("ROLLBACK")
+                        raise StoreError(
+                            f"{self.path} is at schema version {have}, newer than this chatd "
+                            f"({target}); refusing to read it"
+                        )
+                    if have >= target:
+                        self.db.execute("COMMIT")
+                        return done
+                    v = have + 1
                     for stmt in _statements(self.migrations[v]):
                         self.db.execute(stmt)
-                    self.db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)",
-                                    (str(v),))
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)",
+                        (str(v),),
+                    )
                     self.db.execute("COMMIT")
-                except Exception:
-                    self.db.execute("ROLLBACK")
+                    done.append(v)
+                except StoreError:
                     raise
-                done.append(v)
-            return done
+                except Exception:
+                    if self.db.in_transaction:
+                        self.db.execute("ROLLBACK")
+                    raise
 
     # ------------------------------------------------------------------ helpers
     def one(self, sql: str, args=()) -> sqlite3.Row | None:

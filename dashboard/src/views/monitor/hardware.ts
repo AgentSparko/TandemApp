@@ -19,9 +19,10 @@ import { refreshContext, type ContextContent } from '../../lib/context';
 import { absentWhy, aggregateNow, HW_GROUPS, holdWords, lastValue, NOT_EXPOSED, noSamples, type HwGroup } from '../../lib/monitor';
 import { parseHash, setParams, type View } from '../../lib/router';
 import { scopeParams, scopeSource } from '../../lib/scope';
-import { nodeChip } from '../../ui/node-chip';
+import { gpuRuntimeBadge, gpuSourceBadge, isStandbyNode, mergeNodeGpus, summarizeNodeHardware } from '../../lib/sparks';
+import { nodeChip, STATUS_GLYPH } from '../../ui/node-chip';
 import { MonitorPage } from './base';
-import { fmt, inspector, memBar, memLegend, span, typeBadge } from './bits';
+import { fmt, gpuCards, inspector, memBar, memLegend, span, typeBadge, vramBar } from './bits';
 import { chartEvents, fromFleet } from './data';
 
 const SAMPLES_ABSENT = 'This controller does not give a Spark’s newest sample yet (per core, mounts and NVMe, interfaces, fabric ports, zones and fans); a newer TandemApp does (GET /v1/fleet/nodes/{id}/sample).';
@@ -153,14 +154,49 @@ export class QseHardware extends MonitorPage {
           if (!g.length) return row(n, html`<span class="muted small">no GPU in the sample</span>`);
           return row(
             n,
-            html`${g.map(
-              (x) => html`<span class="small">${x.name ?? 'GPU'} · encoder <span class="num">${x.enc == null ? NOT_EXPOSED : `${fmt(x.enc)} %`}</span> · decoder <span class="num">${x.dec == null ? NOT_EXPOSED : `${fmt(x.dec)} %`}</span> · clock events
-                ${x.throttled == null ? html`<span class="muted">${NOT_EXPOSED}</span>` : x.throttle?.filter((r) => r !== 'gpu_idle').length ? html`<span class="warn-ink">${x.throttle.filter((r) => r !== 'gpu_idle').map((r) => r.replace(/_/g, ' ')).join(', ')}</span>` : html`<span class="ok-ink">none</span>`}</span>`,
-            )}`,
+            html`<div class="hw-gpu-rows">${g.map((x, idx) => {
+              const rt = gpuRuntimeBadge(x, n.inventory.cuda);
+              const src = gpuSourceBadge(x.source, x.memory_source);
+              const vram =
+                x.memory_unified === true
+                  ? 'Unified'
+                  : x.vram_total_gib != null && x.vram_total_gib > 0
+                    ? `VRAM ${x.vram_used_gib != null ? `${fmt(x.vram_used_gib, 1)} / ` : ''}${fmt(x.vram_total_gib, 1)} GiB${x.memory_source ? ` (${x.memory_source.toUpperCase()})` : ''}`
+                    : null;
+              return html`<span class="small hw-gpu-item" data-gpu-index=${x.index ?? idx}>
+                <b>${g.length > 1 ? `GPU ${x.index ?? idx} · ` : ''}${x.name ?? 'GPU'}</b>
+                ${rt ? html` <span class="hw-pill">${rt}</span>` : nothing}
+                ${src ? html` <span class="hw-pill muted">${src}</span>` : nothing}
+                ${vram ? html` <span class="hw-pill num">${vram}</span>` : nothing}
+                ${x.util != null ? html` · util <span class="num">${fmt(x.util)} %</span>` : nothing}
+                ${x.temp_c != null ? html` · <span class="num">${fmt(x.temp_c)} °C</span>` : nothing}
+                ${x.power_w != null ? html` · <span class="num">${fmt(x.power_w)} W</span>` : nothing}
+                ${x.enc != null || x.dec != null ? html` · enc <span class="num">${x.enc == null ? NOT_EXPOSED : `${fmt(x.enc)} %`}</span> · dec <span class="num">${x.dec == null ? NOT_EXPOSED : `${fmt(x.dec)} %`}</span>` : nothing}
+                ${x.throttled != null
+                  ? html` · clock events ${x.throttle?.filter((r) => r !== 'gpu_idle').length ? html`<span class="warn-ink">${x.throttle.filter((r) => r !== 'gpu_idle').map((r) => r.replace(/_/g, ' ')).join(', ')}</span>` : html`<span class="ok-ink">none</span>`}`
+                  : nothing}
+              </span>`;
+            })}</div>`,
           );
         }
-        case 'mem':
-          return row(n, html`${memBar(this.memory.find((m) => m.node === n.id), true)}<span class="xs muted num">${s.memory?.available != null ? `MemAvailable ${fmt(s.memory.available, 1)} GiB` : ''}${s.memory?.swap_total != null ? ` · swap ${fmt(s.memory.swap_used ?? 0, 1)} of ${fmt(s.memory.swap_total, 0)} GiB` : ''}</span>`);
+        case 'mem': {
+          const m = this.memory.find((x) => x.node === n.id);
+          const vramTotal = s.memory?.vram_total ?? m?.vram_total ?? null;
+          const vramUsed = s.memory?.vram_used ?? m?.vram_used ?? null;
+          const isDiscrete = s.memory?.unified === false || (vramTotal != null && vramTotal > 0);
+          return row(
+            n,
+            html`${isDiscrete && vramTotal != null && vramTotal > 0
+                ? html`<div class="hw-vram-line" data-hw-vram>
+                    <span class="xs muted">Discrete VRAM</span>
+                    <span class="xs num">${vramUsed != null ? `${fmt(vramUsed, 1)} / ` : ''}${fmt(vramTotal, 1)} GiB</span>
+                    ${vramBar(vramUsed, vramTotal, true)}
+                  </div>`
+                : nothing}
+              ${memBar(m, true)}
+              <span class="xs muted num">${isDiscrete ? 'Host RAM · ' : ''}${s.memory?.available != null ? `MemAvailable ${fmt(s.memory.available, 1)} GiB` : ''}${s.memory?.swap_total != null ? ` · swap ${fmt(s.memory.swap_used ?? 0, 1)} of ${fmt(s.memory.swap_total, 0)} GiB` : ''}</span>`,
+          );
+        }
         case 'cores': {
           const cores = s.cpu?.cores ?? [];
           if (!cores.length) return row(n, html`<span class="muted small">per core: ${NOT_EXPOSED}</span>`);
@@ -234,18 +270,21 @@ export class QseHardware extends MonitorPage {
   private matrix(nodes: FleetNode[]): TemplateResult {
     const sc = this.resolved;
     const dep = sc.kind === 'deployment' ? this.fleetState?.deployments.find((d) => d.id === sc.id) : null;
+    const anyDiscrete = nodes.some((n) => this.sample(n.id)?.memory?.unified === false || (this.memory.find((m) => m.node === n.id)?.vram_total ?? 0) > 0 || (n.gpus?.some((g) => g.memory_unified === false) ?? false));
     return html`${dep ? html`<p class="panel inset small muted">Hardware is per Spark: the ${nodes.length} member${nodes.length === 1 ? '' : 's'} of ${dep.name}, their whole boxes.</p>` : nothing}
       <div class="hw-grid">
         ${HW_GROUPS.map((g) => {
           const m = this.series[g.metric];
           const info = METRICS[g.metric];
           const absent = m && noSamples(m.series.flatMap((x) => x.values));
+          const title = g.id === 'mem' && anyDiscrete ? 'Memory (Host RAM & VRAM)' : g.title;
           return html`<section class="panel hw-group" id=${`hw-${g.id}`} data-group=${g.id}>
-            <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${g.title}</h2><p class="panel-sub">${g.metric === 'power' && nodes.every((n) => this.sample(n.id) && !this.sample(n.id)!.gpus?.some((x) => x.power_cap_w != null)) ? `${g.sub} · power cap ${NOT_EXPOSED}` : g.sub}</p></div></header>
+            <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${title}</h2><p class="panel-sub">${g.metric === 'power' && nodes.every((n) => this.sample(n.id) && !this.sample(n.id)!.gpus?.some((x) => x.power_cap_w != null)) ? `${g.sub} · power cap ${NOT_EXPOSED}` : g.sub}</p></div></header>
             <div class="hw-cells" role="list">
               ${nodes.map((n) => {
-                const v = m ? lastValue(m.series.find((x) => x.node === n.id)?.values ?? []) : null;
-                return html`<button type="button" role="listitem" class="hw-cell" data-node=${n.id} title=${`${n.alias}: open its sheet at ${g.title}`} @click=${() => this.toSheet(n.id, g.id)}>${nodeChip(n, { status: false })}<b class="num">${v == null ? '—' : fmt(v, info.decimals)}</b><span class="muted xs">${v == null ? this.why(g.metric, n) : info.unit}</span></button>`;
+                const standby = isStandbyNode(n);
+                const v = standby ? null : m ? lastValue(m.series.find((x) => x.node === n.id)?.values ?? []) : null;
+                return html`<button type="button" role="listitem" class="hw-cell ${standby ? 'is-standby' : ''}" data-node=${n.id} title=${`${n.alias}: open its sheet at ${title}`} @click=${() => this.toSheet(n.id, g.id)}>${nodeChip(n, { status: false })}<b class="num">${v == null ? '—' : fmt(v, info.decimals)}</b><span class="muted xs">${standby ? `${STATUS_GLYPH.standby} standby` : v == null ? this.why(g.metric, n) : info.unit}</span></button>`;
               })}
             </div>
             ${absent ? html`<p class="hw-absent small muted">${nodes.length === 1 ? this.why(g.metric, nodes[0]) : `No Spark in scope gives this: ${this.why(g.metric, nodes[0])}`}.</p>` : this.chart(g.id, m, g.mode, 180)}
@@ -262,16 +301,44 @@ export class QseHardware extends MonitorPage {
     const s = this.sample(n.id);
     const mem = this.memory.find((m) => m.node === n.id);
     const deps = f.deployments.filter((d) => d.members.includes(n.id));
-    const g0 = s?.gpus?.[0];
+    const allGpus = mergeNodeGpus(s?.gpus, n.gpus);
+    const standby = isStandbyNode(n);
+    const hw = summarizeNodeHardware(n, mem);
     const ttft = lastValue(this.series.ttft?.series[0]?.values ?? []);
-    const throttle = g0?.throttle?.filter((r) => r !== 'gpu_idle') ?? [];
+    const powerCaps = allGpus.filter((g) => g.power_cap_w != null);
+    const throttleReasons = [...new Set(allGpus.flatMap((g) => (g.throttle ?? []).filter((r) => r !== 'gpu_idle')))];
+    const anyThrottleRead = allGpus.some((g) => g.throttled != null);
+    const vramTotal = s?.memory?.vram_total ?? mem?.vram_total ?? (allGpus.reduce((a, g) => a + (g.memory_unified === false && g.vram_total_gib ? g.vram_total_gib : 0), 0) || null);
+    const vramUsed = s?.memory?.vram_used ?? mem?.vram_used ?? (allGpus.some((g) => g.vram_used_gib != null) ? allGpus.reduce((a, g) => a + (g.vram_used_gib ?? 0), 0) : null);
+    const vramAvail = s?.memory?.vram_available ?? mem?.vram_available ?? (vramTotal != null && vramUsed != null ? Math.max(0, vramTotal - vramUsed) : null);
+    const isDiscrete = s?.memory?.unified === false || (vramTotal != null && vramTotal > 0) || allGpus.some((g) => g.memory_unified === false);
+    const vramSrc = allGpus.find((g) => g.memory_source)?.memory_source ?? null;
     // a field the newest sample lacks: the board does not expose it; without a sample, nothing is known
-    const na = html`<span class="muted">${s ? NOT_EXPOSED : 'no sample from this Spark yet'}</span>`;
+    const na = html`<span class="muted">${standby ? 'standby (on-demand host offline)' : s ? NOT_EXPOSED : 'no sample from this Spark yet'}</span>`;
     return html`<section class="panel hw-head" data-sheet=${n.id}>
-        <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${nodeChip(n, { lg: true })} <span class="muted small">${n.dmi || n.hw} · ${n.transport === 'tunnel' ? 'SSH tunnel' : 'LAN'} ${n.address}</span></h2><p class="panel-sub">${n.inventory.os ?? ''}${n.inventory.kernel ? ` · kernel ${n.inventory.kernel}` : ''}${n.inventory.driver ? ` · driver ${n.inventory.driver}` : ''}${n.inventory.cuda ? ` · CUDA ${n.inventory.cuda}` : ''}</p></div><div class="panel-tools"><a class="btn btn-sm" href=${`#/sparks/${encodeURIComponent(n.id)}`}>Node page</a></div></header>
-        <div class="eyebrow hw-mem-t">Engine memory split · ${mem ? `${mem.usable} GiB usable` : 'unified memory'}</div>
-        ${memBar(mem)}${mem ? memLegend(mem) : nothing}
+        <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${nodeChip(n, { lg: true })} <span class="hw-pill num">${hw.pillText}</span> ${standby ? html`<span class="standby-pill" data-status="standby"><span aria-hidden="true">${STATUS_GLYPH.standby}</span> Standby</span>` : nothing}</h2><p class="panel-sub">${[n.dmi || n.hw, `${n.transport === 'tunnel' ? 'SSH tunnel' : n.transport === 'ssh' ? 'SSH' : 'LAN'} ${n.address}`, n.inventory.os, n.inventory.kernel ? `kernel ${n.inventory.kernel}` : null, n.inventory.driver ? `driver ${n.inventory.driver}` : null, n.inventory.cuda ? `CUDA ${n.inventory.cuda}` : null].filter(Boolean).join(' · ')}</p></div><div class="panel-tools"><a class="btn btn-sm" href=${`#/sparks/${encodeURIComponent(n.id)}`}>Node page</a></div></header>
+        ${isDiscrete
+          ? html`<div class="hw-mem-split">
+              ${vramTotal != null && vramTotal > 0
+                ? html`<div class="hw-mem-block" data-hw-vram>
+                    <div class="row-between eyebrow hw-mem-t"><span>Discrete VRAM${vramSrc ? ` · ${vramSrc.toUpperCase()}` : ''}</span><span class="num">${vramUsed != null ? `${fmt(vramUsed, 1)} / ` : ''}${fmt(vramTotal, 1)} GiB${vramAvail != null ? ` · ${fmt(vramAvail, 1)} free` : ''}</span></div>
+                    ${vramBar(vramUsed, vramTotal, false, vramSrc)}
+                  </div>`
+                : nothing}
+              <div class="hw-mem-block" data-hw-ram>
+                <div class="row-between eyebrow hw-mem-t"><span>Host RAM · ${mem ? `${mem.usable} GiB usable` : s?.memory?.total ? `${fmt(s.memory.total, 1)} GiB total` : 'host memory'}</span>${s?.memory?.available != null ? html`<span class="num">${fmt(s.memory.available, 1)} GiB available</span>` : nothing}</div>
+                ${memBar(mem)}${mem ? memLegend(mem) : nothing}
+              </div>
+            </div>`
+          : html`<div class="eyebrow hw-mem-t">Engine memory split · ${mem ? `${mem.usable} GiB usable` : 'unified memory'}</div>
+              ${memBar(mem)}${mem ? memLegend(mem) : nothing}`}
       </section>
+      ${allGpus.length
+        ? html`<section class="panel" data-panel="gpus">
+            <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">GPUs <span class="xs muted num">${allGpus.length}</span></h2><p class="panel-sub">Per-GPU telemetry, VRAM and runtime details</p></div></header>
+            ${gpuCards(allGpus, n.inventory.cuda, s?.memory?.unified)}
+          </section>`
+        : nothing}
       <div class="hw-grid">
         ${deps.map(
           (d) => html`<section class="panel" data-engine=${d.id}>
@@ -287,16 +354,16 @@ export class QseHardware extends MonitorPage {
           </section>`,
         )}
         <section class="panel" data-panel="limits">
-          <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Limits</h2><p class="panel-sub">read from the Spark, not assumed</p></div></header>
+          <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Limits</h2><p class="panel-sub">read from the node, not assumed</p></div></header>
           <dl class="kv">
-            <div><dt>power cap</dt><dd>${g0?.power_cap_w != null ? `${fmt(g0.power_cap_w)} W` : na}</dd></div>
-            <div><dt>GPU clock events</dt><dd>${g0?.throttled == null ? na : throttle.length ? html`<span class="warn-ink">${throttle.map((r) => r.replace(/_/g, ' ')).join(', ')}</span>` : html`<span class="ok-ink">none</span>`}</dd></div>
+            <div><dt>power cap</dt><dd>${powerCaps.length ? powerCaps.map((g, i) => `${powerCaps.length > 1 ? `GPU ${g.index ?? i}: ` : ''}${fmt(g.power_cap_w)} W`).join(' · ') : na}</dd></div>
+            <div><dt>GPU clock events</dt><dd>${!anyThrottleRead ? na : throttleReasons.length ? html`<span class="warn-ink">${throttleReasons.map((r) => r.replace(/_/g, ' ')).join(', ')}</span>` : html`<span class="ok-ink">none</span>`}</dd></div>
             <div><dt>GPU temperature rule</dt><dd>85 °C for ${holdWords(60)}</dd></div>
-            <div><dt>engine ceiling</dt><dd class="num">${mem ? `${mem.ceiling} GiB · peak ${fmt(mem.peak, 1)} in 24 h` : html`<span class="muted">no memory split from this Spark</span>`}</dd></div>
+            <div><dt>engine ceiling</dt><dd class="num">${mem ? `${mem.ceiling} GiB · peak ${fmt(mem.peak, 1)} in 24 h` : html`<span class="muted">no memory split from this node</span>`}</dd></div>
             <div><dt>swap</dt><dd class="num">${s?.memory?.swap_total != null ? `${fmt(s.memory.swap_used ?? 0, 1)} of ${fmt(s.memory.swap_total, 0)} GiB used` : na}</dd></div>
             <div><dt>fan</dt><dd>${s?.board?.fans?.length ? s.board.fans.map((x) => `${fmt(x.rpm)} rpm`).join(' · ') : na}</dd></div>
             <div><dt>CPU temperature</dt><dd class="num">${s?.cpu?.temp_c != null ? `${fmt(s.cpu.temp_c, 1)} °C` : na}</dd></div>
-            <div><dt>GPU memory</dt><dd>${s?.memory?.unified ? 'unified with the system' : na}</dd></div>
+            <div><dt>GPU memory</dt><dd>${isDiscrete && vramTotal != null ? `discrete VRAM (${fmt(vramTotal, 1)} GiB)` : s?.memory?.unified ? 'unified with the system' : na}</dd></div>
             <div><dt>uptime</dt><dd class="num">${s?.board?.uptime_s != null ? span(s.board.uptime_s) : na}</dd></div>
           </dl>
           ${this.samples[n.id] && this.samples[n.id] !== 'absent' && (this.samples[n.id] as FleetSample).note ? html`<p class="xs muted">${(this.samples[n.id] as FleetSample).note}</p>` : nothing}

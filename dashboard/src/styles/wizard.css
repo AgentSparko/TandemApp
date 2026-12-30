@@ -331,6 +331,58 @@
   margin: 0 0 10px;
   line-height: 1.5;
 }
+.wz-runtime {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.wz-runtime .seg {
+  flex-wrap: wrap;
+}
+.wz-modes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.wz-eng-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+}
+.wz-mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wz-mode-opt {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 9px 11px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  cursor: pointer;
+}
+.wz-mode-opt.is-on {
+  border-color: var(--cobalt);
+  background: var(--cobalt-wash);
+}
+.wz-mode-opt input {
+  margin-top: 2px;
+  accent-color: var(--cobalt);
+}
+.wz-attach-fields {
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
 .wz-pf-row {
   display: grid;
   grid-template-columns: 20px 170px minmax(0, 1fr);

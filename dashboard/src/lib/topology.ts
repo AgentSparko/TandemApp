@@ -6,6 +6,7 @@
 // rented Sparks through. Pure: <qse-topology> (views/monitor/topology.ts) draws what this says.
 
 import type { FleetLink, FleetNode, FleetTopology, InfraItem, LinkKind, LinkState, TopologyGroup } from '../api/fleet';
+import { summarizeNodeHardware } from './sparks';
 
 export const TOPO_W = 1040;
 
@@ -71,6 +72,15 @@ const TOP = 48;
 export function hwShort(n: Pick<FleetNode, 'hw' | 'dmi'>): string {
   if (/GX10/i.test(n.dmi)) return 'ASUS GX10';
   return n.hw.replace(/^NVIDIA /, '').replace(/ Founders Edition$/, ' FE');
+}
+
+/** Concise GPU / VRAM / runtime subtitle for a node box in the topology diagram. */
+export function topoNodeHwLine(n: Pick<FleetNode, 'hw' | 'dmi' | 'transport' | 'gpus'> & { inventory?: Partial<FleetNode['inventory']> }): string {
+  if (n.gpus && n.gpus.length > 0) {
+    return summarizeNodeHardware(n).pillText;
+  }
+  const transport = n.transport === 'tunnel' ? 'rented · tunnel' : n.transport === 'ssh' ? 'SSH' : 'LAN';
+  return `${hwShort(n)} · ${transport}`;
 }
 
 const hostOf = (a: string) => a.replace(/:\d+$/, '');

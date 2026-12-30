@@ -119,6 +119,239 @@ def _speed(mbps: int | None) -> str:
     return f"{mbps / 1000:g} GbE" if mbps >= 1000 else f"{mbps} Mb/s"
 
 
+_PCI_SHORT_RE = re.compile(r"^[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+_NOISE_GPU_TOKENS = frozenset({
+    "graphics", "gpu", "controller", "corporation", "corp", "inc", "ltd", "co",
+    "r", "tm", "series", "pro", "family", "adapter", "device", "discrete",
+})
+
+
+def _norm_pci(val: str | None) -> str:
+    s = (val or "").strip().lower()
+    if _PCI_SHORT_RE.fullmatch(s):
+        return "0000:" + s
+    return s
+
+
+def _norm_vendor(vendor: str | None = None, *, driver: str | None = None,
+                 name: str | None = None, vendor_id: str | None = None) -> str | None:
+    vid = (vendor_id or "").strip().lower()
+    if vid in ("0x8086", "8086"):
+        return "intel"
+    if vid in ("0x10de", "10de"):
+        return "nvidia"
+    if vid in ("0x1002", "1002"):
+        return "amd"
+    drv = (driver or "").strip().lower()
+    if drv in ("xe", "i915"):
+        return "intel"
+    if drv == "nvidia":
+        return "nvidia"
+    if drv == "amdgpu":
+        return "amd"
+    if drv in ("iokit", "metal"):
+        return "apple"
+    text = f" {vendor or ''} {name or ''} ".lower()
+    if any(k in text for k in ("intel", " arc ", " bmg", "(bmg", "battlemage", "alchemist", "dg2")):
+        return "intel"
+    if any(k in text for k in ("nvidia", "geforce", "rtx ", "quadro", "tesla", "gb10", "h100", "b200", "l40")):
+        return "nvidia"
+    if any(k in text for k in ("amd", "radeon", "instinct", "navi", "rdna", "cdna")):
+        return "amd"
+    if "apple" in text:
+        return "apple"
+    return None
+
+
+def _gpu_vendor(gp: dict) -> str | None:
+    return _norm_vendor(
+        gp.get("vendor"),
+        driver=gp.get("driver"),
+        name=gp.get("name"),
+        vendor_id=gp.get("vendor_id"),
+    )
+
+
+def _device_tokens(name: str | None) -> set[str]:
+    if not isinstance(name, str) or not name.strip():
+        return set()
+    return {t for t in re.findall(r"[a-z0-9]+", name.lower())
+            if len(t) >= 2 and t not in _NOISE_GPU_TOKENS}
+
+
+def match_hal_gpu(raw_gpus: list[dict], hal: dict | None) -> int | None:
+    """Match a HAL VRAM report to an unmatched discrete host GPU.
+
+    Always checks vendor contradiction FIRST: if both the host GPU and HAL device imply or name a
+    vendor (`nvidia`, `intel`, `amd`, `apple`) and they differ, they NEVER match even if PCI bus
+    ID strings collide.
+
+    Among vendor-compatible unmatched discrete GPUs, matches ONLY when:
+      1. Normalized PCI bus ID matches (rejecting mismatched or colliding PCI bus IDs); OR
+      2. Normalized GPU name / significant model tokens / canonical vendor matches; OR
+      3. Exactly ONE unmatched discrete GPU exists on the host and its vendor does not
+         contradict the HAL device name/vendor.
+    Never attaches Intel HAL VRAM onto an NVIDIA/AMD GPU (or vice versa).
+    """
+    if not isinstance(hal, dict):
+        return None
+    candidates = [
+        i for i, gp in enumerate(raw_gpus)
+        if isinstance(gp, dict) and not gp.get("memory_unified")
+        and _num(gp.get("memory_total_bytes")) is None
+    ]
+    if not candidates:
+        return None
+
+    hdev = (hal.get("device") or "").strip().lower()
+    hvendor = _norm_vendor(
+        hal.get("vendor"),
+        driver=hal.get("driver"),
+        name=hal.get("device"),
+        vendor_id=hal.get("vendor_id"),
+    )
+
+    compat: list[int] = []
+    for i in candidates:
+        gv = _gpu_vendor(raw_gpus[i])
+        if hvendor is not None and gv is not None and gv != hvendor:
+            continue
+        compat.append(i)
+    if not compat:
+        return None
+
+    hpci = _norm_pci(hal.get("pci_bus_id"))
+    if hpci:
+        pci_compat = [i for i in compat if _norm_pci(raw_gpus[i].get("pci_bus_id")) == hpci]
+        if len(pci_compat) == 1:
+            return pci_compat[0]
+        if len(pci_compat) > 1:
+            compat = pci_compat
+        else:
+            # If any host GPU (vendor-contradicting, unified, or already sized) already owns this
+            # PCI slot, never attach HAL VRAM to a different GPU.
+            if any(isinstance(gp, dict) and _norm_pci(gp.get("pci_bus_id")) == hpci
+                   for gp in raw_gpus):
+                return None
+            # Explicit PCI bus ID disagreed with candidate PCI bus ID(s): refuse to guess.
+            compat = [i for i in compat if not _norm_pci(raw_gpus[i].get("pci_bus_id"))]
+            if not compat:
+                return None
+
+    if hdev:
+        sub_matches = []
+        for i in compat:
+            gname = (raw_gpus[i].get("name") or "").strip().lower()
+            if gname and (gname in hdev or hdev in gname):
+                sub_matches.append(i)
+        if len(sub_matches) == 1:
+            return sub_matches[0]
+        htoks = _device_tokens(hdev) - {"intel", "nvidia", "amd", "apple"}
+        if htoks:
+            tok_matches = [i for i in compat if _device_tokens(raw_gpus[i].get("name")) & htoks]
+            if len(tok_matches) == 1:
+                return tok_matches[0]
+
+    if hvendor is not None:
+        vmatches = [i for i in compat if _gpu_vendor(raw_gpus[i]) == hvendor]
+        if len(vmatches) == 1:
+            return vmatches[0]
+
+    if len(candidates) == 1 and candidates[0] in compat:
+        return candidates[0]
+    return None
+
+
+def fuse_gpus(raw_gpus: list[dict], hal_entries: list[dict]) -> list[dict]:
+    """Build ONE unified per-device GPU list combining host-collected GPUs (NVML + DRM) with
+    HAL VRAM supplementation, matching by PCI/vendor/name without double-counting already-sized
+    GPUs and preserving unknown free/used VRAM as None (never fabricating free = total)."""
+    fused: list[dict] = []
+    for gp in raw_gpus:
+        if not isinstance(gp, dict):
+            continue
+        item = dict(gp)
+        unified = item.get("memory_unified")
+        tot = _num(item.get("memory_total_bytes"))
+        used = _num(item.get("memory_used_bytes"))
+        free = _num(item.get("memory_free_bytes"))
+        if not unified and tot is not None and tot > 0:
+            if free is None and used is not None:
+                free = max(0.0, tot - used)
+            if used is None and free is not None:
+                used = max(0.0, tot - free)
+            item["memory_total_bytes"] = tot
+            item["memory_used_bytes"] = used
+            item["memory_free_bytes"] = free
+            if item.get("memory_source") is None:
+                item["memory_source"] = item.get("source")
+        fused.append(item)
+
+    for hal in hal_entries or ():
+        if not isinstance(hal, dict):
+            continue
+        mt = _num(hal.get("total_bytes"))
+        if mt is None or mt <= 0:
+            continue
+        idx = match_hal_gpu(fused, hal)
+        if idx is not None:
+            used = _num(hal.get("used_bytes"))
+            free = _num(hal.get("available_bytes"))
+            if free is None and used is not None:
+                free = max(0.0, mt - used)
+            if used is None and free is not None:
+                used = max(0.0, mt - free)
+            fused[idx]["memory_total_bytes"] = mt
+            fused[idx]["memory_used_bytes"] = used
+            fused[idx]["memory_free_bytes"] = free
+            fused[idx]["memory_source"] = "hal"
+        elif not raw_gpus:
+            used = _num(hal.get("used_bytes"))
+            free = _num(hal.get("available_bytes"))
+            if free is None and used is not None:
+                free = max(0.0, mt - used)
+            if used is None and free is not None:
+                used = max(0.0, mt - free)
+            fused.append({
+                "index": len(fused),
+                "name": hal.get("device") or "GPU",
+                "vendor": hal.get("vendor"),
+                "pci_bus_id": hal.get("pci_bus_id"),
+                "driver": None,
+                "source": "hal",
+                "memory_unified": False,
+                "memory_total_bytes": mt,
+                "memory_used_bytes": used,
+                "memory_free_bytes": free,
+                "memory_source": "hal",
+            })
+    return fused
+
+
+def vram_aggregates(fused: list[dict]) -> tuple[float | None, float | None, float | None]:
+    """Derive `(vram_total_bytes, vram_used_bytes, vram_free_bytes)` from the unified fused GPU
+    list. Preserves legitimate 0 values and keeps unknown used/free as None (never invents
+    free = total)."""
+    disc = [
+        gp for gp in fused
+        if isinstance(gp, dict) and not gp.get("memory_unified")
+        and _num(gp.get("memory_total_bytes")) is not None
+        and _num(gp.get("memory_total_bytes")) > 0
+    ]
+    if not disc:
+        return None, None, None
+    total_b = sum(_num(gp.get("memory_total_bytes")) or 0.0 for gp in disc)
+    used_vals = [_num(gp.get("memory_used_bytes")) for gp in disc]
+    free_vals = [_num(gp.get("memory_free_bytes")) for gp in disc]
+    used_b = sum(used_vals) if all(v is not None for v in used_vals) else None
+    free_b = sum(free_vals) if all(v is not None for v in free_vals) else None
+    if free_b is None and used_b is not None:
+        free_b = max(0.0, total_b - used_b)
+    if used_b is None and free_b is not None:
+        used_b = max(0.0, total_b - free_b)
+    return total_b, used_b, free_b
+
+
 def _fetch(url: str, key: str | None = None, timeout: float = TIMEOUT_S) -> tuple[int, bytes]:
     return engines._fetch(url, key, timeout)
 
@@ -144,6 +377,8 @@ class EngineProbe:
         self._cards_at = -CARDS_EVERY_S
         self._system: dict | None = None
         self._system_at = -math.inf
+        self._caps: dict | None = None
+        self._caps_at = -math.inf
         self.restarts = 0                        # token counter resets seen (a restart)
 
     def _get(self, path: str):
@@ -162,6 +397,19 @@ class EngineProbe:
         if not isinstance(doc, dict) or doc.get("version") != "1.0":
             return None
         return doc
+
+    def cached_capabilities(self, now: float, ttl: float = CARDS_EVERY_S) -> dict | None:
+        """Cached `/v1/capabilities` read for telemetry/VRAM fusion (never used for placement)."""
+        if self.kind != "tandemllm":
+            return None
+        with self._lock:
+            if now - self._caps_at < ttl:
+                return self._caps
+            self._caps_at = now
+        doc = self.capabilities()
+        with self._lock:
+            self._caps = doc
+            return self._caps
 
     def points(self, now: float, watched: bool = True) -> list[tuple[float, dict]]:
         """[(t, {tps, req, ttft})]: the engine's figures since the last read, each at its own
@@ -271,10 +519,38 @@ class EngineProbe:
             if t is not None and (t.get("cloud") or t.get("kind") not in (None, "engine")):
                 continue
             t = t or {}
-            out.append({"id": m["id"], "name": t.get("label") or m["id"],
-                        "model": t.get("model") or m["id"], "pack": t.get("pack") or "",
-                        "ctx": t.get("context_length") or m.get("context_length")
-                        or m.get("max_model_len"), "loaded": t.get("loaded", True)})
+            caps = t.get("capabilities") if isinstance(t.get("capabilities"), dict) else (
+                m.get("capabilities") if isinstance(m.get("capabilities"), dict) else None)
+            in_mods = m.get("input_modalities") if isinstance(m.get("input_modalities"), list) else (
+                t.get("input_modalities") if isinstance(t.get("input_modalities"), list) else None)
+            out_mods = m.get("output_modalities") if isinstance(m.get("output_modalities"), list) else (
+                t.get("output_modalities") if isinstance(t.get("output_modalities"), list) else None)
+            in_list = [x for x in in_mods if isinstance(x, str)] if in_mods is not None else None
+            out_list = [x for x in out_mods if isinstance(x, str)] if out_mods is not None else None
+            if in_list is None and isinstance(caps, dict):
+                in_list = ["text"]
+                if caps.get("vision"):
+                    in_list.append("image")
+                if caps.get("audio_in"):
+                    in_list.append("audio")
+            if out_list is None and isinstance(caps, dict):
+                if caps.get("tts") and not caps.get("audio_out") and not caps.get("tools"):
+                    out_list = ["audio"]
+                else:
+                    out_list = ["text"]
+                    if caps.get("audio_out") or caps.get("tts"):
+                        out_list.append("audio")
+            card = {"id": m["id"], "name": t.get("label") or m["id"],
+                    "model": t.get("model") or m["id"], "pack": t.get("pack") or "",
+                    "ctx": t.get("context_length") or m.get("context_length")
+                    or m.get("max_model_len"), "loaded": t.get("loaded", True)}
+            if in_list is not None:
+                card["input_modalities"] = in_list
+            if out_list is not None:
+                card["output_modalities"] = out_list
+            if isinstance(caps, dict):
+                card["capabilities"] = dict(caps)
+            out.append(card)
         with self._lock:
             self._cards = out
         return out
@@ -597,10 +873,35 @@ class LocalNode:
             cx7_text = f"{pci_cx} ConnectX PCI device{'s' if pci_cx != 1 else ''} · driver not bound"
         else:
             cx7_text = None
+        nv_driver = (drv or drv2).group(1) if (drv or drv2) else None
+        driver_val = nv_driver
+        if driver_val is None:
+            gpus = [g for g in h.get("gpus") or [] if isinstance(g, dict)]
+            if gpus:
+                g0 = gpus[0]
+                gdrv = g0.get("driver") or g0.get("source")
+                gname = g0.get("name")
+                if gdrv and gname:
+                    driver_val = f"{gdrv} ({gname})"
+                elif gdrv:
+                    driver_val = str(gdrv)
+            else:
+                drm_base = self._p("sys", "class", "drm")
+                try:
+                    for card in sorted(os.listdir(drm_base)):
+                        if not re.fullmatch(r"card\d+", card):
+                            continue
+                        uev = self._read("sys", "class", "drm", card, "device", "uevent") or ""
+                        m_drv = re.search(r"^DRIVER=(\S+)", uev, re.M)
+                        if m_drv and m_drv.group(1).lower() in ("xe", "amdgpu", "i915"):
+                            driver_val = m_drv.group(1).lower()
+                            break
+                except OSError:
+                    pass
         inv = {"serial": self.identity()["serial"], "os": os_name or None,
                "kernel": platform.release() or None,
-               "driver": (drv or drv2).group(1) if (drv or drv2) else None,
-               "cuda": cuda.group(1) if cuda else None,
+               "driver": driver_val,
+               "cuda": cuda.group(1) if (nv_driver and cuda) else None,
                "cx7": cx7_text,
                "disk": f"{'NVMe ' if nvme else ''}{_size(root_fs['total_bytes'])} · "
                        f"{_size(root_fs['free_bytes'])} free" if root_fs else None,
@@ -649,16 +950,148 @@ class LocalNode:
                        [(f.get("path"), _num(f.get("total_bytes")), _num(f.get("free_bytes")))
                         for f in h.get("fs") or [] if isinstance(f, dict)], None)
 
+    def hal_vram_entries(self, now: float, watched: bool = True,
+                         docs: dict[str, dict | None] | None = None) -> list[dict]:
+        """Discrete GPU VRAM reports from local TandemLLM engines via `/v1/dashboard/system`
+        (`memory.split.mem_total` when `unified_total_bytes` is absent) or `/v1/capabilities`
+        (`hardware.pool == "device"`, `hardware.total_bytes`, and `capacity.device_free_bytes`).
+        `docs`, when provided, is a `{probe.id: system_doc}` mapping so non-Tandem engines never
+        shift positional indices. Preserves legitimate 0 values and keeps unknown free/used bytes
+        as None."""
+        engs = [p for p in self.engines() if p.kind == "tandemllm"]
+        if not engs:
+            return []
+        sys_docs: dict[str, dict | None] = (
+            docs if isinstance(docs, dict)
+            else {p.id: p.system(now, watched=watched) for p in engs}
+        )
+        out: list[dict] = []
+        seen: set[tuple] = set()
+
+        def _add(entry: dict) -> None:
+            key = (_norm_pci(entry.get("pci_bus_id")),
+                   (entry.get("device") or "").strip().lower(),
+                   round(entry["total_bytes"]))
+            if key in seen:
+                return
+            seen.add(key)
+            out.append(entry)
+
+        for p in engs:
+            if isinstance(docs, dict) and p.id not in docs:
+                doc = p.system(now, watched=watched)
+            else:
+                doc = sys_docs.get(p.id)
+            found_sys = False
+            if isinstance(doc, dict):
+                em = doc.get("memory") or {}
+                sp = em.get("split") or {}
+                if isinstance(sp, dict) and em.get("unified_total_bytes") is None:
+                    mt = _num(sp.get("mem_total"))
+                    if mt is not None and mt > 0:
+                        used = _num(sp.get("in_use"))
+                        if used is None:
+                            used = _num(sp.get("allocated"))
+                        if used is None:
+                            used = _num(em.get("gpu_allocated_bytes"))
+                        avail = _num(sp.get("mem_available"))
+                        if avail is None and used is not None:
+                            avail = max(0.0, mt - used)
+                        if used is None and avail is not None:
+                            used = max(0.0, mt - avail)
+                        gpu_doc = doc.get("gpu") if isinstance(doc.get("gpu"), dict) else {}
+                        _add({
+                            "total_bytes": mt,
+                            "used_bytes": used,
+                            "available_bytes": avail,
+                            "source": "hal",
+                            "device": gpu_doc.get("name"),
+                            "vendor": gpu_doc.get("vendor"),
+                            "vendor_id": gpu_doc.get("vendor_id"),
+                            "driver": gpu_doc.get("driver"),
+                            "pci_bus_id": gpu_doc.get("pci_bus_id"),
+                        })
+                        found_sys = True
+            if found_sys:
+                continue
+            cap = p.cached_capabilities(now)
+            if not isinstance(cap, dict):
+                continue
+            hw = cap.get("hardware")
+            if not isinstance(hw, dict) or hw.get("pool") != "device":
+                continue
+            cap_mem = cap.get("capacity") if isinstance(cap.get("capacity"), dict) else {}
+            mt = _num(hw.get("total_bytes"))
+            if mt is None:
+                mt = _num(cap_mem.get("device_total_bytes"))
+            if mt is None or mt <= 0:
+                continue
+            used = _num(hw.get("used_bytes"))
+            if used is None:
+                used = _num(hw.get("allocated_bytes"))
+            if used is None:
+                used = _num(cap_mem.get("device_used_bytes"))
+            # Read capacity.device_free_bytes first, preserving legitimate 0 via `is not None`.
+            avail = _num(cap_mem.get("device_free_bytes"))
+            if avail is None:
+                avail = _num(hw.get("available_bytes"))
+            if avail is None:
+                avail = _num(hw.get("free_bytes"))
+            if avail is None and used is not None:
+                avail = max(0.0, mt - used)
+            if used is None and avail is not None:
+                used = max(0.0, mt - avail)
+            _add({
+                "total_bytes": mt,
+                "used_bytes": used,
+                "available_bytes": avail,
+                "source": "hal",
+                "device": hw.get("device") or hw.get("name"),
+                "vendor": hw.get("vendor"),
+                "vendor_id": hw.get("vendor_id"),
+                "driver": hw.get("driver"),
+                "pci_bus_id": hw.get("pci_bus_id"),
+            })
+        return out
+
+    def hal_vram(self, now: float, watched: bool = True,
+                 docs: dict[str, dict | None] | None = None) -> dict | None:
+        """First discrete GPU VRAM report from local TandemLLM engines, or None."""
+        entries = self.hal_vram_entries(now, watched=watched, docs=docs)
+        return entries[0] if entries else None
+
+    def fused_gpus(self, now: float, h: dict | None = None, *, watched: bool = True,
+                   docs: dict[str, dict | None] | None = None, hal: dict | None = None) -> list[dict]:
+        """Unified per-device GPU list combining host-collected GPUs (NVML + DRM) with HAL VRAM
+        supplementation, without double-counting already-sized GPUs."""
+        h = h if h is not None else (self._last_host or self.host() or {})
+        mem = h.get("memory") or {}
+        raw_gpus = [g for g in h.get("gpus") or [] if isinstance(g, dict)]
+        if mem.get("unified") is True:
+            return fuse_gpus(raw_gpus, [])
+        hal_list = [hal] if hal is not None else self.hal_vram_entries(now, watched=watched,
+                                                                       docs=docs)
+        return fuse_gpus(raw_gpus, hal_list)
+
     def usable(self) -> float | None:
-        """The machine's memory, GiB (MemTotal: on a GB10 the unified pool)."""
-        total = _num(((self._last_host or self.host() or {}).get("memory") or {})
-                     .get("total_bytes"))
+        """Usable device memory in GiB: total fused discrete GPU VRAM across all discrete GPUs
+        (NVML + DRM + HAL) when discrete VRAM is known, else host `MemTotal` (unified memory on
+        DGX Spark GB10 / Apple Silicon)."""
+        h = self._last_host or self.host() or {}
+        mem = h.get("memory") or {}
+        if mem.get("unified") is not True:
+            fused = self.fused_gpus(self.clock(), h, watched=False)
+            vram_total_b, _, _ = vram_aggregates(fused)
+            if vram_total_b is not None and vram_total_b > 0:
+                return round(vram_total_b / GIB, 2)
+        total = _num(mem.get("total_bytes"))
         return None if total is None else round(total / GIB, 2)
 
     def memory(self, now: float, h: dict | None = None, watched: bool = True) -> dict | None:
-        """{weights, kv, cache, other, page, ceiling, usable} in GiB: the engines' own split
-        (TandemLLM's `/v1/dashboard/system`), the rest of what the machine uses as `other`, the
-        page cache apart; None without a memory reading. `h`: a host entry already read."""
+        """{weights, kv, cache, other, page, ceiling, usable[, host_total, host_used, unified,
+        vram_total, vram_used, vram_available]} in GiB: derived from the unified fused GPU list
+        for discrete-VRAM hosts (so mixed NVML + HAL GPUs aggregate cleanly without dropping HAL
+        or inventing free = total), and from host RAM for unified-memory hosts."""
         h = h if h is not None else (self.host() or {})
         mem = h.get("memory") or {}
         total, used = _num(mem.get("total_bytes")), _num(mem.get("used_bytes"))
@@ -666,8 +1099,12 @@ class LocalNode:
             return None
         weights = kv = cache = 0.0
         ceiling = None
-        for p in self.engines():
-            doc = p.system(now, watched=watched) or {}
+        engs = self.engines()
+        sys_docs: dict[str, dict | None] = {}
+        for p in engs:
+            raw_doc = p.system(now, watched=watched)
+            sys_docs[p.id] = raw_doc
+            doc = raw_doc or {}
             sp = (doc.get("memory") or {}).get("split") or {}
             parts = sp.get("parts") or {}
             weights += sum(_num(parts.get(k)) or 0.0 for k in WEIGHT_PARTS)
@@ -683,6 +1120,26 @@ class LocalNode:
             if k in ("Cached", "Buffers") and v.split() and v.split()[0].isdigit():
                 page += int(v.split()[0]) * 1024
         g = lambda b: round(b / GIB, 2)                              # noqa: E731
+        vram_total_b = vram_used_b = vram_avail_b = None
+        if mem.get("unified") is not True:
+            fused = self.fused_gpus(now, h, watched=watched, docs=sys_docs)
+            vram_total_b, vram_used_b, vram_avail_b = vram_aggregates(fused)
+        if vram_total_b is not None and vram_total_b > 0:
+            # Never fabricate vram_used = 0 or vram_available = vram_total when unknown.
+            other_b = max(0.0, vram_used_b - weights - kv - cache) if vram_used_b is not None else 0.0
+            out = {"weights": g(weights), "kv": g(kv), "cache": g(cache),
+                   "other": g(other_b), "page": g(page),
+                   "ceiling": g(ceiling if ceiling is not None else vram_total_b),
+                   "usable": g(vram_total_b),
+                   "host_total": g(total),
+                   "host_used": g(used),
+                   "unified": False,
+                   "vram_total": g(vram_total_b)}
+            if vram_used_b is not None:
+                out["vram_used"] = g(vram_used_b)
+            if vram_avail_b is not None:
+                out["vram_available"] = g(vram_avail_b)
+            return out
         return {"weights": g(weights), "kv": g(kv), "cache": g(cache),
                 "other": g(max(0.0, used - weights - kv - cache)), "page": g(page),
                 "ceiling": g(ceiling if ceiling is not None else total), "usable": g(total)}
@@ -982,6 +1439,8 @@ class AgentNode:
     def usable(self) -> float | None:
         with self._lock:
             m = (self._latest or {}).get("memory") or {}
+        if m.get("unified") is False and _num(m.get("vram_total")):
+            return _num(m.get("vram_total"))
         return _num(m.get("total"))
 
     def checks(self) -> dict:
@@ -1004,9 +1463,20 @@ class AgentNode:
             m = (self._latest or {}).get("memory") or {}
         if _num(m.get("total")) is None or _num(m.get("other")) is None:
             return None
-        return {"weights": m.get("weights", 0.0), "kv": m.get("kv", 0.0),
-                "cache": m.get("cache", 0.0), "other": m["other"], "page": m.get("page", 0.0),
-                "ceiling": m.get("ceiling", m["total"]), "usable": m["total"]}
+        discrete = m.get("unified") is False and _num(m.get("vram_total")) is not None
+        usable = m["vram_total"] if discrete else m["total"]
+        out = {"weights": m.get("weights", 0.0), "kv": m.get("kv", 0.0),
+               "cache": m.get("cache", 0.0), "other": m["other"], "page": m.get("page", 0.0),
+               "ceiling": m.get("ceiling", usable), "usable": usable}
+        if discrete:
+            out["host_total"] = m["total"]
+            if _num(m.get("used")) is not None:
+                out["host_used"] = m["used"]
+            out["unified"] = False
+        for k in ("vram_total", "vram_used", "vram_available"):
+            if _num(m.get(k)) is not None:
+                out[k] = m[k]
+        return out
 
     def logs(self, level: str | None, q: str | None, limit: int) -> list[dict]:
         """The agent's lines (source `agent`) and its engines' (`engine`); on the controller's

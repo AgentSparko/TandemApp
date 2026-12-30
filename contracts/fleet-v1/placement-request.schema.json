@@ -102,7 +102,10 @@
         "enum": [
           "vision",
           "graphs",
-          "speculation"
+          "speculation",
+          "audio_in",
+          "audio_out",
+          "tts"
         ]
       }
     },

@@ -6,9 +6,9 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import type { FleetNode, NodeStatus } from '../api/fleet';
 
-export const STATUS_GLYPH: Record<NodeStatus, string> = { up: '●', draining: '◐', off: '○', alert: '⚠' };
+export const STATUS_GLYPH: Record<NodeStatus, string> = { up: '●', draining: '◐', standby: '◌', off: '○', alert: '⚠' };
 
-type ChipNode = Pick<FleetNode, 'alias' | 'colour'> & Partial<Pick<FleetNode, 'id' | 'status' | 'status_text' | 'hw' | 'drain'>>;
+type ChipNode = Pick<FleetNode, 'alias' | 'colour'> & Partial<Pick<FleetNode, 'id' | 'status' | 'status_text' | 'hw' | 'drain' | 'expected_offline'>>;
 
 const clampColour = (c: number) => Math.min(8, Math.max(1, Math.round(c) || 1));
 
@@ -22,10 +22,11 @@ export function isHollow(colour: number): boolean {
   return clampColour(colour) > 4;
 }
 
-/** The status in words: `up`, `draining`, `drained` (a drain with nothing left in flight), `off`,
- *  or the alert's own text. */
-export function statusWords(n: Pick<ChipNode, 'status' | 'status_text' | 'drain'>): string {
+/** The status in words: `up`, `draining`, `drained` (a drain with nothing left in flight), `standby`,
+ *  `off`, or the alert's own text. */
+export function statusWords(n: Pick<ChipNode, 'status' | 'status_text' | 'drain' | 'expected_offline'>): string {
   if (!n.status) return '';
+  if (n.status === 'standby' || n.expected_offline) return 'standby';
   if (n.status === 'alert') return n.status_text && n.status_text !== 'alert' ? `alert: ${n.status_text}` : 'alert';
   if (n.status === 'draining' && n.drain?.state === 'drained') return 'drained';
   return n.status;
@@ -48,7 +49,7 @@ export interface ChipOptions {
 }
 
 export function nodeChip(n: ChipNode, o: ChipOptions = {}): TemplateResult {
-  const st = o.status !== false && n.status ? n.status : null;
+  const st = o.status !== false && n.status ? (n.expected_offline ? 'standby' : n.status) : null;
   const title = [n.alias, n.hw, st ? statusWords(n) : ''].filter(Boolean).join(' · ');
   const body = html`<i class="node-sw ${isHollow(n.colour) ? 'is-hollow' : ''}" style="--c:${nodeColour(n.colour)}" aria-hidden="true"></i><span class="node-alias">${n.alias}</span>${st
       ? html`<span class="node-st is-${st}" aria-hidden="true">${STATUS_GLYPH[st]}</span><span class="sr-only">, ${statusWords(n)}</span>`

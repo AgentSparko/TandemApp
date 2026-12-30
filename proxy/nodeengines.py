@@ -54,6 +54,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+try:
+    import fcntl
+except ImportError:                                          # pragma: no cover
+    fcntl = None
 import http.client
 import ipaddress
 import json
@@ -61,6 +65,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -72,6 +77,8 @@ HEALTH_TIMEOUT_S = 2.0
 STOP_GRACE_S = 30.0
 COMMAND_TIMEOUT_S = 600.0
 KINDS = ("tandemllm", "vllm", "sglang", "generic")
+ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MANAGED_KEYS = ("start", "stop", "restart", "cwd", "env", "local_env", "start_timeout_s")
 STAGE_KEY_MIN = 32
 STAGE_BEGIN = "# >>> TandemNode stage (written by TandemNode: do not edit) >>>"
 STAGE_END = "# <<< TandemNode stage <<<"
@@ -96,11 +103,116 @@ def _argv(v, what: str):
     return list(v)
 
 
+def engine_id_ok(eid) -> bool:
+    """1 to 64 safe characters [A-Za-z0-9._-], no '/' and no '..'."""
+    return isinstance(eid, str) and bool(ENGINE_ID_RE.fullmatch(eid)) and "/" not in eid \
+        and ".." not in eid
+
+
+def _entry_managed(doc: dict) -> bool:
+    return any(doc.get(k) for k in MANAGED_KEYS)
+
+
+def _atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
+    parent = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        try:
+            os.fchmod(fd, mode)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def merge_unmanaged_engine(state_dir: str, eid: str, kind: str, port: int, *,
+                           tandem_dir: str | None = None) -> tuple[str, dict]:
+    """Safely register one unmanaged external engine entry in `<state_dir>/engines.json`.
+
+    Holds `<state_dir>/engines.json.lock` (`fcntl.flock`), preserves all pre-existing entries and
+    their management fields, rejects conflicting `id` or `port`, performs an idempotent no-op if
+    the exact unmanaged `(id, port, kind)` already exists, backs up the previous file to
+    `engines.json.bak`, and swaps atomically via `os.replace`.
+    """
+    if not engine_id_ok(eid):
+        raise ValueError(f"invalid engine_id {eid!r}: expected 1..64 chars [A-Za-z0-9._-], no '/' or '..'")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise ValueError(f"invalid engine_port {port!r}: expected 1..65535")
+    if kind not in KINDS:
+        raise ValueError(f"invalid engine_kind {kind!r}: expected one of {', '.join(KINDS)}")
+    sdir = os.path.expanduser(state_dir)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    os.chmod(sdir, 0o700)
+    path = os.path.join(sdir, "engines.json")
+    lock_path = path + ".lock"
+    lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+        raw_old: bytes | None = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                raw_old = f.read()
+            try:
+                doc = json.loads(raw_old.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"{path}: invalid JSON ({exc})") from None
+            if not isinstance(doc, dict) or not isinstance(doc.get("engines"), list):
+                raise ValueError(f"{path}: expected object with 'engines' list")
+            entries = list(doc["engines"])
+            if not all(isinstance(x, dict) for x in entries):
+                raise ValueError(f"{path}: every item in 'engines' must be an object")
+        else:
+            doc = {"engines": []}
+            entries = []
+            if tandem_dir:
+                seeded = default_engine(tandem_dir)
+                if _entry_managed(seeded):
+                    entries.append(seeded)
+        for item in entries:
+            item_id = item.get("id")
+            item_port = item.get("port")
+            item_kind = item.get("kind") or "tandemllm"
+            if item_id == eid:
+                if item_port == port and item_kind == kind and not _entry_managed(item):
+                    return "noop", dict(doc, engines=entries)
+                raise ValueError(
+                    f"conflict: engine id {eid!r} already exists in {path} "
+                    f"(port={item_port}, kind={item_kind}, managed={_entry_managed(item)})"
+                )
+            if item_port == port:
+                raise ValueError(
+                    f"conflict: port {port} is already registered to engine {item_id!r} in {path}"
+                )
+        entries.append({"id": eid, "kind": kind, "port": port})
+        new_doc = dict(doc, engines=entries)
+        if raw_old is not None:
+            _atomic_write(path + ".bak", raw_old, 0o600)
+        _atomic_write(path, (json.dumps(new_doc, indent=2) + "\n").encode("utf-8"), 0o600)
+        return "added", new_doc
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(lfd)
+
+
 class Engine:
     def __init__(self, doc: dict, logs_dir: str, stage_dir: str | None = None):
         eid = doc.get("id")
-        if not isinstance(eid, str) or not eid or "/" in eid or len(eid) > 64:
-            raise ValueError(f"an engine id is 1 to 64 characters without '/': {eid!r}")
+        if not engine_id_ok(eid):
+            raise ValueError(
+                f"an engine id is 1 to 64 chars [A-Za-z0-9._-] without '/' or '..': {eid!r}"
+            )
         port = doc.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
             raise ValueError(f"{eid}: port is a whole number from 1 to 65535")

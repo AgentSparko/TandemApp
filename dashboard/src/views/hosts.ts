@@ -51,6 +51,26 @@ export function sourceWords(h: HostInfo): string {
   return SOURCE_WORDS[h.source] ?? h.source;
 }
 
+/** Concise telemetry source badge for a host GPU (`NVML`, `DRM`, `Vulkan/HAL`, `IOKit`, etc.). */
+export function gpuSourceLabel(g: Pick<HostGpu, 'source' | 'memory_source'>): string {
+  switch (g.source) {
+    case 'nvml':
+      return 'NVML';
+    case 'nvidia-smi':
+      return 'nvidia-smi';
+    case 'dcgm':
+      return 'DCGM';
+    case 'drm-sysfs':
+      return g.memory_source?.toLowerCase() === 'hal' ? 'DRM · Vulkan/HAL' : 'DRM';
+    case 'hal':
+      return 'Vulkan/HAL';
+    case 'iokit':
+      return 'IOKit';
+    default:
+      return g.source;
+  }
+}
+
 /** a GPU's memory: bytes of total, or why there is no figure */
 export function gpuMemoryWords(g: HostGpu): string {
   if (g.memory_unified) return 'unified with the CPU';
@@ -89,7 +109,7 @@ function memoryBlock(h: HostInfo): TemplateResult {
   if (!m) return html`<div class="stat"><div class="stat-label">memory</div><div class="stat-value num">—</div></div>`;
   const share = m.total_bytes && m.used_bytes != null ? m.used_bytes / m.total_bytes : null;
   return html`<div class="stat" data-host-memory>
-    <div class="stat-label">${m.unified ? 'unified memory available' : 'memory available'}</div>
+    <div class="stat-label">${m.unified ? 'unified memory available' : 'host RAM available'}</div>
     <div class="stat-value num">${bytes(m.available_bytes, 1)}</div>
     <div class="stat-sub muted small num">of ${bytes(m.total_bytes, 1)}${share != null ? ` · ${pct(share, 0)} used` : ''}${m.swap_used_bytes ? ` · swap ${bytes(m.swap_used_bytes, 1)}` : ''}</div>
   </div>`;
@@ -105,17 +125,25 @@ function cpuBlock(h: HostInfo): TemplateResult {
 }
 
 function gpuBlock(g: HostGpu, many: boolean): TemplateResult {
+  const meta = [g.vendor, g.driver ? `driver ${g.driver}` : null, g.pci_bus_id].filter(Boolean).join(' · ');
+  const vramPct = !g.memory_unified && g.memory_used_bytes != null && g.memory_total_bytes != null && g.memory_total_bytes > 0 ? Math.max(0, Math.min(100, (g.memory_used_bytes / g.memory_total_bytes) * 100)) : null;
   return html`<div class="stat" data-host-gpu=${g.index ?? 0}>
-    <div class="stat-label">${many ? `GPU ${g.index} · ` : ''}${g.name ?? 'GPU'}</div>
+    <div class="stat-label host-gpu-label">
+      <span>${many ? `GPU ${g.index ?? 0} · ` : ''}${g.name ?? 'GPU'}</span>
+      <span class="pill host-gpu-src" data-gpu-source=${g.source}>${gpuSourceLabel(g)}</span>
+    </div>
     <div class="stat-value num">${g.utilization == null ? '—' : pct(g.utilization, 0)}</div>
+    ${meta ? html`<div class="stat-sub muted small num" data-gpu-meta title=${meta}>${meta}</div>` : nothing}
     <div class="stat-sub muted small num">${[
       g.power_w != null ? `${g.power_w.toFixed(0)} W${g.power_limit_w != null ? ` of ${g.power_limit_w.toFixed(0)}` : ''}` : null,
       g.temperature_c != null ? `${g.temperature_c} °C` : null,
       g.sm_clock_mhz != null ? `${g.sm_clock_mhz} MHz` : null,
+      g.mem_clock_mhz != null ? `mem ${g.mem_clock_mhz}` : null,
     ]
       .filter(Boolean)
       .join(' · ') || '—'}</div>
-    <div class="stat-sub muted small num" data-gpu-memory>memory ${gpuMemoryWords(g)}</div>
+    <div class="stat-sub muted small num" data-gpu-memory>${g.memory_unified ? 'Unified' : 'VRAM'} ${gpuMemoryWords(g)}${!g.memory_unified && g.memory_source ? ` · ${g.memory_source.toUpperCase()}` : ''}</div>
+    ${vramPct != null ? html`<div class="host-vram-bar" role="img" aria-label=${`VRAM ${Math.round(vramPct)} % used`}><i style=${`width:${vramPct.toFixed(1)}%`}></i></div>` : nothing}
   </div>`;
 }
 
@@ -160,7 +188,16 @@ function processTable(h: HostInfo): TemplateResult {
 }
 
 function footer(h: HostInfo): TemplateResult {
-  const src = h.gpu_source === 'nvml' ? 'GPU via NVML' : h.gpu_source === 'nvidia-smi' ? 'GPU via nvidia-smi' : h.gpu_source === 'dcgm' ? 'GPU via DCGM' : 'no GPU source';
+  const srcMap: Record<string, string> = {
+    nvml: 'GPU via NVML',
+    'nvidia-smi': 'GPU via nvidia-smi',
+    dcgm: 'GPU via DCGM',
+    'drm-sysfs': 'GPU via DRM sysfs',
+    iokit: 'GPU via Apple IOKit',
+    hal: 'GPU via Engine HAL',
+    mixed: 'GPU via mixed sources',
+  };
+  const src = (h.gpu_source && srcMap[h.gpu_source]) || 'no GPU source';
   return html`<p class="panel-foot small" data-host-foot>${sourceWords(h)}${h.url ? html` <span class="mono">${h.url}</span>` : nothing} · ${src}${h.sampled_at ? ` · sampled ${ago(h.sampled_at)}` : ''}${h.cost?.last_ms != null
     ? html` · <span title="CPU time the collector itself spent on its last sample and process scan">collector ${h.cost.last_ms.toFixed(1)} ms, scan ${h.cost.last_scan_ms?.toFixed(1) ?? '—'} ms, every ${h.cost.fast_period_s} / ${h.cost.scan_period_s} s</span>`
     : nothing}</p>`;

@@ -14,7 +14,7 @@
 //   rented-east 198.51.100.7:2201 (ssh line + a key, a lease end) → bare rental → Install → joins
 //               through the tunnel with its lease; the lease rule's reminder in the session
 
-import type { AddSession, AddTarget, InstallStep, InstallView, PreflightRow } from '../src/api/fleet.ts';
+import type { AddEngineKind, AddEngineMode, AddRunOption, AddRuntime, AddSession, AddTarget, InstallStep, InstallView, PreflightRow } from '../src/api/fleet.ts';
 import { FLEET_CONTRACT } from '../src/api/fleet.ts';
 import { MOCK_LAN, parseSshLine } from './discovery.ts';
 import type { MockFleet } from './fleet.ts';
@@ -22,6 +22,9 @@ import type { MockFleet } from './fleet.ts';
 type Reply = { status: number; body: unknown };
 const bad = (status: number, type: string, message: string): Reply => ({ status, body: { error: { type, message } } });
 const STEPS = ['find', 'connect', 'check', 'install', 'link', 'name', 'done'] as const;
+const RUNTIMES: readonly AddRuntime[] = ['auto', 'cuda', 'vulkan', 'rocm', 'metal', 'cpu'];
+const ENGINE_MODES: readonly AddEngineMode[] = ['managed_script', 'attach_engine', 'external_port', 'skip'];
+const ENGINE_KINDS: readonly AddEngineKind[] = ['tandemllm', 'vllm', 'sglang', 'generic'];
 const SECRET_TTL_S = 1800;
 const VERSION = '0.15.0';
 /** the node wheel's distribution name (proxy/_version.py DIST) */
@@ -389,9 +392,19 @@ export class MockWizard {
     const now = this.now(ms);
     const only = Array.isArray(b.targets) ? (b.targets as string[]) : null;
     const given = (b.secrets ?? {}) as Record<string, { password?: string; key?: string }>;
+    const topRt = b.runtime as AddRuntime | undefined;
+    const topMode = b.engine_mode as AddEngineMode | undefined;
+    if (topRt !== undefined && !RUNTIMES.includes(topRt)) return bad(400, 'bad_request', `runtime is one of ${RUNTIMES.join(', ')}`);
+    if (topMode !== undefined && !ENGINE_MODES.includes(topMode)) return bad(400, 'bad_request', `engine_mode is one of ${ENGINE_MODES.join(', ')}`);
+    const optsMap = (b.options ?? {}) as Record<string, AddRunOption>;
     for (const t of s.targets) {
       if (only && !only.includes(t.id)) continue;
       if (t.state === 'todo') continue;
+      const topts = optsMap[t.id] ?? {};
+      const reqRt = topts.runtime ?? topRt;
+      if (reqRt !== undefined && !RUNTIMES.includes(reqRt)) return bad(400, 'bad_request', `options.runtime is one of ${RUNTIMES.join(', ')}`);
+      const reqMode = topts.engine_mode ?? topMode;
+      if (reqMode !== undefined && !ENGINE_MODES.includes(reqMode)) return bad(400, 'bad_request', `options.engine_mode is one of ${ENGINE_MODES.join(', ')}`);
       const k = `${s.id}/${t.id}`;
       if (t.state === 'bare' && (t.ssh.auth === 'password' || t.ssh.auth === 'key')) {
         const held = (this.vault.get(k) ?? 0) > now;
@@ -403,6 +416,8 @@ export class MockWizard {
       }
       const n = this.checksOf.get(k) ?? 0;
       this.checksOf.set(k, n + 1);
+      if (reqRt !== undefined) t.runtime = reqRt === 'auto' ? 'cuda' : reqRt;
+      if (reqMode !== undefined) t.engine_mode = reqMode;
       const rows = checks(this.facts(t, n, now), s.fleet_version, now, t.state === 'bare');
       t.preflight = { at: now, via: t.state === 'paired' ? 'agent' : 'ssh', rows, verdict: verdict(rows, t.state === 'paired'), error: null };
       if (t.state === 'paired' && t.preflight.verdict!.install === 'skip') t.install = { state: 'skip', why: `TandemLLM ${s.fleet_version} runs there already` };
@@ -412,10 +427,22 @@ export class MockWizard {
 
   private install(s: NonNullable<ReturnType<MockWizard['sessions']['get']>>, b: Record<string, unknown>, ms: number): Reply {
     const now = this.now(ms);
-    const start: Target[] = [];
+    const topRt = b.runtime as AddRuntime | undefined;
+    const topMode = b.engine_mode as AddEngineMode | undefined;
+    if (topRt !== undefined && !RUNTIMES.includes(topRt)) return bad(400, 'bad_request', `runtime is one of ${RUNTIMES.join(', ')}`);
+    if (topMode !== undefined && !ENGINE_MODES.includes(topMode)) return bad(400, 'bad_request', `engine_mode is one of ${ENGINE_MODES.join(', ')}`);
+    const optsMap = (b.options ?? {}) as Record<string, AddRunOption>;
+    const start: [Target, AddRunOption][] = [];
     for (const t of s.targets) {
       const vd = t.preflight?.verdict;
-      const o = (((b.options ?? {}) as Record<string, { upgrade?: boolean }>)[t.id] ?? {}) as { upgrade?: boolean };
+      const o: AddRunOption = { ...(optsMap[t.id] ?? {}) };
+      if (o.runtime === undefined && (topRt !== undefined || t.runtime)) o.runtime = topRt ?? (t.runtime ?? undefined);
+      if (o.engine_mode === undefined && (topMode !== undefined || t.engine_mode)) o.engine_mode = topMode ?? (t.engine_mode ?? undefined);
+      if (o.runtime !== undefined && !RUNTIMES.includes(o.runtime)) return bad(400, 'bad_request', `options.runtime is one of ${RUNTIMES.join(', ')}`);
+      if (o.engine_mode !== undefined && !ENGINE_MODES.includes(o.engine_mode)) return bad(400, 'bad_request', `options.engine_mode is one of ${ENGINE_MODES.join(', ')}`);
+      if (o.engine_port !== undefined && (!Number.isInteger(o.engine_port) || o.engine_port < 1 || o.engine_port > 65535)) return bad(400, 'bad_request', 'options.engine_port is a port from 1 to 65535');
+      if (o.engine_kind !== undefined && !ENGINE_KINDS.includes(o.engine_kind)) return bad(400, 'bad_request', `options.engine_kind is one of ${ENGINE_KINDS.join(', ')}`);
+      if (o.engine_id !== undefined && (typeof o.engine_id !== 'string' || !o.engine_id.trim() || o.engine_id.includes('/') || o.engine_id.length > 64)) return bad(400, 'bad_request', 'options.engine_id is 1 to 64 chars without "/"');
       if (t.state === 'paired') {
         if (vd?.install === 'refused') return bad(409, 'version_mismatch', `${t.label}: ${vd.why}; Install refuses another version`);
         t.install = { state: 'skip', why: `TandemLLM ${s.fleet_version} runs there already` };
@@ -433,12 +460,25 @@ export class MockWizard {
       if ((t.ssh.auth === 'password' || t.ssh.auth === 'key') && (this.vault.get(k) ?? 0) <= now && !((b.secrets ?? {}) as Record<string, unknown>)[t.id]) {
         return bad(409, 'secret_needed', `enter the ${t.ssh.auth} for ${t.ssh.user}@${t.address} again: it is kept in memory only, for 30 minutes, and never stored`);
       }
-      start.push(t);
+      start.push([t, o]);
     }
-    for (const t of start) {
+    for (const [t, o] of start) {
       const k = `${s.id}/${t.id}`;
-      const o = (((b.options ?? {}) as Record<string, { engine?: boolean; port?: number; unit?: string; prefix?: string }>)[t.id] ?? {}) as { engine?: boolean; port?: number; unit?: string; prefix?: string };
-      this.jobs.set(k, { start: ms, done: false, options: { prefix: o.prefix ?? '~/.local/share/tandemllm', port: o.port ?? 7700, unit: o.unit ?? 'tandemnode', engine: o.engine ?? true } });
+      if (o.runtime && o.runtime !== 'auto') t.runtime = o.runtime;
+      if (o.engine_mode) t.engine_mode = o.engine_mode;
+      const runEngine = o.engine_mode ? o.engine_mode === 'managed_script' : (o.engine ?? true);
+      const jobOpts: NonNullable<InstallView['options']> = {
+        prefix: o.prefix ?? '~/.local/share/tandemllm',
+        port: o.port ?? 7700,
+        unit: o.unit ?? 'tandemnode',
+        engine: runEngine,
+        ...(o.runtime ? { runtime: o.runtime } : {}),
+        ...(o.engine_mode ? { engine_mode: o.engine_mode } : {}),
+        ...(o.engine_port != null ? { engine_port: o.engine_port } : {}),
+        ...(o.engine_kind ? { engine_kind: o.engine_kind } : {}),
+        ...(o.engine_id ? { engine_id: o.engine_id } : {}),
+      };
+      this.jobs.set(k, { start: ms, done: false, options: jobOpts });
       this.vault.delete(k);
       this.installAt(s.id, t, ms);
     }

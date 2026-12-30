@@ -15,6 +15,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.host-gpu-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.host-gpu-src {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+}
+.host-vram-bar {
+  height: 5px;
+  margin-top: 6px;
+  border-radius: 3px;
+  background: var(--m-free);
+  overflow: hidden;
+}
+.host-vram-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--teal);
+}
 .hosts .table-scroll + .table-scroll,
 .hosts .table-scroll + qse-ribbon {
   margin-top: 12px;

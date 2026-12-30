@@ -1,0 +1,1619 @@
+// Unit tests for Live Interactive Video + Voice Call modules:
+// call-wire.ts codecs, call-audio.ts resampler/PCM, call-vad.ts speech/silence/barge-in,
+// call-capture.ts helpers, and call-session.ts state machine + epoch-filtered barge-in.
+
+import { describe, expect, it, vi } from 'vitest';
+import {
+  BIN_MIC_AUDIO,
+  BIN_TTS_AUDIO,
+  BIN_VIDEO_FRAME,
+  CALL_PROTOCOL_VERSION,
+  decodeClientBinary,
+  decodeServerBinary,
+  encodeMicAudio,
+  encodeTtsAudio,
+  encodeVideoFrame,
+  MAX_AUDIO_FRAME_BYTES,
+  MAX_VIDEO_FRAME_BYTES,
+  MIC_SAMPLE_RATE,
+  parseServerJson,
+  TTS_SAMPLE_RATE,
+  type CallServerMsg,
+  type CallSessionView,
+} from '../src/chat/call-wire';
+import { CallAudioEngine, downsampleTo16kPcm16, pcm16BytesToFloat32, StreamingDownsampler, type CallAudioCallbacks, type CallAudioController } from '../src/chat/call-audio';
+import { computeMeterBars, computeRms, VoiceActivityDetector } from '../src/chat/call-vad';
+import { CallMediaCapture, diagnoseMediaError, fitDimensions, type CallCaptureController, type CapturedFrame } from '../src/chat/call-capture';
+import { CallSessionController, type CallSocket } from '../src/chat/call-session';
+import type { ChatBackend } from '../src/chat/backend';
+import { MockChatBackend } from '../src/chat/mock';
+import { RemoteChatBackend } from '../src/chat/remote';
+import { applyEvent } from '../src/chat/store';
+import type { Conversation, TurnStats } from '../src/chat/types';
+
+function sineInt16(samples: number, amp: number, freqHz = 440, sampleRate = MIC_SAMPLE_RATE): Int16Array {
+  const out = new Int16Array(samples);
+  for (let i = 0; i < samples; i++) {
+    out[i] = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * amp * 32767);
+  }
+  return out;
+}
+
+function silenceInt16(samples: number): Int16Array {
+  return new Int16Array(samples);
+}
+
+// ---- 1. call-wire.ts --------------------------------------------------------------------------
+
+describe('call-wire binary & JSON codecs', () => {
+  it('round-trips 0x01 mic PCM16 frames with big-endian header and little-endian samples', () => {
+    const samples = new Int16Array([0, 1234, -1234, 32767, -32768]);
+    const wire = encodeMicAudio(0x01020304, samples);
+
+    expect(wire[0]).toBe(BIN_MIC_AUDIO);
+    // Network big-endian uint32 seq
+    expect(wire[1]).toBe(0x01);
+    expect(wire[2]).toBe(0x02);
+    expect(wire[3]).toBe(0x03);
+    expect(wire[4]).toBe(0x04);
+    expect(wire.byteLength).toBe(5 + samples.length * 2);
+
+    const decoded = decodeClientBinary(wire);
+    expect(decoded.type).toBe(BIN_MIC_AUDIO);
+    if (decoded.type === BIN_MIC_AUDIO) {
+      expect(decoded.seq).toBe(0x01020304);
+      const dv = new DataView(decoded.pcm.buffer, decoded.pcm.byteOffset, decoded.pcm.byteLength);
+      expect(dv.getInt16(0, true)).toBe(0);
+      expect(dv.getInt16(2, true)).toBe(1234);
+      expect(dv.getInt16(4, true)).toBe(-1234);
+      expect(dv.getInt16(6, true)).toBe(32767);
+      expect(dv.getInt16(8, true)).toBe(-32768);
+    }
+  });
+
+  it('round-trips 0x02 video JPEG keyframes with big-endian seq, width, height', () => {
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0xff, 0xd9]);
+    const wire = encodeVideoFrame(42, 768, 432, fakeJpeg);
+
+    expect(wire[0]).toBe(BIN_VIDEO_FRAME);
+    const dv = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+    expect(dv.getUint32(1, false)).toBe(42);
+    expect(dv.getUint16(5, false)).toBe(768);
+    expect(dv.getUint16(7, false)).toBe(432);
+
+    const decoded = decodeClientBinary(wire);
+    expect(decoded.type).toBe(BIN_VIDEO_FRAME);
+    if (decoded.type === BIN_VIDEO_FRAME) {
+      expect(decoded.seq).toBe(42);
+      expect(decoded.width).toBe(768);
+      expect(decoded.height).toBe(432);
+      expect(Array.from(decoded.jpeg)).toEqual(Array.from(fakeJpeg));
+    }
+  });
+
+  it('round-trips 0x03 server TTS PCM16 frames and aligns odd payloads cleanly', () => {
+    const pcm = new Int16Array([500, -500, 1000]);
+    const wire = encodeTtsAudio(7, TTS_SAMPLE_RATE, pcm);
+    const decoded = decodeServerBinary(wire);
+    expect(decoded.type).toBe(BIN_TTS_AUDIO);
+    expect(decoded.epoch).toBe(7);
+    expect(decoded.sampleRate).toBe(24000);
+    expect(decoded.pcm.byteLength).toBe(6);
+
+    // Odd trailing byte should be trimmed down to an even 2-byte PCM16 boundary
+    const odd = new Uint8Array(wire.byteLength + 1);
+    odd.set(wire);
+    odd[odd.byteLength - 1] = 0xaa;
+    expect(decodeServerBinary(odd).pcm.byteLength).toBe(6);
+  });
+
+  it('rejects oversized, empty, truncated, or unknown binary frames', () => {
+    expect(() => encodeMicAudio(1, new Uint8Array(MAX_AUDIO_FRAME_BYTES + 2))).toThrow();
+    expect(() => encodeVideoFrame(1, 640, 360, new Uint8Array(0))).toThrow();
+    expect(() => encodeVideoFrame(1, 640, 360, new Uint8Array(MAX_VIDEO_FRAME_BYTES + 1))).toThrow();
+    expect(() => decodeServerBinary(new Uint8Array(0))).toThrow();
+    expect(() => decodeServerBinary(new Uint8Array([BIN_TTS_AUDIO, 0, 0, 1]))).toThrow();
+    expect(() => decodeServerBinary(new Uint8Array([0x09, 0, 0, 0, 1, 0, 0, 0, 1]))).toThrow();
+    expect(parseServerJson('not-json')).toBeNull();
+    expect(parseServerJson('{"type":"pong","t":12}')).toEqual({ type: 'pong', t: 12 });
+  });
+});
+
+// ---- 2. call-audio.ts helpers -----------------------------------------------------------------
+
+describe('call-audio resampling and PCM16 helpers', () => {
+  it('downsamples 48 kHz Float32 cleanly to 16 kHz PCM16', () => {
+    const src = new Float32Array(4800); // 100 ms @ 48 kHz
+    src.fill(0.5);
+    const out = downsampleTo16kPcm16(src, 48000, 16000);
+    expect(out.length).toBe(1600);
+    expect(out[0]).toBeGreaterThan(16300);
+    expect(out[0]).toBeLessThanOrEqual(16384);
+  });
+
+  it('decodes unaligned little-endian PCM16 Uint8Array subarrays to Float32', () => {
+    const buf = new Uint8Array(7);
+    const view = new DataView(buf.buffer);
+    // Start at odd offset 1 to verify DataView handles non-2-byte-aligned views safely
+    view.setInt16(1, 16384, true);
+    view.setInt16(3, -32768, true);
+    const sub = buf.subarray(1, 5);
+    const f = pcm16BytesToFloat32(sub);
+    expect(f.length).toBe(2);
+    expect(f[0]).toBeCloseTo(0.5, 4);
+    expect(f[1]).toBeCloseTo(-1.0, 4);
+  });
+
+  it('StreamingDownsampler preserves exact sample count across 128-sample AudioWorklet quanta', () => {
+    const ds = new StreamingDownsampler(16000);
+    // 375 quanta * 128 samples = 48,000 samples (1.0 s @ 48 kHz) -> must yield exactly 16,000 samples @ 16 kHz
+    let total = 0;
+    const block = new Float32Array(128).fill(0.25);
+    for (let i = 0; i < 375; i++) {
+      total += ds.push(block, 48000).length;
+    }
+    expect(total).toBe(16000);
+  });
+});
+
+// ---- 3. call-vad.ts ---------------------------------------------------------------------------
+
+describe('VoiceActivityDetector speech, silence, barge-in, and 12-bar meter', () => {
+  it('triggers speech start after sustained speech and speech end after hang-time silence', () => {
+    const onStart = vi.fn();
+    const onEnd = vi.fn();
+    const vad = new VoiceActivityDetector({
+      speechThreshold: 0.022,
+      speechMinMs: 160,
+      silenceEndMs: 700,
+      onSpeechStart: onStart,
+      onSpeechEnd: onEnd,
+    });
+
+    const frame100ms = 1600;
+    // Brief 100 ms transient click should not trigger speech start
+    vad.process(sineInt16(frame100ms, 0.2), MIC_SAMPLE_RATE);
+    expect(onStart).not.toHaveBeenCalled();
+    vad.process(silenceInt16(frame100ms), MIC_SAMPLE_RATE);
+    expect(vad.speaking).toBe(false);
+
+    // Sustained 300 ms speech -> fires onSpeechStart once
+    for (let i = 0; i < 3; i++) vad.process(sineInt16(frame100ms, 0.2), MIC_SAMPLE_RATE);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(vad.speaking).toBe(true);
+
+    // 500 ms silence -> still inside hang-time
+    for (let i = 0; i < 5; i++) vad.process(silenceInt16(frame100ms), MIC_SAMPLE_RATE);
+    expect(onEnd).not.toHaveBeenCalled();
+    expect(vad.speaking).toBe(true);
+
+    // 200 ms more silence (total 700 ms) -> fires onSpeechEnd
+    for (let i = 0; i < 2; i++) vad.process(silenceInt16(frame100ms), MIC_SAMPLE_RATE);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(vad.speaking).toBe(false);
+  });
+
+  it('requires higher sustained energy for barge-in while assistant is speaking', () => {
+    const onBargeIn = vi.fn();
+    const onEnd = vi.fn();
+    const vad = new VoiceActivityDetector({
+      speechThreshold: 0.02,
+      bargeInThreshold: 0.05,
+      bargeInMinMs: 200,
+      silenceEndMs: 400,
+      onBargeIn,
+      onSpeechEnd: onEnd,
+    });
+
+    const frame100ms = 1600;
+    // Low echo (~0.03 RMS) during assistant speech must NOT barge in
+    for (let i = 0; i < 5; i++) {
+      vad.process(sineInt16(frame100ms, 0.04), MIC_SAMPLE_RATE, { assistantSpeaking: true });
+    }
+    expect(onBargeIn).not.toHaveBeenCalled();
+
+    // Loud sustained user voice (~0.21 RMS) for 200 ms -> fires barge-in once
+    vad.process(sineInt16(frame100ms, 0.3), MIC_SAMPLE_RATE, { assistantSpeaking: true });
+    expect(onBargeIn).not.toHaveBeenCalled();
+    const r = vad.process(sineInt16(frame100ms, 0.3), MIC_SAMPLE_RATE, { assistantSpeaking: true });
+    expect(r.bargedIn).toBe(true);
+    expect(onBargeIn).toHaveBeenCalledTimes(1);
+    expect(vad.speaking).toBe(true);
+
+    // Now assistant stopped speaking; silence ends the interrupting utterance cleanly
+    for (let i = 0; i < 4; i++) {
+      vad.process(silenceInt16(frame100ms), MIC_SAMPLE_RATE, { assistantSpeaking: false });
+    }
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('computes 12 normalized meter bars in [0, 1] with exact zeros on silence', () => {
+    const quiet = computeMeterBars(silenceInt16(1600), MIC_SAMPLE_RATE, 12);
+    expect(quiet).toHaveLength(12);
+    expect(quiet.every((v) => v === 0)).toBe(true);
+    expect(computeRms(silenceInt16(1600))).toBe(0);
+
+    const voiced = computeMeterBars(sineInt16(1600, 0.25, 500), MIC_SAMPLE_RATE, 12);
+    expect(voiced).toHaveLength(12);
+    expect(voiced.every((v) => v >= 0 && v <= 1)).toBe(true);
+    expect(Math.max(...voiced)).toBeGreaterThan(0.2);
+  });
+});
+
+// ---- 4. call-capture.ts helpers ---------------------------------------------------------------
+
+describe('call-capture pure helpers', () => {
+  it('scales dimensions preserving aspect ratio and even pixel alignment', () => {
+    expect(fitDimensions(1920, 1080, 640, 360)).toEqual({ width: 640, height: 360 });
+    expect(fitDimensions(1280, 720, 768, 432)).toEqual({ width: 768, height: 432 });
+    expect(fitDimensions(320, 240, 640, 360)).toEqual({ width: 320, height: 240 });
+  });
+
+  it('maps media DOMExceptions to clear user diagnostics', () => {
+    expect(diagnoseMediaError({ name: 'NotAllowedError' }, 'microphone').kind).toBe('permission_denied');
+    expect(diagnoseMediaError({ name: 'NotAllowedError' }, 'screen').kind).toBe('cancelled');
+    expect(diagnoseMediaError({ name: 'NotFoundError' }, 'camera').kind).toBe('device_not_found');
+  });
+});
+
+// ---- 5. call-session.ts state machine & barge-in epoch filtering ------------------------------
+
+class FakeSocket implements CallSocket {
+  readyState = 1;
+  binaryType = 'arraybuffer';
+  onopen: ((ev?: unknown) => void) | null = null;
+  onmessage: ((ev: { data: string | ArrayBuffer | Blob }) => void) | null = null;
+  onerror: ((ev?: unknown) => void) | null = null;
+  onclose: ((ev?: unknown) => void) | null = null;
+  sentText: unknown[] = [];
+  sentBinary: Uint8Array[] = [];
+  closed = false;
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void {
+    if (typeof data === 'string') {
+      this.sentText.push(JSON.parse(data));
+    } else if (data instanceof ArrayBuffer) {
+      this.sentBinary.push(new Uint8Array(data));
+    } else {
+      this.sentBinary.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    }
+  }
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  emitServerJson(msg: CallServerMsg): void {
+    this.onmessage?.({ data: JSON.stringify(msg) });
+  }
+  emitServerBinary(bytes: Uint8Array): void {
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    this.onmessage?.({ data: ab });
+  }
+}
+
+function makeSessionRig() {
+  const socket = new FakeSocket();
+  let audioCbs: CallAudioCallbacks = {};
+  const audio: CallAudioController & {
+    enqueued: { sampleRate: number; bytes: number }[];
+    flushed: number;
+    disposed: boolean;
+  } = {
+    enqueued: [],
+    flushed: 0,
+    disposed: false,
+    startMic: vi.fn(async () => undefined),
+    stopMic: vi.fn(),
+    setMicMuted: vi.fn(),
+    enqueuePcm: vi.fn((pcm: Uint8Array, sampleRate = TTS_SAMPLE_RATE) => {
+      audio.enqueued.push({ sampleRate, bytes: pcm.byteLength });
+      audioCbs.onPlaybackChange?.(true);
+    }),
+    flush: vi.fn(() => {
+      audio.flushed += 1;
+      audioCbs.onPlaybackChange?.(false);
+    }),
+    setSpeakerMuted: vi.fn(),
+    setVolume: vi.fn(),
+    isPlaying: () => false,
+    dispose: vi.fn(() => {
+      audio.disposed = true;
+    }),
+  };
+
+  let frameCb: ((f: CapturedFrame) => void) | null = null;
+  const capture: CallCaptureController & { disposed: boolean } = {
+    cameraStream: null,
+    screenStream: null,
+    activeStream: null,
+    pipStream: null,
+    facingMode: 'user',
+    cameraDeviceId: null,
+    disposed: false,
+    listDevices: vi.fn(async () => ({ cameras: [], mics: [] })),
+    startCamera: vi.fn(async () => ({} as MediaStream)),
+    stopCamera: vi.fn(),
+    flipCamera: vi.fn(async () => null),
+    startScreen: vi.fn(async () => ({} as MediaStream)),
+    stopScreen: vi.fn(),
+    startSampling: vi.fn((cb) => {
+      frameCb = cb;
+    }),
+    stopSampling: vi.fn(() => {
+      frameCb = null;
+    }),
+    captureNow: vi.fn(async () => null),
+    dispose: vi.fn(() => {
+      capture.disposed = true;
+    }),
+  };
+
+  const sessionView: CallSessionView = {
+    call_id: 'call_01',
+    conversation_id: 'conv_01',
+    ws_path: '/v1/chat-app/conversations/conv_01/calls/call_01/ws',
+    model: 'qwen-omni',
+    node: 'node-a',
+    status: 'active',
+    state: 'listening',
+    epoch: 0,
+    mode: 'video',
+    voice: null,
+    thinking: true,
+    tools_enabled: true,
+    video_enabled: true,
+    speak_tool_cues: true,
+    tts_available: true,
+    audio_in: true,
+    protocol_version: CALL_PROTOCOL_VERSION,
+    started_at: new Date().toISOString(),
+    ended_at: null,
+    turns: [],
+  };
+
+  const backend = {
+    kind: 'remote' as const,
+    startCall: vi.fn(async (_cid: string, opts?: { mode?: 'video' | 'audio'; video_enabled?: boolean }) => ({
+      ...sessionView,
+      mode: opts?.mode ?? sessionView.mode,
+      video_enabled: opts?.video_enabled ?? (opts?.mode ? opts.mode !== 'audio' : sessionView.video_enabled),
+    })),
+    getCall: vi.fn(async () => sessionView),
+    cancelCall: vi.fn(async () => ({ call_id: 'call_01', epoch: 1, state: 'listening' })),
+    endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+    callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+  } as unknown as ChatBackend;
+
+  const ctrl = new CallSessionController({
+    backend,
+    createSocket: () => socket,
+    createAudio: (cbs) => {
+      audioCbs = cbs;
+      return audio;
+    },
+    createCapture: () => capture,
+    pingIntervalMs: 0,
+  });
+
+  return { ctrl, socket, audio, capture, backend, triggerFrame: (f: CapturedFrame) => frameCb?.(f) };
+}
+
+describe('CallSessionController state machine, tools, permissions, and barge-in', () => {
+  it('handles full turn lifecycle: thinking -> tool -> permission -> result -> TTS -> transcript', async () => {
+    const { ctrl, socket, audio, backend } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+    socket.onopen?.();
+    socket.emitServerJson({
+      type: 'session.ready',
+      call_id: 'call_01',
+      conversation_id: 'conv_01',
+      model: 'qwen-omni',
+      node: 'node-a',
+      thinking: true,
+      tools_enabled: true,
+      video_enabled: false,
+      speak_tool_cues: true,
+      tts_available: true,
+      protocol_version: CALL_PROTOCOL_VERSION,
+    });
+    expect(ctrl.snapshot.phase).toBe('listening');
+
+    await ctrl.sendText('Check the build status');
+    expect(socket.sentText).toContainEqual({
+      type: 'input.commit',
+      text: 'Check the build status',
+      include_video: false,
+      thinking: true,
+      tools: true,
+    });
+
+    socket.emitServerJson({
+      type: 'turn.start',
+      turn_id: 't1',
+      epoch: 1,
+      user_message_id: 'm_u1',
+      has_audio: false,
+      frames_attached: 0,
+    });
+    socket.emitServerJson({ type: 'state', state: 'thinking', epoch: 1 });
+    socket.emitServerJson({ type: 'thinking.delta', epoch: 1, text: 'Let me inspect the workspace.' });
+    expect(ctrl.snapshot.phase).toBe('thinking');
+    expect(ctrl.snapshot.liveThinking).toBe('Let me inspect the workspace.');
+
+    socket.emitServerJson({
+      type: 'tool.call',
+      epoch: 1,
+      call_id: 'tc_1',
+      name: 'bash',
+      label: 'Running pytest',
+      arguments: '{"command":"pytest"}',
+    });
+    expect(ctrl.snapshot.phase).toBe('tool_running');
+    expect(ctrl.snapshot.liveTools).toHaveLength(1);
+    expect(ctrl.snapshot.liveTools[0].status).toBe('running');
+
+    socket.emitServerJson({
+      type: 'permission.request',
+      epoch: 1,
+      id: 'tc_1',
+      name: 'bash',
+      summary: 'Run pytest in sandbox',
+      risk: 'exec',
+    });
+    expect(ctrl.snapshot.pendingPermission?.id).toBe('tc_1');
+    expect(ctrl.snapshot.liveTools[0].status).toBe('asking');
+
+    ctrl.replyPermission('tc_1', 'allow');
+    expect(socket.sentText).toContainEqual({ type: 'permission.reply', id: 'tc_1', decision: 'allow' });
+    expect(ctrl.snapshot.pendingPermission).toBeNull();
+
+    socket.emitServerJson({
+      type: 'tool.result',
+      epoch: 1,
+      call_id: 'tc_1',
+      name: 'bash',
+      status: 'done',
+      summary: '12 passed',
+    });
+    expect(ctrl.snapshot.liveTools[0].status).toBe('done');
+    expect(ctrl.snapshot.liveTools[0].summary).toBe('12 passed');
+
+    socket.emitServerJson({ type: 'tts.start', epoch: 1, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerJson({ type: 'assistant.delta', epoch: 1, text: 'All 12 tests passed.' });
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(ctrl.snapshot.phase).toBe('speaking');
+    expect(ctrl.snapshot.liveCaptions).toBe('All 12 tests passed.');
+    expect(audio.enqueued).toHaveLength(1);
+    expect(audio.enqueued[0].sampleRate).toBe(TTS_SAMPLE_RATE);
+
+    socket.emitServerJson({ type: 'tts.end', epoch: 1, ttfa_ms: 320, rtf: 0.31 });
+    socket.emitServerJson({
+      type: 'turn.done',
+      turn_id: 't1',
+      epoch: 1,
+      assistant_message_id: 'm_a1',
+      text: 'All 12 tests passed.',
+      reasoning: 'Let me inspect the workspace.',
+      tool_calls: [{ call_id: 'tc_1', name: 'bash', status: 'done', summary: '12 passed' }],
+      interrupted: false,
+      ttfa_ms: 320,
+      tts_rtf: 0.31,
+    });
+    socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
+
+    expect(ctrl.snapshot.phase).toBe('listening');
+    expect(ctrl.snapshot.ttfaMs).toBe(320);
+    expect(ctrl.snapshot.ttsRtf).toBe(0.31);
+    expect(ctrl.snapshot.transcript).toHaveLength(2);
+    expect(ctrl.snapshot.transcript[0].text).toBe('Check the build status');
+    expect(ctrl.snapshot.transcript[1].text).toBe('All 12 tests passed.');
+
+    await ctrl.end();
+    expect(audio.disposed).toBe(true);
+    expect(socket.closed).toBe(true);
+    expect(backend.endCall).toHaveBeenCalledWith('conv_01', 'call_01');
+  });
+
+  it('immediately flushes audio and drops stale epoch frames on barge-in interrupt', async () => {
+    const { ctrl, socket, audio } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+    socket.onopen?.();
+
+    socket.emitServerJson({
+      type: 'turn.start',
+      turn_id: 't1',
+      epoch: 1,
+      user_message_id: 'm_u1',
+      has_audio: true,
+      frames_attached: 0,
+    });
+    socket.emitServerJson({ type: 'tts.start', epoch: 1, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerJson({ type: 'assistant.delta', epoch: 1, text: 'First sentence.' });
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(1);
+
+    // User triggers instant barge-in interrupt
+    const flushedBefore = audio.flushed;
+    ctrl.interrupt();
+    expect(audio.flushed).toBe(flushedBefore + 1);
+    expect(ctrl.snapshot.phase).toBe('listening');
+    expect(ctrl.snapshot.epoch).toBe(2);
+    expect(socket.sentText).toContainEqual({ type: 'turn.cancel' });
+
+    // Stale epoch 1 binary audio & text deltas arriving in-flight MUST be dropped immediately
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    socket.emitServerJson({ type: 'assistant.delta', epoch: 1, text: ' Stale trailing words.' });
+    socket.emitServerJson({ type: 'thinking.delta', epoch: 1, text: 'Stale thought.' });
+    expect(audio.enqueued).toHaveLength(1);
+    expect(ctrl.snapshot.liveCaptions).toBe('First sentence.');
+    expect(ctrl.snapshot.liveThinking).toBe('');
+
+    // New epoch 2 audio and deltas ARE accepted
+    socket.emitServerJson({
+      type: 'turn.start',
+      turn_id: 't2',
+      epoch: 2,
+      user_message_id: 'm_u2',
+      has_audio: true,
+      frames_attached: 0,
+    });
+    socket.emitServerJson({ type: 'assistant.delta', epoch: 2, text: 'New reply.' });
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(2);
+    expect(ctrl.snapshot.liveCaptions).toBe('New reply.');
+
+    await ctrl.end();
+  });
+
+  it('streams 0x01 PCM with pre-roll and auto-commits on VAD speech end, and respects PTT mode', async () => {
+    const { ctrl, socket } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+    socket.onopen?.();
+
+    const frame100ms = 1600;
+    // VAD mode: 300 ms speech -> 700 ms silence -> streams binary 0x01 + sends input.commit
+    for (let i = 0; i < 3; i++) ctrl.handleMicChunk(sineInt16(frame100ms, 0.2));
+    for (let i = 0; i < 7; i++) ctrl.handleMicChunk(silenceInt16(frame100ms));
+
+    expect(socket.sentBinary.length).toBeGreaterThanOrEqual(3);
+    expect(decodeClientBinary(socket.sentBinary[0]).type).toBe(BIN_MIC_AUDIO);
+    expect(socket.sentText.some((m) => (m as { type: string }).type === 'input.commit')).toBe(true);
+
+    // Switch to PTT mode: sends media.clear(audio) and talking without holding PTT must NOT send audio or commit
+    const binBefore = socket.sentBinary.length;
+    const textBefore = socket.sentText.length;
+    ctrl.setInputMode('ptt');
+    for (let i = 0; i < 4; i++) ctrl.handleMicChunk(sineInt16(frame100ms, 0.2));
+    for (let i = 0; i < 8; i++) ctrl.handleMicChunk(silenceInt16(frame100ms));
+    expect(socket.sentBinary.length).toBe(binBefore);
+    expect(socket.sentText.slice(textBefore)).toEqual([{ type: 'media.clear', audio: true }]);
+
+    // Hold PTT -> send chunks -> release -> commits cleanly
+    ctrl.beginPtt();
+    ctrl.handleMicChunk(sineInt16(frame100ms, 0.2));
+    ctrl.handleMicChunk(sineInt16(frame100ms, 0.2));
+    ctrl.endPtt();
+    expect(socket.sentBinary.length).toBe(binBefore + 2);
+    expect(socket.sentText.slice(textBefore)).toContainEqual({
+      type: 'input.commit',
+      include_video: false,
+      thinking: true,
+      tools: true,
+    });
+
+    // Live settings toggle sends call.settings over WS
+    ctrl.updateSettings({ thinking: false, tools: false, model: 'other-omni' });
+    expect(socket.sentText).toContainEqual({
+      type: 'call.settings',
+      thinking: false,
+      tools: false,
+      model: 'other-omni',
+    });
+
+    await ctrl.end();
+  });
+
+  it('MockChatBackend exposes calls capabilities and completes a simulated live call turn', async () => {
+    const mock = new MockChatBackend();
+    const caps = await mock.capabilities();
+    expect(caps.calls?.enabled).toBe(true);
+    expect(caps.calls?.protocol_version).toBe(CALL_PROTOCOL_VERSION);
+
+    const conv = await mock.createConversation();
+    const ctrl = new CallSessionController({
+      backend: mock,
+      createAudio: () => ({
+        startMic: async () => undefined,
+        stopMic: () => undefined,
+        setMicMuted: () => undefined,
+        enqueuePcm: () => undefined,
+        flush: () => undefined,
+        setSpeakerMuted: () => undefined,
+        setVolume: () => undefined,
+        isPlaying: () => false,
+        dispose: () => undefined,
+      }),
+      createCapture: () => ({
+        cameraStream: null,
+        screenStream: null,
+        activeStream: null,
+        pipStream: null,
+        facingMode: 'user',
+        cameraDeviceId: null,
+        listDevices: async () => ({ cameras: [], mics: [] }),
+        startCamera: async () => ({} as MediaStream),
+        stopCamera: () => undefined,
+        flipCamera: async () => null,
+        startScreen: async () => ({} as MediaStream),
+        stopScreen: () => undefined,
+        startSampling: () => undefined,
+        stopSampling: () => undefined,
+        captureNow: async () => null,
+        dispose: () => undefined,
+      }),
+      pingIntervalMs: 0,
+    });
+
+    await ctrl.start(conv.id, { mode: 'audio', video_enabled: false });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ctrl.snapshot.phase).toBe('listening');
+
+    await ctrl.sendText('Hello mock call');
+    await new Promise((r) => setTimeout(r, 600));
+    expect(ctrl.snapshot.turnsCompleted).toBe(1);
+    expect(ctrl.snapshot.transcript.some((t) => t.role === 'assistant' && t.text.includes('Hello mock call'))).toBe(true);
+
+    await ctrl.end();
+    expect(ctrl.snapshot.phase).toBe('ended');
+  });
+
+  it('RemoteChatBackend.callWsUrl resolves relative ws_path against location', () => {
+    const prev = globalThis.location;
+    Object.defineProperty(globalThis, 'location', {
+      value: { protocol: 'https:', host: 'tandem.example', origin: 'https://tandem.example' },
+      configurable: true,
+    });
+    try {
+      const remote = new RemoteChatBackend();
+      expect(remote.callWsUrl('/v1/chat-app/conversations/c1/calls/k1/ws')).toBe(
+        'wss://tandem.example/v1/chat-app/conversations/c1/calls/k1/ws',
+      );
+      expect(remote.callWsUrl('wss://already.example/ws')).toBe('wss://already.example/ws');
+    } finally {
+      Object.defineProperty(globalThis, 'location', { value: prev, configurable: true });
+    }
+  });
+});
+
+// ---- 6. Astra 6.3 regression tests: media leak, stale media clear, remote epoch advance ------
+
+function makeFakeTrack(kind: 'audio' | 'video') {
+  return {
+    kind,
+    enabled: true,
+    onended: null as (() => void) | null,
+    stop: vi.fn(),
+    getSettings: () => ({ deviceId: `${kind}-dev-1` }),
+  };
+}
+
+function makeFakeStream(kind: 'audio' | 'video') {
+  const track = makeFakeTrack(kind);
+  const stream = {
+    getTracks: () => [track],
+    getAudioTracks: () => (kind === 'audio' ? [track] : []),
+    getVideoTracks: () => (kind === 'video' ? [track] : []),
+  } as unknown as MediaStream;
+  return { stream, track };
+}
+
+describe('Astra 6.3 regressions: teardown, async media races, media.clear, and remote epoch flush', () => {
+  it('stops mic and camera tracks when server sends ended BEFORE ws.onclose (and on ws.onerror)', async () => {
+    const { ctrl, socket, audio, capture } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'video', video_enabled: true });
+    socket.onopen?.();
+    expect(audio.disposed).toBe(false);
+    expect(capture.disposed).toBe(false);
+
+    // Server sends authoritative `ended` BEFORE ws.onclose fires
+    socket.emitServerJson({ type: 'state', state: 'ended', epoch: 1, detail: 'remote_ended' });
+    expect(ctrl.snapshot.phase).toBe('ended');
+    expect(audio.disposed).toBe(true);
+    expect(capture.disposed).toBe(true);
+    expect(socket.closed).toBe(true);
+
+    // Triggering ws.onclose afterwards must remain safe and idempotent
+    socket.onclose?.();
+    expect(ctrl.snapshot.cameraOn).toBe(false);
+    expect(ctrl.snapshot.micReady).toBe(false);
+
+    // Also verify ws.onerror disposes media & socket immediately
+    const rig2 = makeSessionRig();
+    await rig2.ctrl.start('conv_01', { mode: 'video', video_enabled: true });
+    rig2.socket.onopen?.();
+    rig2.socket.onerror?.();
+    expect(rig2.ctrl.snapshot.phase).toBe('error');
+    expect(rig2.audio.disposed).toBe(true);
+    expect(rig2.capture.disposed).toBe(true);
+    expect(rig2.socket.closed).toBe(true);
+  });
+
+  it('stops tracks immediately when pending getUserMedia / getDisplayMedia resolves AFTER end()', async () => {
+    let resolveMic!: (s: MediaStream) => void;
+    let resolveCam!: (s: MediaStream) => void;
+    let resolveScreen!: (s: MediaStream) => void;
+
+    const micDeferred = new Promise<MediaStream>((r) => {
+      resolveMic = r;
+    });
+    const camDeferred = new Promise<MediaStream>((r) => {
+      resolveCam = r;
+    });
+    const screenDeferred = new Promise<MediaStream>((r) => {
+      resolveScreen = r;
+    });
+
+    const prevNav = globalThis.navigator;
+    const prevWin = globalThis.window;
+    const closeCtxSpy = vi.fn(async () => undefined);
+    class FakeAudioContext {
+      state = 'running';
+      sampleRate = 48000;
+      destination = {};
+      audioWorklet: { addModule: () => Promise<void> } = { addModule: vi.fn(async () => undefined) };
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({ onaudioprocess: null, connect: vi.fn(), disconnect: vi.fn() }));
+      resume = vi.fn(async () => undefined);
+      close = closeCtxSpy;
+    }
+
+    Object.defineProperty(globalThis, 'window', {
+      value: { isSecureContext: true, AudioContext: FakeAudioContext, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn((c: { audio?: unknown; video?: unknown }) => (c.video ? camDeferred : micDeferred)),
+          getDisplayMedia: vi.fn(() => screenDeferred),
+          enumerateDevices: vi.fn(async () => []),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const audioEngine = new CallAudioEngine();
+      const captureCtrl = new CallMediaCapture();
+      const socket = new FakeSocket();
+      const sessionView: CallSessionView = {
+        call_id: 'call_race',
+        conversation_id: 'conv_01',
+        ws_path: '/v1/chat-app/conversations/conv_01/calls/call_race/ws',
+        model: 'qwen-omni',
+        node: 'node-a',
+        status: 'active',
+        state: 'listening',
+        epoch: 0,
+        mode: 'video',
+        voice: null,
+        thinking: true,
+        tools_enabled: true,
+        video_enabled: true,
+        speak_tool_cues: true,
+        tts_available: true,
+        audio_in: true,
+        protocol_version: CALL_PROTOCOL_VERSION,
+        started_at: new Date().toISOString(),
+        ended_at: null,
+        turns: [],
+      };
+      const backend = {
+        kind: 'remote' as const,
+        startCall: vi.fn(async () => sessionView),
+        getCall: vi.fn(async () => sessionView),
+        cancelCall: vi.fn(async () => ({ call_id: 'call_race', epoch: 1, state: 'listening' })),
+        endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+        callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+      } as unknown as ChatBackend;
+
+      const ctrl = new CallSessionController({
+        backend,
+        createSocket: () => socket,
+        createAudio: () => audioEngine,
+        createCapture: () => captureCtrl,
+        pingIntervalMs: 0,
+      });
+
+      // Kick off start() (which awaits getUserMedia for mic) AND also pending camera & screen acquisitions
+      const startPromise = ctrl.start('conv_01', { mode: 'video', video_enabled: true });
+      const camPromise = captureCtrl.startCamera();
+      const screenPromise = captureCtrl.startScreen();
+
+      // Wait one microtask so startCall resolves and getUserMedia/getDisplayMedia are in flight
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Hang up BEFORE any media promise resolves!
+      await ctrl.end();
+
+      // Now all three pending media promises resolve late
+      const fakeMic = makeFakeStream('audio');
+      const fakeCam = makeFakeStream('video');
+      const fakeScreen = makeFakeStream('video');
+      resolveMic(fakeMic.stream);
+      resolveCam(fakeCam.stream);
+      resolveScreen(fakeScreen.stream);
+
+      await Promise.all([startPromise, camPromise, screenPromise]);
+
+      // Every single resolved track MUST have been stopped immediately!
+      expect(fakeMic.track.stop).toHaveBeenCalledTimes(1);
+      expect(fakeCam.track.stop).toHaveBeenCalledTimes(1);
+      expect(fakeScreen.track.stop).toHaveBeenCalledTimes(1);
+      expect(captureCtrl.cameraStream).toBeNull();
+      expect(captureCtrl.screenStream).toBeNull();
+
+      // Also verify pending audioWorklet.addModule resolving AFTER dispose() stops tracks & closes AudioContext
+      let resolveAddModule!: () => void;
+      const addModuleDeferred = new Promise<void>((r) => {
+        resolveAddModule = r;
+      });
+      const workletMic = makeFakeStream('audio');
+      const workletCloseSpy = vi.fn(async () => undefined);
+      class WorkletAudioContext extends FakeAudioContext {
+        audioWorklet = { addModule: vi.fn(() => addModuleDeferred) };
+        close = workletCloseSpy;
+      }
+      const prevWorkletNode = (globalThis as unknown as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+      Object.defineProperty(globalThis, 'AudioWorkletNode', { value: vi.fn(), configurable: true });
+      Object.defineProperty(globalThis, 'window', {
+        value: { isSecureContext: true, AudioContext: WorkletAudioContext, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          mediaDevices: {
+            getUserMedia: vi.fn(async () => workletMic.stream),
+            enumerateDevices: vi.fn(async () => []),
+          },
+        },
+        configurable: true,
+      });
+      try {
+        const audio2 = new CallAudioEngine();
+        const micStart = audio2.startMic();
+        await Promise.resolve();
+        await Promise.resolve();
+        audio2.dispose();
+        resolveAddModule();
+        await micStart;
+        expect(workletMic.track.stop).toHaveBeenCalled();
+        expect(workletCloseSpy).toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, 'AudioWorkletNode', { value: prevWorkletNode, configurable: true });
+      }
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  it('clears server video/audio buffers when screen share stops (UI or track.onended), camera turns off, or mic mutes', async () => {
+    const prevNav = globalThis.navigator;
+    const prevWin = globalThis.window;
+    const fakeScreen = makeFakeStream('video');
+    const fakeCam = makeFakeStream('video');
+    Object.defineProperty(globalThis, 'window', {
+      value: { isSecureContext: true, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn(async () => fakeCam.stream),
+          getDisplayMedia: vi.fn(async () => fakeScreen.stream),
+          enumerateDevices: vi.fn(async () => []),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const socket = new FakeSocket();
+      let captureRef!: CallMediaCapture;
+      const sessionView: CallSessionView = {
+        call_id: 'call_media',
+        conversation_id: 'conv_01',
+        ws_path: '/v1/chat-app/conversations/conv_01/calls/call_media/ws',
+        model: 'qwen-omni',
+        node: 'node-a',
+        status: 'active',
+        state: 'listening',
+        epoch: 0,
+        mode: 'audio',
+        voice: null,
+        thinking: true,
+        tools_enabled: true,
+        video_enabled: false,
+        speak_tool_cues: true,
+        tts_available: true,
+        audio_in: true,
+        protocol_version: CALL_PROTOCOL_VERSION,
+        started_at: new Date().toISOString(),
+        ended_at: null,
+        turns: [],
+      };
+      const backend = {
+        kind: 'remote' as const,
+        startCall: vi.fn(async () => sessionView),
+        getCall: vi.fn(async () => sessionView),
+        cancelCall: vi.fn(async () => ({ call_id: 'call_media', epoch: 1, state: 'listening' })),
+        endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+        callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+      } as unknown as ChatBackend;
+
+      const ctrl = new CallSessionController({
+        backend,
+        createSocket: () => socket,
+        createAudio: () => ({
+          startMic: async () => undefined,
+          stopMic: () => undefined,
+          setMicMuted: () => undefined,
+          enqueuePcm: () => undefined,
+          flush: () => undefined,
+          setSpeakerMuted: () => undefined,
+          setVolume: () => undefined,
+          isPlaying: () => false,
+          dispose: () => undefined,
+        }),
+        createCapture: (opts) => {
+          captureRef = new CallMediaCapture(opts);
+          return captureRef;
+        },
+        pingIntervalMs: 0,
+      });
+
+      await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+      socket.onopen?.();
+
+      // 1. Start screen share, then stop via browser native track.onended
+      await ctrl.toggleScreen(true);
+      expect(ctrl.snapshot.screenOn).toBe(true);
+      expect(ctrl.snapshot.videoEnabled).toBe(true);
+      const sentBeforeEnded = socket.sentText.length;
+      fakeScreen.track.onended?.();
+      expect(ctrl.snapshot.screenOn).toBe(false);
+      expect(ctrl.snapshot.videoEnabled).toBe(false);
+      expect(socket.sentText.slice(sentBeforeEnded)).toContainEqual({
+        type: 'call.settings',
+        video_enabled: false,
+        clear_video: true,
+      });
+      expect(socket.sentText.slice(sentBeforeEnded)).toContainEqual({
+        type: 'media.clear',
+        video: true,
+      });
+
+      // 2. Start camera, then turn off via toggleCamera(false)
+      await ctrl.toggleCamera(true);
+      expect(ctrl.snapshot.cameraOn).toBe(true);
+      expect(ctrl.snapshot.videoEnabled).toBe(true);
+      const sentBeforeCamOff = socket.sentText.length;
+      await ctrl.toggleCamera(false);
+      expect(ctrl.snapshot.cameraOn).toBe(false);
+      expect(ctrl.snapshot.videoEnabled).toBe(false);
+      expect(socket.sentText.slice(sentBeforeCamOff)).toContainEqual({
+        type: 'call.settings',
+        video_enabled: false,
+        clear_video: true,
+      });
+      expect(socket.sentText.slice(sentBeforeCamOff)).toContainEqual({
+        type: 'media.clear',
+        video: true,
+      });
+
+      // 3. Mute mic -> flushes local pre-roll and sends media.clear(audio: true)
+      const sentBeforeMute = socket.sentText.length;
+      ctrl.setMicMuted(true);
+      expect(socket.sentText.slice(sentBeforeMute)).toContainEqual({
+        type: 'media.clear',
+        audio: true,
+      });
+
+      await ctrl.end();
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  it('flushes playback and drops late epoch-1 0x03 audio frames when server remotely advances epoch 1 -> 2', async () => {
+    const { ctrl, socket, audio } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+    socket.onopen?.();
+
+    // Turn 1 begins and plays epoch 1 audio
+    socket.emitServerJson({
+      type: 'turn.start',
+      turn_id: 't1',
+      epoch: 1,
+      user_message_id: 'm_u1',
+      has_audio: true,
+      frames_attached: 0,
+    });
+    socket.emitServerJson({ type: 'tts.start', epoch: 1, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(1);
+
+    // Server remotely interrupts (e.g. REST cancel or another client) -> advances epoch 1 -> 2 via `state`
+    const flushesBefore = audio.flushed;
+    socket.emitServerJson({ type: 'state', state: 'listening', epoch: 2 });
+    expect(audio.flushed).toBe(flushesBefore + 1);
+    expect(ctrl.snapshot.epoch).toBe(2);
+
+    // Late epoch-1 binary 0x03 audio frames MUST be dropped!
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(1);
+
+    // Epoch-2 binary 0x03 audio frame IS accepted
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(2);
+
+    // Remote advance via tts.start epoch 3 ALSO flushes and drops epoch-2 audio
+    const flushesBefore3 = audio.flushed;
+    socket.emitServerJson({ type: 'tts.start', epoch: 3, sample_rate: TTS_SAMPLE_RATE });
+    expect(audio.flushed).toBe(flushesBefore3 + 1);
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(480, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(audio.enqueued).toHaveLength(2);
+
+    await ctrl.end();
+  });
+
+  // Round-2 P0 #2: mic track stopped immediately while suspended AudioContext.resume() never settles
+  it('stops mic track and closes AudioContext immediately when dispose()/end() runs during hanging AudioContext.resume()', async () => {
+    const prevNav = globalThis.navigator;
+    const prevWin = globalThis.window;
+
+    const resumeCalled = vi.fn(() => new Promise<void>(() => {})); // never resolves!
+    const closeSpy = vi.fn(async () => undefined);
+    const fakeMic = makeFakeStream('audio');
+
+    class SuspendedAudioContext {
+      state = 'suspended';
+      sampleRate = 48000;
+      destination = {};
+      audioWorklet = { addModule: vi.fn(async () => undefined) };
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({ onaudioprocess: null, connect: vi.fn(), disconnect: vi.fn() }));
+      resume = resumeCalled;
+      close = closeSpy;
+    }
+
+    Object.defineProperty(globalThis, 'window', {
+      value: { isSecureContext: true, AudioContext: SuspendedAudioContext, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn(async () => fakeMic.stream),
+          enumerateDevices: vi.fn(async () => []),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      // 1. Direct CallAudioEngine.dispose() during hanging ctx.resume()
+      const audio = new CallAudioEngine();
+      void audio.startMic();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(resumeCalled).toHaveBeenCalledTimes(1);
+
+      audio.dispose();
+      expect(fakeMic.track.stop).toHaveBeenCalledTimes(1);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      // 2. CallSessionController.end() while start() is suspended in ctx.resume()
+      const fakeMic2 = makeFakeStream('audio');
+      const closeSpy2 = vi.fn(async () => undefined);
+      const resumeCalled2 = vi.fn(() => new Promise<void>(() => {}));
+      class SuspendedAudioContext2 extends SuspendedAudioContext {
+        resume = resumeCalled2;
+        close = closeSpy2;
+      }
+      Object.defineProperty(globalThis, 'window', {
+        value: { isSecureContext: true, AudioContext: SuspendedAudioContext2, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          mediaDevices: {
+            getUserMedia: vi.fn(async () => fakeMic2.stream),
+            enumerateDevices: vi.fn(async () => []),
+          },
+        },
+        configurable: true,
+      });
+
+      const socket = new FakeSocket();
+      const sessionView: CallSessionView = {
+        call_id: 'call_suspend',
+        conversation_id: 'conv_01',
+        ws_path: '/v1/chat-app/conversations/conv_01/calls/call_suspend/ws',
+        model: 'qwen-omni',
+        node: 'node-a',
+        status: 'active',
+        state: 'listening',
+        epoch: 0,
+        mode: 'audio',
+        voice: null,
+        thinking: true,
+        tools_enabled: true,
+        video_enabled: false,
+        speak_tool_cues: true,
+        tts_available: true,
+        audio_in: true,
+        protocol_version: CALL_PROTOCOL_VERSION,
+        started_at: new Date().toISOString(),
+        ended_at: null,
+        turns: [],
+      };
+      const backend = {
+        kind: 'remote' as const,
+        startCall: vi.fn(async () => sessionView),
+        getCall: vi.fn(async () => sessionView),
+        cancelCall: vi.fn(async () => ({ call_id: 'call_suspend', epoch: 1, state: 'listening' })),
+        endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+        callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+      } as unknown as ChatBackend;
+
+      const ctrl = new CallSessionController({
+        backend,
+        createSocket: () => socket,
+        createAudio: (cbs) => new CallAudioEngine(cbs),
+        pingIntervalMs: 0,
+      });
+      void ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(resumeCalled2).toHaveBeenCalledTimes(1);
+
+      await ctrl.end();
+      expect(fakeMic2.track.stop).toHaveBeenCalledTimes(1);
+      expect(closeSpy2).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  // Round-2 P0 #3: native screen share track.onended during in-flight toBlob drops stale JPEG
+  it('drops stale in-flight JPEG frame when native screen share track.onended fires during canvas.toBlob()', async () => {
+    const prevNav = globalThis.navigator;
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+
+    const fakeScreen = makeFakeStream('video');
+    let pendingToBlobCb: ((blob: Blob | null) => void) | null = null;
+
+    const fakeVideo = {
+      muted: false,
+      playsInline: false,
+      autoplay: false,
+      srcObject: null as MediaStream | null,
+      readyState: 4,
+      videoWidth: 1280,
+      videoHeight: 720,
+      play: vi.fn(async () => undefined),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage: vi.fn() })),
+      toBlob: vi.fn((cb: (blob: Blob | null) => void) => {
+        pendingToBlobCb = cb;
+      }),
+    };
+
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: vi.fn((tag: string) => (tag === 'video' ? fakeVideo : fakeCanvas)),
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { isSecureContext: true, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getDisplayMedia: vi.fn(async () => fakeScreen.stream),
+          enumerateDevices: vi.fn(async () => []),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const socket = new FakeSocket();
+      let captureRef!: CallMediaCapture;
+      const sessionView: CallSessionView = {
+        call_id: 'call_blob_race',
+        conversation_id: 'conv_01',
+        ws_path: '/v1/chat-app/conversations/conv_01/calls/call_blob_race/ws',
+        model: 'qwen-omni',
+        node: 'node-a',
+        status: 'active',
+        state: 'listening',
+        epoch: 0,
+        mode: 'audio',
+        voice: null,
+        thinking: true,
+        tools_enabled: true,
+        video_enabled: false,
+        speak_tool_cues: true,
+        tts_available: true,
+        audio_in: true,
+        protocol_version: CALL_PROTOCOL_VERSION,
+        started_at: new Date().toISOString(),
+        ended_at: null,
+        turns: [],
+      };
+      const backend = {
+        kind: 'remote' as const,
+        startCall: vi.fn(async () => sessionView),
+        getCall: vi.fn(async () => sessionView),
+        cancelCall: vi.fn(async () => ({ call_id: 'call_blob_race', epoch: 1, state: 'listening' })),
+        endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+        callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+      } as unknown as ChatBackend;
+
+      const ctrl = new CallSessionController({
+        backend,
+        createSocket: () => socket,
+        createAudio: () => ({
+          startMic: async () => undefined,
+          stopMic: () => undefined,
+          setMicMuted: () => undefined,
+          enqueuePcm: () => undefined,
+          flush: () => undefined,
+          setSpeakerMuted: () => undefined,
+          setVolume: () => undefined,
+          isPlaying: () => false,
+          dispose: () => undefined,
+        }),
+        createCapture: (opts) => {
+          captureRef = new CallMediaCapture(opts);
+          return captureRef;
+        },
+        pingIntervalMs: 0,
+      });
+
+      await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+      socket.onopen?.();
+      await ctrl.toggleScreen(true);
+      expect(ctrl.snapshot.screenOn).toBe(true);
+
+      // Start a captureNow() (via commitInput) so canvas.toBlob is in flight
+      const commitPromise = ctrl.commitInput('Describe my screen');
+      expect(pendingToBlobCb).not.toBeNull();
+
+      // Native browser "Stop sharing" fires track.onended WHILE toBlob is still in flight!
+      fakeScreen.track.onended?.();
+      expect(ctrl.snapshot.screenOn).toBe(false);
+      expect(ctrl.snapshot.videoEnabled).toBe(false);
+
+      // Now toBlob finishes with stale screen JPEG bytes
+      const staleBytes = new Uint8Array([0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+      const fakeBlob = {
+        arrayBuffer: vi.fn(async () => staleBytes.buffer),
+      } as unknown as Blob;
+      pendingToBlobCb!(fakeBlob);
+
+      await commitPromise;
+
+      // Stale JPEG MUST have been dropped completely (never encoded/sent as 0x02 binary frame!)
+      expect(socket.sentBinary).toHaveLength(0);
+      expect(ctrl.snapshot.framesSent).toBe(0);
+      expect(fakeBlob.arrayBuffer).not.toHaveBeenCalled();
+
+      await ctrl.end();
+    } finally {
+      Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  // Round-2 P1 #4: camera switch and screen-stop-with-camera-active keep server video_enabled: true
+  it('sends media.clear and call.settings(video_enabled: true) on camera switch and when screen stops while camera remains active', async () => {
+    const prevNav = globalThis.navigator;
+    const prevWin = globalThis.window;
+
+    function makeCamStream(devId: string) {
+      const track = {
+        kind: 'video' as const,
+        enabled: true,
+        onended: null as (() => void) | null,
+        stop: vi.fn(),
+        getSettings: () => ({ deviceId: devId }),
+      };
+      const stream = {
+        getTracks: () => [track],
+        getAudioTracks: () => [],
+        getVideoTracks: () => [track],
+      } as unknown as MediaStream;
+      return { stream, track };
+    }
+
+    const cam1 = makeCamStream('cam-1');
+    const cam2 = makeCamStream('cam-2');
+    const screen = makeFakeStream('video');
+    let camCalls = 0;
+
+    Object.defineProperty(globalThis, 'window', {
+      value: { isSecureContext: true, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn(async (c: { video?: { deviceId?: { exact?: string } } }) => {
+            camCalls += 1;
+            if (c.video?.deviceId?.exact === 'cam-2' || camCalls > 1) return cam2.stream;
+            return cam1.stream;
+          }),
+          getDisplayMedia: vi.fn(async () => screen.stream),
+          enumerateDevices: vi.fn(async () => [
+            { kind: 'videoinput', deviceId: 'cam-1', label: 'Front Camera' },
+            { kind: 'videoinput', deviceId: 'cam-2', label: 'Rear Camera' },
+          ]),
+        },
+      },
+      configurable: true,
+    });
+
+    try {
+      const socket = new FakeSocket();
+      const sessionView: CallSessionView = {
+        call_id: 'call_cam_switch',
+        conversation_id: 'conv_01',
+        ws_path: '/v1/chat-app/conversations/conv_01/calls/call_cam_switch/ws',
+        model: 'qwen-omni',
+        node: 'node-a',
+        status: 'active',
+        state: 'listening',
+        epoch: 0,
+        mode: 'video',
+        voice: null,
+        thinking: true,
+        tools_enabled: true,
+        video_enabled: true,
+        speak_tool_cues: true,
+        tts_available: true,
+        audio_in: true,
+        protocol_version: CALL_PROTOCOL_VERSION,
+        started_at: new Date().toISOString(),
+        ended_at: null,
+        turns: [],
+      };
+      const backend = {
+        kind: 'remote' as const,
+        startCall: vi.fn(async () => sessionView),
+        getCall: vi.fn(async () => sessionView),
+        cancelCall: vi.fn(async () => ({ call_id: 'call_cam_switch', epoch: 1, state: 'listening' })),
+        endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+        callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+      } as unknown as ChatBackend;
+
+      const ctrl = new CallSessionController({
+        backend,
+        createSocket: () => socket,
+        createAudio: () => ({
+          startMic: async () => undefined,
+          stopMic: () => undefined,
+          setMicMuted: () => undefined,
+          enqueuePcm: () => undefined,
+          flush: () => undefined,
+          setSpeakerMuted: () => undefined,
+          setVolume: () => undefined,
+          isPlaying: () => false,
+          dispose: () => undefined,
+        }),
+        createCapture: (opts) => new CallMediaCapture(opts),
+        pingIntervalMs: 0,
+      });
+
+      await ctrl.start('conv_01', { mode: 'video', video_enabled: true });
+      socket.onopen?.();
+      expect(ctrl.snapshot.cameraOn).toBe(true);
+      expect(ctrl.snapshot.selectedCameraId).toBe('cam-1');
+
+      // 1. Switch camera from cam-1 -> cam-2
+      const beforeSwitch = socket.sentText.length;
+      await ctrl.switchCamera('cam-2');
+      const switchMsgs = socket.sentText.slice(beforeSwitch) as Array<{ type: string; video?: boolean; video_enabled?: boolean }>;
+
+      expect(cam1.track.stop).toHaveBeenCalledTimes(1);
+      expect(ctrl.snapshot.cameraOn).toBe(true);
+      expect(ctrl.snapshot.videoEnabled).toBe(true);
+      expect(ctrl.snapshot.selectedCameraId).toBe('cam-2');
+      expect(switchMsgs).toContainEqual({ type: 'media.clear', video: true });
+      // Must NEVER leave server video_enabled=false; last video_enabled setting MUST be true!
+      const videoSettings = switchMsgs.filter((m) => m.type === 'call.settings' && m.video_enabled !== undefined);
+      expect(videoSettings.length).toBeGreaterThanOrEqual(1);
+      expect(videoSettings[videoSettings.length - 1].video_enabled).toBe(true);
+
+      // 2. Start screen share alongside cam-2, then stop screen share natively -> camera stays active & server stays enabled!
+      await ctrl.toggleScreen(true);
+      expect(ctrl.snapshot.screenOn).toBe(true);
+      expect(ctrl.snapshot.cameraOn).toBe(true);
+
+      const beforeScreenStop = socket.sentText.length;
+      screen.track.onended?.();
+      const stopScreenMsgs = socket.sentText.slice(beforeScreenStop) as Array<{ type: string; video?: boolean; video_enabled?: boolean }>;
+
+      expect(ctrl.snapshot.screenOn).toBe(false);
+      expect(ctrl.snapshot.cameraOn).toBe(true);
+      expect(ctrl.snapshot.videoEnabled).toBe(true);
+      expect(stopScreenMsgs).toContainEqual({ type: 'media.clear', video: true });
+      expect(stopScreenMsgs).toContainEqual({ type: 'call.settings', video_enabled: true });
+
+      await ctrl.end();
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  // Round-2 P1 #5: store.ts merges finalized message.created / message.updated into streaming placeholder
+  it('applyEvent updates an existing streaming placeholder in place when finalized message.created arrives', () => {
+    const baseConv: Conversation = {
+      id: 'c_live',
+      title: 'Live call',
+      created_at: '2026-10-11T10:00:00Z',
+      updated_at: '2026-10-11T10:00:01Z',
+      pinned: false,
+      archived: false,
+      folder_id: null,
+      status: 'idle',
+      preview: 'Hey there',
+      model: 'minicpm-o-4.5',
+      profile: null,
+      turns: 0,
+      version: 1,
+      unread: false,
+      head_id: 'a_call_1',
+      ui: { panes: [], active: null, split: 0.6 },
+      seq: '1',
+      messages: [
+        {
+          id: 'u_call_1',
+          role: 'user',
+          created_at: '2026-10-11T10:00:00Z',
+          parent_id: null,
+          run_id: null,
+          parts: [{ type: 'text', text: 'Hey there' }],
+          status: 'done',
+        },
+        {
+          id: 'a_call_1',
+          role: 'assistant',
+          created_at: '2026-10-11T10:00:01Z',
+          parent_id: 'u_call_1',
+          run_id: null,
+          parts: [],
+          status: 'streaming',
+        },
+      ],
+      settings: {
+        model: 'minicpm-o-4.5',
+        profile: null,
+        effort: 'auto',
+        thinking: true,
+        tools: [],
+        packages: [],
+        packages_blocked: [],
+        packages_mode: 'auto',
+        mcp: [],
+        prompt_id: null,
+        policies: {},
+        auto_accept_edits: false,
+        max_steps: 20,
+        sandbox_network: 'off',
+      },
+      run: null,
+      context: {
+        window: 65536,
+        used: 0,
+        parts: [],
+        compact_at: 50000,
+        cache: { warm: 0, cold: 0, cold_eta_ms: null, source: 'none', slot: null },
+        harness: null,
+        memory: { kv_bytes: null, resident_bytes: null, sandbox_disk_bytes: null },
+        model: { name: 'minicpm-o-4.5', profile: null, weights: 'FP16', drafter: null, max_len: 65536, effort: 'auto', thinking: true },
+      },
+      sandbox: { state: 'stopped', image: '', cwd: '/', cpus: 1, memory_bytes: 0, memory_limit_bytes: 1, disk_bytes: 0, disk_limit_bytes: 1, network: 'off', allowlist: [], uptime_s: 0, error: null },
+      compactions: [],
+      usage: { turns: 0, prompt_tokens: 0, completion_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, tool_calls: 0, wall_s: 0 },
+      queue: [],
+    };
+
+    const stats: TurnStats = {
+      finish: 'stop',
+      ttft_ms: 150,
+      decode_tps: 42,
+      prompt_tokens: 20,
+      completion_tokens: 10,
+      reasoning_tokens: 0,
+      cached_tokens: 0,
+      tokens_per_round: null,
+      acceptance: null,
+      total_ms: 350,
+    };
+
+    // Finalized message.created for the same streaming placeholder ID updates it in place
+    const updated = applyEvent(baseConv, {
+      type: 'message.created',
+      message: {
+        id: 'a_call_1',
+        role: 'assistant',
+        created_at: '2026-10-11T10:00:02Z',
+        parent_id: 'u_call_1',
+        run_id: null,
+        parts: [{ type: 'text', text: 'Final finalized voice reply.' }],
+        status: 'done',
+        stats,
+      },
+    });
+
+    expect(updated.messages).toHaveLength(2);
+    expect(updated.messages[1].id).toBe('a_call_1');
+    expect(updated.messages[1].status).toBe('done');
+    expect(updated.messages[1].parts).toEqual([{ type: 'text', text: 'Final finalized voice reply.' }]);
+    expect(updated.messages[1].stats).toEqual(stats);
+    expect(updated.turns).toBe(1);
+
+    // Replaying a stale empty streaming message.created must NOT regress status or wipe parts
+    const afterStaleReplay = applyEvent(updated, {
+      type: 'message.created',
+      message: {
+        id: 'a_call_1',
+        role: 'assistant',
+        created_at: '2026-10-11T10:00:01Z',
+        parent_id: 'u_call_1',
+        run_id: null,
+        parts: [],
+        status: 'streaming',
+      },
+    });
+    expect(afterStaleReplay.messages[1].status).toBe('done');
+    expect(afterStaleReplay.messages[1].parts).toEqual([{ type: 'text', text: 'Final finalized voice reply.' }]);
+
+    // message.updated also updates in place cleanly
+    const afterMsgUpdated = applyEvent(baseConv, {
+      type: 'message.updated',
+      message: {
+        id: 'a_call_1',
+        role: 'assistant',
+        created_at: '2026-10-11T10:00:03Z',
+        parent_id: 'u_call_1',
+        run_id: null,
+        parts: [{ type: 'text', text: 'Updated via message.updated.' }],
+        status: 'stopped',
+      },
+    });
+    expect(afterMsgUpdated.messages).toHaveLength(2);
+    expect(afterMsgUpdated.messages[1].status).toBe('stopped');
+    expect(afterMsgUpdated.messages[1].parts).toEqual([{ type: 'text', text: 'Updated via message.updated.' }]);
+  });
+});

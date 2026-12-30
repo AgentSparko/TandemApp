@@ -8,6 +8,8 @@
 
 import type { StreamState } from '../lib/sse';
 import { VersionConflict, type ChatBackend, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
+import { CALL_PROTOCOL_VERSION, encodeTtsAudio, TTS_SAMPLE_RATE, type CallCancelView, type CallClientMsg, type CallServerMsg, type CallSessionView, type CallStartOptions } from './call-wire';
+import type { CallSocket } from './call-session';
 import { decideCall, modeOf } from './permission';
 import { ARTIFACTS, CAPABILITIES, COMPACTION, DEFAULT_SETTINGS, FILES, MCP, MODEL, OCEAN_TASKS, PACKAGES, PRESETS, PROMPTS, SEARCH_RESULTS, TOOLS, WEB_SEARCH, contextFor, iso, sandboxFor, taskResult, workerContext, workerMetrics } from './mock-data';
 import { applyEvent } from './store';
@@ -229,6 +231,7 @@ export class MockChatBackend implements ChatBackend {
   private presetList: Preset[] = PRESETS.map((p) => ({ ...p }));
   private scenario: string | null;
   private signedIn = true;
+  private calls = new Map<string, CallSessionView>();
   /** the conversation whose run was on before the tab opened */
   readonly attachedId = 'c_sync';
   /** the chat whose last answer was interrupted by a restart (Continue resumes it) */
@@ -1085,6 +1088,200 @@ export class MockChatBackend implements ChatBackend {
   }
   riskOf(tool: string): ToolRisk | undefined {
     return this.toolList.find((t) => t.id === tool)?.risk;
+  }
+
+  // ---- live video + voice calls (mock simulation) ---------------------------------------------
+
+  async startCall(id: string, opts: CallStartOptions = {}): Promise<CallSessionView> {
+    const st = this.get(id);
+    const callId = localId('call');
+    const mode = opts.mode === 'audio' ? 'audio' : 'video';
+    const view: CallSessionView = {
+      call_id: callId,
+      conversation_id: id,
+      ws_path: `/v1/chat-app/conversations/${encodeURIComponent(id)}/calls/${encodeURIComponent(callId)}/ws`,
+      model: opts.model || CAPABILITIES.calls?.default_model || st.settings.model,
+      node: 'mock-omni',
+      status: 'active',
+      state: 'listening',
+      epoch: 0,
+      mode,
+      voice: opts.voice ?? null,
+      thinking: opts.thinking ?? st.settings.thinking,
+      tools_enabled: opts.tools_enabled ?? true,
+      video_enabled: opts.video_enabled ?? mode === 'video',
+      speak_tool_cues: opts.speak_tool_cues ?? true,
+      tts_available: true,
+      audio_in: true,
+      modalities: { input: ['text', 'image', 'audio'], output: ['text', 'audio'], vision: true, audio_in: true, audio_out: true, tts: true, thinking: true, tools: true },
+      available_tools: this.toolList.filter((t) => t.enabled).map((t) => ({ name: t.name, description: t.description, risk: t.risk, source: t.source })),
+      protocol_version: CALL_PROTOCOL_VERSION,
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      turns: [],
+    };
+    this.calls.set(callId, view);
+    return { ...view };
+  }
+
+  async getCall(_id: string, callId: string): Promise<CallSessionView> {
+    const c = this.calls.get(callId);
+    if (!c) throw new Error(`no call ${callId}`);
+    return { ...c };
+  }
+
+  async cancelCall(_id: string, callId: string): Promise<CallCancelView> {
+    const c = this.calls.get(callId);
+    if (!c) throw new Error(`no call ${callId}`);
+    c.epoch += 1;
+    c.state = 'listening';
+    return { call_id: callId, epoch: c.epoch, state: c.state };
+  }
+
+  async endCall(_id: string, callId: string): Promise<CallSessionView> {
+    const c = this.calls.get(callId);
+    if (!c) throw new Error(`no call ${callId}`);
+    c.status = 'ended';
+    c.state = 'ended';
+    c.ended_at = new Date().toISOString();
+    return { ...c };
+  }
+
+  callWsUrl(wsPath: string): string {
+    return `ws://mock.example${wsPath}`;
+  }
+
+  openCallSocket(id: string, callId: string): CallSocket {
+    const session = this.calls.get(callId);
+    let readyState = 0;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const later = (ms: number, fn: () => void) => {
+      const t = setTimeout(() => {
+        if (readyState === 1) fn();
+      }, ms);
+      timers.push(t);
+    };
+    const emitJson = (msg: CallServerMsg) => {
+      if (readyState !== 1) return;
+      sock.onmessage?.({ data: JSON.stringify(msg) });
+    };
+    const emitTone = (epoch: number) => {
+      // Short gentle 440 Hz PCM16 pulse so mock playback meters animate cleanly
+      const samples = new Int16Array(Math.round(TTS_SAMPLE_RATE * 0.08));
+      for (let i = 0; i < samples.length; i++) {
+        const env = Math.sin((Math.PI * i) / samples.length);
+        samples[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / TTS_SAMPLE_RATE) * 2600 * env);
+      }
+      const pkt = encodeTtsAudio(epoch, TTS_SAMPLE_RATE, samples);
+      sock.onmessage?.({ data: pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength) as ArrayBuffer });
+    };
+    let activeEpoch = session?.epoch ?? 0;
+    const sock: CallSocket = {
+      get readyState() {
+        return readyState;
+      },
+      binaryType: 'arraybuffer',
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send(data) {
+        if (readyState !== 1 || typeof data !== 'string') return;
+        let msg: CallClientMsg;
+        try {
+          msg = JSON.parse(data) as CallClientMsg;
+        } catch {
+          return;
+        }
+        if (msg.type === 'ping') {
+          emitJson({ type: 'pong', t: msg.t });
+        } else if (msg.type === 'turn.cancel') {
+          activeEpoch += 1;
+          if (session) session.epoch = activeEpoch;
+          emitJson({ type: 'state', state: 'listening', epoch: activeEpoch });
+        } else if (msg.type === 'call.settings' && session) {
+          if (msg.thinking !== undefined) session.thinking = msg.thinking;
+          if (msg.tools !== undefined) session.tools_enabled = msg.tools;
+          if (msg.model) session.model = msg.model;
+          if (msg.video_enabled !== undefined) session.video_enabled = msg.video_enabled;
+          emitJson({
+            type: 'session.ready',
+            call_id: session.call_id,
+            conversation_id: id,
+            model: session.model,
+            node: session.node,
+            modalities: session.modalities,
+            thinking: session.thinking,
+            tools_enabled: session.tools_enabled,
+            video_enabled: session.video_enabled,
+            speak_tool_cues: session.speak_tool_cues,
+            tts_available: session.tts_available,
+            available_tools: session.available_tools,
+            protocol_version: CALL_PROTOCOL_VERSION,
+          });
+        } else if (msg.type === 'input.commit') {
+          activeEpoch += 1;
+          const ep = activeEpoch;
+          const turnId = localId('turn');
+          const prompt = msg.text?.trim() || '';
+          emitJson({ type: 'turn.start', turn_id: turnId, epoch: ep, user_message_id: localId('m'), has_audio: !prompt, frames_attached: msg.include_video ? 1 : 0 });
+          const wantThink = msg.thinking ?? session?.thinking ?? true;
+          const reply = prompt ? `Mock call received: "${prompt}". Everything looks clear on this end.` : 'I heard you clearly in mock live call mode. Thinking, tools, and barge-in are ready.';
+          let delay = 40;
+          if (wantThink) {
+            later(delay, () => {
+              if (activeEpoch !== ep) return;
+              emitJson({ type: 'state', state: 'thinking', epoch: ep });
+              emitJson({ type: 'thinking.delta', epoch: ep, text: 'Checking live context and formulating a brief spoken answer.' });
+            });
+            delay += 180;
+          }
+          later(delay, () => {
+            if (activeEpoch !== ep) return;
+            emitJson({ type: 'tts.start', epoch: ep, sample_rate: TTS_SAMPLE_RATE });
+            emitJson({ type: 'state', state: 'speaking', epoch: ep });
+            emitJson({ type: 'assistant.delta', epoch: ep, text: reply });
+            emitTone(ep);
+          });
+          later(delay + 260, () => {
+            if (activeEpoch !== ep) return;
+            emitJson({ type: 'tts.end', epoch: ep, ttfa_ms: 210, rtf: 0.28 });
+            emitJson({ type: 'turn.done', turn_id: turnId, epoch: ep, assistant_message_id: localId('m'), text: reply, reasoning: wantThink ? 'Checking live context and formulating a brief spoken answer.' : '', tool_calls: [], interrupted: false, ttfa_ms: 210, tts_rtf: 0.28 });
+            emitJson({ type: 'state', state: 'listening', epoch: ep });
+          });
+        }
+      },
+      close() {
+        if (readyState === 3) return;
+        readyState = 3;
+        timers.forEach(clearTimeout);
+        sock.onclose?.();
+      },
+    };
+    setTimeout(() => {
+      if (readyState !== 0) return;
+      readyState = 1;
+      sock.onopen?.();
+      if (session) {
+        emitJson({
+          type: 'session.ready',
+          call_id: session.call_id,
+          conversation_id: id,
+          model: session.model,
+          node: session.node,
+          modalities: session.modalities,
+          thinking: session.thinking,
+          tools_enabled: session.tools_enabled,
+          video_enabled: session.video_enabled,
+          speak_tool_cues: session.speak_tool_cues,
+          tts_available: session.tts_available,
+          available_tools: session.available_tools,
+          protocol_version: CALL_PROTOCOL_VERSION,
+        });
+        emitJson({ type: 'state', state: 'listening', epoch: activeEpoch });
+      }
+    }, 10);
+    return sock;
   }
 }
 

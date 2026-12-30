@@ -144,10 +144,13 @@ LAN lists it as "Spark owned by another TandemApp", never as one to pair.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
+import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -194,6 +197,119 @@ WINDOW_KINDS = ("terminal", "files", "editor", "diff", "markdown", "plan", "prev
                 "playground", "context")
 DOCKS = ("right", "bottom", "float", "min")
 ALIAS_MAX, TAGS_MAX, TAG_MAX, WINDOWS_MAX, PAGE_MAX = 40, 16, 32, 64, 80
+AVAILABILITY_POLICIES = ("always_on", "on_demand")
+MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+def wol_packet(mac: str) -> bytes:
+    """Build a standard 102-byte Wake-on-LAN magic packet for `XX:XX:XX:XX:XX:XX`."""
+    if not isinstance(mac, str) or not MAC_RE.fullmatch(mac.strip()):
+        raise ValueError(f"invalid MAC address {mac!r}")
+    raw = bytes.fromhex(mac.strip().replace(":", ""))
+    return b"\xff" * 6 + raw * 16
+
+
+def _directed_broadcast(ip: ipaddress.IPv4Address, *, proc_route: str = "/proc/net/route",
+                        ifaddrs=None) -> str | None:
+    """Derive the directed IPv4 broadcast address for `ip` from the matching local interface
+    subnet prefix/netmask (preferring the most specific prefix), or from Linux `/proc/net/route`.
+    Returns None when no matching local subnet mask is available."""
+    best: ipaddress.IPv4Network | None = None
+
+    def _consider(net: ipaddress.IPv4Network) -> None:
+        nonlocal best
+        if 0 < net.prefixlen < 32 and ip in net:
+            if best is None or net.prefixlen > best.prefixlen:
+                best = net
+
+    # 1. Local interface addresses/netmasks (works on Linux and macOS via psutil or injected list)
+    addrs = ifaddrs
+    if addrs is None:
+        try:
+            import psutil  # type: ignore
+            addrs = psutil.net_if_addrs()
+        except Exception:                                            # noqa: BLE001
+            addrs = None
+    if isinstance(addrs, dict):
+        for entries in addrs.values():
+            for ent in entries or ():
+                if getattr(ent, "family", None) != socket.AF_INET:
+                    continue
+                addr = getattr(ent, "address", None)
+                mask = getattr(ent, "netmask", None)
+                if not addr or not mask:
+                    continue
+                try:
+                    iface_ip = ipaddress.IPv4Address(addr)
+                    if iface_ip.is_loopback or iface_ip.is_unspecified:
+                        continue
+                    _consider(ipaddress.IPv4Network(f"{addr}/{mask}", strict=False))
+                except ValueError:
+                    continue
+
+    # 2. Linux /proc/net/route fallback when interface netmask list did not match
+    if best is None and proc_route:
+        try:
+            with open(proc_route, encoding="utf-8") as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            lines = []
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            try:
+                dest_raw = int(parts[1], 16)
+                flags = int(parts[3], 16)
+                mask_raw = int(parts[7], 16)
+            except ValueError:
+                continue
+            if not (flags & 0x1) or mask_raw == 0 or mask_raw == 0xFFFFFFFF:
+                continue
+            try:
+                dest_ip = ipaddress.IPv4Address(struct.pack("=I", dest_raw))
+                mask_ip = ipaddress.IPv4Address(struct.pack("=I", mask_raw))
+                if dest_ip.is_loopback:
+                    continue
+                _consider(ipaddress.IPv4Network(f"{dest_ip}/{mask_ip}", strict=False))
+            except ValueError:
+                continue
+
+    return str(best.broadcast_address) if best is not None else None
+
+
+def send_wol(mac: str, *, node_ip: str | None = None, port: int = 9,
+             sock_factory=None, ifaddrs=None, proc_route: str = "/proc/net/route") -> list[str]:
+    """Broadcast a Wake-on-LAN magic packet over UDP to `255.255.255.255` and a directed
+    broadcast derived from the local interface prefix/netmask (falling back to `/24` only when
+    no matching local netmask is available). Returns targets sent to."""
+    pkt = wol_packet(mac)
+    targets = ["255.255.255.255"]
+    if node_ip:
+        try:
+            ip = ipaddress.ip_address(node_ip.strip().strip("[]"))
+            if isinstance(ip, ipaddress.IPv4Address) and not ip.is_loopback and not ip.is_unspecified:
+                bcast = _directed_broadcast(ip, proc_route=proc_route, ifaddrs=ifaddrs)
+                if bcast is None:
+                    bcast = str(ipaddress.IPv4Network(f"{ip}/24", strict=False).broadcast_address)
+                if bcast not in targets:
+                    targets.append(bcast)
+        except ValueError:
+            pass
+    sent: list[str] = []
+    last_err: Exception | None = None
+    mk = sock_factory or (lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    with mk() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for dst in targets:
+            try:
+                s.sendto(pkt, (dst, int(port)))
+                sent.append(f"{dst}:{int(port)}")
+            except OSError as exc:
+                last_err = exc
+    if not sent:
+        raise FleetError(502, f"Wake-on-LAN broadcast failed: {last_err}", "wol_failed")
+    return sent
 
 
 class FleetError(Exception):
@@ -354,6 +470,7 @@ class Fleet:
         self._updater = None
         self._engine_updater = None
         self._mover = None
+        self.wol_sender = send_wol
 
     def trust(self):
         """The controller's side of node trust (proxy/fleettrust.py), its certificate made at
@@ -590,10 +707,16 @@ class Fleet:
                                 "restarts": getattr(p, "restarts", 0),
                                 "job": jobs.get(getattr(p, "via", None))})
             lease = row["lease_end_ms"]
+            policy = row.get("availability_policy") or "always_on"
+            expected_offline = (policy == "on_demand" and status == "off")
+            eff_status = "standby" if expected_offline else status
+            eff_text = "standby (on-demand host offline)" if expected_offline else text
             agent_ver = src.agent_version() if hasattr(src, "agent_version") else (src.version() or None)
             eng_ver = src.engine_version() if hasattr(src, "engine_version") else None
-            nodes.append({"id": row["id"], "alias": row["alias"], "status": status,
-                          "status_text": text, "temp": temp, "engines": engines,
+            nodes.append({"id": row["id"], "alias": row["alias"], "status": eff_status,
+                          "status_text": eff_text, "availability_policy": policy,
+                          "expected_offline": expected_offline,
+                          "temp": temp, "engines": engines,
                           "version": None if status == "off" else (agent_ver or None),
                           "engine_version": None if status == "off" else (eng_ver or None),
                           "lease_left": None if lease is None else (lease / 1000 - now) / 3600,
@@ -807,16 +930,87 @@ class Fleet:
             got = self.agents[row["id"]] = (key, self.agent_for(row, clock=self.clock))
         return got[1]
 
+    @staticmethod
+    def _gpu_summary(src, now: float) -> list[dict]:
+        """Compact per-GPU summary from cached sample/inventory without blocking on remote calls."""
+        raw: list[dict] = []
+        if isinstance(src, nodesource.AgentNode):
+            with src._lock:
+                latest = dict(src._latest) if isinstance(src._latest, dict) else None
+            if latest and isinstance(latest.get("gpus"), list):
+                for g in latest["gpus"]:
+                    if not isinstance(g, dict):
+                        continue
+                    item = nodemetrics.prune({
+                        "index": g.get("index"), "name": g.get("name"),
+                        "vendor": g.get("vendor"), "driver": g.get("driver"),
+                        "source": g.get("source"), "pci_bus_id": g.get("pci_bus_id"),
+                        "util": g.get("util"), "temp_c": g.get("temp_c"),
+                        "power_w": g.get("power_w"),
+                        "vram_total_gib": g.get("vram_total_gib"),
+                        "vram_used_gib": g.get("vram_used_gib"),
+                        "vram_free_gib": g.get("vram_free_gib"),
+                        "memory_unified": g.get("memory_unified"),
+                        "memory_source": g.get("memory_source"),
+                    })
+                    if item:
+                        raw.append(item)
+            elif isinstance(getattr(src, "_inv", None), dict):
+                for g in src._inv.get("gpus") or []:
+                    if not isinstance(g, dict):
+                        continue
+                    item = nodemetrics.prune({
+                        "index": g.get("index"), "name": g.get("name"),
+                        "vendor": g.get("vendor"), "driver": g.get("driver"),
+                        "source": g.get("source"), "pci_bus_id": g.get("pci_bus_id"),
+                        "vram_total_gib": g.get("memory_total_gib"),
+                        "memory_unified": g.get("memory_unified"),
+                        "memory_source": g.get("memory_source"),
+                    })
+                    if item:
+                        raw.append(item)
+        elif isinstance(src, nodesource.LocalNode):
+            h = src._last_host or src.host() or {}
+            fused = src.fused_gpus(now, h, watched=False)
+            for idx, g in enumerate(fused):
+                unified = g.get("memory_unified")
+                tot = g.get("memory_total_bytes")
+                used = g.get("memory_used_bytes")
+                free = g.get("memory_free_bytes")
+                if free is None and tot is not None and used is not None:
+                    free = max(0, tot - used)
+                msrc = g.get("memory_source")
+                item = nodemetrics.prune({
+                    "index": g.get("index", idx), "name": g.get("name"),
+                    "vendor": g.get("vendor"), "driver": g.get("driver"),
+                    "source": g.get("source"), "pci_bus_id": g.get("pci_bus_id"),
+                    "util": None if g.get("utilization") is None else round(g["utilization"] * 100.0, 2),
+                    "temp_c": g.get("temperature_c"), "power_w": g.get("power_w"),
+                    "vram_total_gib": None if tot is None else round(tot / GIB, 2),
+                    "vram_used_gib": None if used is None else round(used / GIB, 2),
+                    "vram_free_gib": None if free is None else round(free / GIB, 2),
+                    "memory_unified": unified, "memory_source": msrc,
+                })
+                if item:
+                    raw.append(item)
+        return raw
+
     def node_view(self, row: dict, now: float) -> dict:
         from proxy import fleetstate
         src = self.source(row)
         status, text = src.status()
+        policy = row.get("availability_policy") or "always_on"
+        wol_mac = row.get("wol_mac") or None
+        expected_offline = (policy == "on_demand" and status == "off")
+        if expected_offline:
+            status = "standby"
+            text = "standby (on-demand host offline)"
         inv = src.inventory()
         if inv.get("serial") is None:
             inv["serial"] = row["serial"]
         lease = row["lease_end_ms"]
         drain = self.ops.drain_view(row, src)
-        if drain is not None and status != "off":
+        if drain is not None and status not in ("off", "standby"):
             status = "draining"
             text = f"draining · {drain['inflight']} in flight" if drain["state"] == "draining" \
                 else "drained · nothing in flight"
@@ -831,6 +1025,9 @@ class Fleet:
                 "lease_end": None if lease is None else lease / 1000,
                 "cost_per_hour": row["cost_per_hour"], "inventory": inv,
                 "inventory_source": inv_src,
+                "availability_policy": policy, "wol_mac": wol_mac,
+                "expected_offline": expected_offline,
+                "gpus": self._gpu_summary(src, now),
                 "operational": operational, "capabilities": capabilities,
                 "pairing": pairing_view(row), "drain": drain}
 
@@ -870,8 +1067,10 @@ class Fleet:
     def patch_node(self, nid: str, body, who: str, now: float) -> dict:
         row = self._node_row(nid)
         if not isinstance(body, dict) or not body:
-            raise FleetError(400, "the body is an object with alias, colour, icon or tags")
-        _keys(body, ("alias", "colour", "icon", "tags"), (), "node")
+            raise FleetError(400, "the body is an object with alias, colour, icon, tags, "
+                                  "availability_policy or wol_mac")
+        _keys(body, ("alias", "colour", "icon", "tags", "availability_policy", "wol_mac"),
+              (), "node")
         others = [n for n in self.cfg.nodes() if n["id"] != nid]
         f = {}
         if "alias" in body:
@@ -900,7 +1099,34 @@ class Fleet:
                 raise FleetError(400, f"tags is a list of at most {TAGS_MAX} words of 1 to "
                                       f"{TAG_MAX} characters")
             f["tags"] = list(dict.fromkeys(x.strip() for x in t))
+        if "availability_policy" in body:
+            pol = body["availability_policy"]
+            if not isinstance(pol, str) or pol not in AVAILABILITY_POLICIES:
+                raise FleetError(400, "availability_policy is always_on or on_demand")
+            f["availability_policy"] = pol
+        if "wol_mac" in body:
+            mac = body["wol_mac"]
+            if mac is None:
+                f["wol_mac"] = None
+            elif isinstance(mac, str) and MAC_RE.fullmatch(mac.strip()):
+                f["wol_mac"] = mac.strip().upper()
+            else:
+                raise FleetError(400, "wol_mac is a MAC address XX:XX:XX:XX:XX:XX or null")
         return self.node_view(self.cfg.update_node(row["id"], f, who=who), now)
+
+    def wake_node(self, nid: str, who: str, now: float) -> dict:
+        """POST /v1/fleet/nodes/{id}/wake: send a UDP Wake-on-LAN magic packet to the node's
+        configured `wol_mac`."""
+        row = self._node_row(nid)
+        mac = row.get("wol_mac")
+        if not mac or not MAC_RE.fullmatch(mac):
+            raise FleetError(409, f"{row['alias']} has no Wake-on-LAN MAC address configured",
+                             "no_wol_mac")
+        self.wol_sender(mac, node_ip=row.get("address"))
+        self.store.add_event("node", nid, f"Wake-on-LAN sent to {row['alias']}",
+                             f"magic packet to {mac} by {who}", at=now)
+        self.log(f"[fleet] Wake-on-LAN sent to {row['alias']} ({nid}, {mac}) by {who}")
+        return {"ok": True, "node": nid, "mac": mac}
 
     # ------------------------------------------------------------------ what runs where
     def deployments(self) -> list[dict]:
@@ -1103,10 +1329,15 @@ class Fleet:
                 r = self.rings.get(("node", row["id"], "mem"))
                 peak = r.peak(now, 86400) if r is not None else None
             used = m["weights"] + m["kv"] + m["cache"] + m["other"]
-            out.append({"node": row["id"], "weights": m["weights"], "kv": m["kv"],
-                        "cache": m["cache"], "other": m["other"], "page": m["page"],
-                        "ceiling": m["ceiling"], "peak": round(max(peak or 0.0, used), 2),
-                        "usable": m["usable"]})
+            entry = {"node": row["id"], "weights": m["weights"], "kv": m["kv"],
+                     "cache": m["cache"], "other": m["other"], "page": m["page"],
+                     "ceiling": m["ceiling"], "peak": round(max(peak or 0.0, used), 2),
+                     "usable": m["usable"]}
+            for k in ("vram_total", "vram_used", "vram_available",
+                      "host_total", "host_used", "unified"):
+                if m.get(k) is not None:
+                    entry[k] = m[k]
+            out.append(entry)
         return {"contract_version": CONTRACT, "unit": "GiB", "nodes": out}
 
     def sample_view(self, nid: str, now: float) -> dict:
@@ -1132,17 +1363,38 @@ class Fleet:
             h = src.host() or {}
             mem = h.get("memory") or {}
             gib = (lambda b: None if b is None else round(b / GIB, 2))  # noqa: E731
-            gpus = [{"index": g.get("index", i), "name": g.get("name"),
-                     "util": None if g.get("utilization") is None else
-                     round(g["utilization"] * 100.0, 2), "sm_mhz": g.get("sm_clock_mhz"),
-                     "mem_mhz": g.get("mem_clock_mhz"), "power_w": g.get("power_w"),
-                     "power_cap_w": g.get("power_limit_w"), "temp_c": g.get("temperature_c")}
-                    for i, g in enumerate(h.get("gpus") or []) if isinstance(g, dict)]
+            fused = src.fused_gpus(now, h, watched=True)
+            gpus = []
+            for i, g in enumerate(fused):
+                unified = g.get("memory_unified")
+                tot = g.get("memory_total_bytes")
+                used = g.get("memory_used_bytes")
+                free = g.get("memory_free_bytes")
+                if free is None and tot is not None and used is not None:
+                    free = max(0, tot - used)
+                msrc = g.get("memory_source")
+                gpus.append({"index": g.get("index", i), "name": g.get("name"),
+                             "vendor": g.get("vendor"), "pci_bus_id": g.get("pci_bus_id"),
+                             "driver": g.get("driver"), "source": g.get("source"),
+                             "util": None if g.get("utilization") is None else
+                             round(g["utilization"] * 100.0, 2), "sm_mhz": g.get("sm_clock_mhz"),
+                             "mem_mhz": g.get("mem_clock_mhz"), "power_w": g.get("power_w"),
+                             "power_cap_w": g.get("power_limit_w"), "temp_c": g.get("temperature_c"),
+                             "vram_total_gib": gib(tot), "vram_used_gib": gib(used),
+                             "vram_free_gib": gib(free), "memory_unified": unified,
+                             "memory_source": msrc})
             memory = {"total": gib(mem.get("total_bytes")),
                       "available": gib(mem.get("available_bytes")),
                       "used": gib(mem.get("used_bytes")),
                       "swap_total": gib(mem.get("swap_total_bytes")),
                       "swap_used": gib(mem.get("swap_used_bytes")), "unified": mem.get("unified")}
+            vt, vu, vf = nodesource.vram_aggregates(fused)
+            if vt is not None:
+                memory["vram_total"] = gib(vt)
+            if vu is not None:
+                memory["vram_used"] = gib(vu)
+            if vf is not None:
+                memory["vram_available"] = gib(vf)
             sample = {"node": self._figures_now(nid, now), "gpus": gpus, "memory": memory}
             out.update(via="process", t=now, age_s=0.0, sample=nodemetrics.prune(sample),
                        note="read in-process: per-core, disk, network and board figures come "
@@ -1380,6 +1632,8 @@ class Fleet:
             return self._member_route(method, parts, now)
         if method == "GET" and len(parts) == 3 and parts[0] == "nodes" and parts[2] == "sample":
             return self.sample_view(parts[1], now)
+        if method == "POST" and len(parts) == 3 and parts[0] == "nodes" and parts[2] == "wake":
+            return self.wake_node(parts[1], who, now)
         if method == "GET" and len(parts) >= 4 and parts[0] == "nodes" and \
                 parts[2] == "setup-confirm":
             return self.setup.plan(parts[1], "/".join(parts[3:]), q, now)

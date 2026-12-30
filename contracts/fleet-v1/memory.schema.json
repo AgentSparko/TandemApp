@@ -47,6 +47,24 @@
           },
           "usable": {
             "type": "number"
+          },
+          "host_total": {
+            "type": "number"
+          },
+          "host_used": {
+            "type": "number"
+          },
+          "unified": {
+            "type": "boolean"
+          },
+          "vram_total": {
+            "type": "number"
+          },
+          "vram_used": {
+            "type": "number"
+          },
+          "vram_available": {
+            "type": "number"
           }
         },
         "required": [

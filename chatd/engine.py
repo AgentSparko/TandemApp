@@ -51,12 +51,38 @@ class EngineError(Exception):
         self.code = code                      # the error's own `code` (SRV-709: `memory_full`)
 
 
+def _close_sock(sock) -> None:
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _resp_sock(resp):
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None) or getattr(fp, "_sock", None)
+
+
 class Call:
     """One streamed model call. Iterate `events()`: ("data", obj), ("comment", text), ("end", None)."""
 
-    def __init__(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse):
+    def __init__(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse,
+                 raw_sock=None):
         self.conn = conn
         self.resp = resp
+        self._sock = (
+            raw_sock
+            or _resp_sock(resp)
+            or getattr(conn, "_tandem_raw_sock", None)
+            or getattr(conn, "sock", None)
+        )
         self.closed = False
 
     def events(self):
@@ -94,22 +120,71 @@ class Call:
     def close(self) -> None:
         """From any thread: shut the socket, so a blocked read returns at once."""
         self.closed = True
-        shut(self.conn)
+        shut(self.conn, self._sock)
+        rs = _resp_sock(self.resp)
+        if rs is not None and rs is not self._sock:
+            _close_sock(rs)
 
 
-def shut(conn: http.client.HTTPConnection) -> None:
-    """From any thread: shut a connection's socket and close it, so a read blocked on it returns at once
+class SpeechStream:
+    """One streamed TTS audio response from POST /v1/audio/speech. Supports cross-thread
+    cancellation via `close()` -> `shut(conn, self._sock)`."""
+
+    def __init__(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse,
+                 raw_sock=None):
+        self.conn = conn
+        self.resp = resp
+        self._sock = (
+            raw_sock
+            or _resp_sock(resp)
+            or getattr(conn, "_tandem_raw_sock", None)
+            or getattr(conn, "sock", None)
+        )
+        self.closed = False
+        self.content_type = resp.getheader("Content-Type") or "application/octet-stream"
+
+    def iter_chunks(self, size: int = 4096):
+        reader = getattr(self.resp, "read1", self.resp.read)
+        try:
+            while not self.closed:
+                chunk = reader(size)
+                if not chunk:
+                    break
+                yield chunk
+        except Exception:                                           # noqa: BLE001
+            if not self.closed:
+                raise
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        """From any thread: shut the socket, so a blocked read returns at once."""
+        self.closed = True
+        shut(self.conn, self._sock)
+        rs = _resp_sock(self.resp)
+        if rs is not None and rs is not self._sock:
+            _close_sock(rs)
+
+
+def shut(conn: http.client.HTTPConnection | None, raw_sock=None) -> None:
+    """From any thread: shut a connection's socket (including any socket detached by
+    HTTPResponse) and close it, so a read blocked on it returns at once
     (`Call.close`; SRV-777: Stop on a call whose response has not started, `Engine.stream`'s `opened`)."""
-    sock = conn.sock
-    try:
-        if sock is not None:
-            sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        conn.close()
-    except OSError:
-        pass
+    socks = []
+    for s in (
+        getattr(conn, "sock", None) if conn is not None else None,
+        getattr(conn, "_tandem_raw_sock", None) if conn is not None else None,
+        raw_sock,
+    ):
+        if s is not None and not any(s is prev for prev in socks):
+            socks.append(s)
+    for s in socks:
+        _close_sock(s)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 class Engine:
@@ -179,13 +254,16 @@ class Engine:
         line for up to `queue_wait.OPEN_AFTER_S` (and, before SRV-787, for memory), so the caller keeps the
         connection to shut it on Stop (`shut`); the engine sees the close and ends the request."""
         conn = self._conn(CONNECT_TIMEOUT_S)
+        raw_sock = None
         try:
             h = self._headers(headers)
             h["Content-Type"] = "application/json"
             h["Accept"] = "text/event-stream"
             conn.request("POST", self.prefix + "/v1/chat/completions", body=body, headers=h)
-            if conn.sock is not None:
-                conn.sock.settimeout(READ_TIMEOUT_S)
+            raw_sock = conn.sock
+            conn._tandem_raw_sock = raw_sock
+            if raw_sock is not None:
+                raw_sock.settimeout(READ_TIMEOUT_S)
             if opened is not None:
                 opened(conn)
             try:
@@ -197,11 +275,11 @@ class Engine:
                     raise
                 raise EngineError(0, "the engine did not answer (the connection was shut)", True) from None
         except (OSError, http.client.HTTPException) as exc:
-            conn.close()
+            shut(conn, raw_sock)
             raise EngineError(0, f"the engine did not answer ({type(exc).__name__})", True) from None
         if resp.status != 200:
             raw = resp.read()
-            conn.close()
+            shut(conn, raw_sock)
             msg, kind, code = f"HTTP {resp.status}", None, None
             try:
                 err = json.loads(raw).get("error")
@@ -219,7 +297,57 @@ class Engine:
                 after = None
             raise EngineError(resp.status, msg, resp.status == 429 or resp.status >= 500, after,
                               kind=kind, code=code)
-        return Call(conn, resp)
+        return Call(conn, resp, raw_sock=raw_sock)
+
+    def speech(self, body: dict | bytes, headers: dict | None = None, opened=None,
+               timeout: float = 120.0) -> SpeechStream:
+        """Open a streamed TTS call to POST /v1/audio/speech. `opened(conn)` runs right after the
+        request is sent so another thread can abort it immediately with `shut(conn)` on barge-in."""
+        raw_body = (body if isinstance(body, (bytes, bytearray))
+                    else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        conn = self._conn(CONNECT_TIMEOUT_S)
+        raw_sock = None
+        try:
+            h = self._headers(headers)
+            h["Content-Type"] = "application/json"
+            h["Accept"] = "audio/wav, audio/pcm, application/octet-stream, */*"
+            conn.request("POST", self.prefix + "/v1/audio/speech", body=raw_body, headers=h)
+            raw_sock = conn.sock
+            conn._tandem_raw_sock = raw_sock
+            if raw_sock is not None:
+                raw_sock.settimeout(timeout)
+            if opened is not None:
+                opened(conn)
+            try:
+                resp = conn.getresponse()
+            except AttributeError:
+                if conn.sock is not None:
+                    raise
+                raise EngineError(0, "the speech connection was shut", True) from None
+        except (OSError, http.client.HTTPException) as exc:
+            shut(conn, raw_sock)
+            raise EngineError(0, f"the engine did not answer ({type(exc).__name__})", True) from None
+        if resp.status != 200:
+            raw = resp.read()
+            shut(conn, raw_sock)
+            msg, kind, code = f"HTTP {resp.status}", None, None
+            try:
+                err = json.loads(raw).get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    msg = str(err["message"])[:300]
+                if isinstance(err, dict) and isinstance(err.get("type"), str):
+                    kind = err["type"]
+                if isinstance(err, dict) and isinstance(err.get("code"), str):
+                    code = err["code"]
+            except (ValueError, AttributeError):
+                pass
+            try:
+                after = float(resp.getheader("Retry-After") or "")
+            except ValueError:
+                after = None
+            raise EngineError(resp.status, msg, resp.status == 429 or resp.status >= 500, after,
+                              kind=kind, code=code)
+        return SpeechStream(conn, resp, raw_sock=raw_sock)
 
     def models(self) -> list[dict]:
         st, obj = self.get_json("/v1/models")

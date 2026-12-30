@@ -161,7 +161,7 @@ def _mixed(nodes: list[dict], key: str = "version") -> dict[str, list[str]] | No
     """{release: [aliases]} when the answering nodes run more than one release, else None."""
     got: dict[str, list[str]] = {}
     for n in nodes:
-        if n.get(key) and n.get("status") != "off":
+        if n.get(key) and n.get("status") not in ("off", "standby"):
             got.setdefault(_release(n[key]), []).append(n["alias"])
     return got if len(got) > 1 else None
 
@@ -170,9 +170,9 @@ def _split_groups(groups: list[dict], nodes: list[dict]) -> str:
     """The Replicas and Split records (SRV-731) whose members run more than one release, in
     words: `Qwen3.8-27B (Replicas)`."""
     agent_rel = {n["id"]: _release(n["version"]) for n in nodes
-                 if n.get("version") and n.get("status") != "off"}
+                 if n.get("version") and n.get("status") not in ("off", "standby")}
     eng_rel = {n["id"]: _release(n["engine_version"]) for n in nodes
-               if n.get("engine_version") and n.get("status") != "off"}
+               if n.get("engine_version") and n.get("status") not in ("off", "standby")}
     out = [f"{d['name']} ({d['type'].title()})" for d in groups
            if len({agent_rel[m] for m in d["members"] if m in agent_rel}) > 1
            or len({eng_rel[m] for m in d["members"] if m in eng_rel}) > 1]
@@ -408,10 +408,16 @@ class Watch:
                 for aid, v, said in self._subjects(r, n):
                     seen.add(aid)
                     self._check(now, r, aid, n["id"], v, said)
+        by_id = {n["id"]: n for n in nodes}
         for aid in [a for a in self.firing if a not in seen]:
             rule = self._rules.get(self.firing[aid]["rule"])
-            gone = any(n["id"] == self.firing[aid]["node"] for n in nodes)
-            self._resolve(now, aid, "its rule is off" if rule is None or not rule.enabled
+            nid = self.firing[aid]["node"]
+            node = by_id.get(nid)
+            standby = bool(node and (node.get("expected_offline") or node.get("status") == "standby")
+                           and rule is not None and rule.metric in ("reachable", "engine"))
+            gone = node is not None
+            self._resolve(now, aid, "on-demand node in standby" if standby
+                          else "its rule is off" if rule is None or not rule.enabled
                           else "out of the rule's scope" if gone else "its subject is gone")
 
     def _subjects(self, r: Rule, n: dict):
@@ -445,6 +451,9 @@ class Watch:
                 (f"{a} disk {d[1]} {v:.0f} % free", "Weights and logs need room; free some or "
                  "remove weights the node no longer serves.", spark))
         elif r.metric == "reachable":
+            if n.get("expected_offline") or n.get("status") == "standby":
+                self.state.pop(f"{r.id}:{nid}", None)
+                return
             yield f"{r.id}:{nid}", n["status"] == "off", lambda v, resolved=False: (
                 f"{a} answers again" if resolved else
                 (f"{a} not reachable", n.get("status_text") or "its agent does not answer",
@@ -458,6 +467,10 @@ class Watch:
                  f"provider, or release {a} before: Release wipes its weights, caches, keys and "
                  f"TandemNode." if end else "Extend it with the provider, or release it.", spark))
         elif r.metric == "engine":
+            if n.get("expected_offline") or n.get("status") == "standby":
+                for e in n.get("engines") or []:
+                    self.state.pop(f"{r.id}:{e['id']}", None)
+                return
             for e in n.get("engines") or []:
                 st = e["state"]
                 v = None if st not in ("up", "down") else st == "down"
@@ -485,6 +498,8 @@ class Watch:
                     sev = None
                 elif s == "draining":
                     text, sev = f"{n['alias']} is draining", None
+                elif s == "standby" or n.get("expected_offline"):
+                    text, sev = f"{n['alias']} is in standby", None
                 else:
                     text, sev = f"{n['alias']} is {s}", "err" if s == "off" else "warn"
                 self.store.add_event("node", n["id"], text, n.get("status_text") or "",
@@ -523,7 +538,9 @@ class Watch:
         by = f" by {job.get('who')}" if asked and job.get("who") else ""
         label, a = e["label"], n["alias"]
         if what == "down":
-            if asked in ("stop", "restart"):
+            if n.get("expected_offline") or n.get("status") == "standby":
+                text, sev, detail = f"{label} on {a} in standby", None, "on-demand host offline"
+            elif asked in ("stop", "restart"):
                 text, sev, detail = f"{label} on {a} stopped", None, f"{asked} asked{by}"
             else:
                 text, sev = f"{label} on {a} went down", "err"

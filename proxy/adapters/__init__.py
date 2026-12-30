@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from proxy.adapters.anthropic import Anthropic
-from proxy.adapters.base import Adapter, Stamps, ENDPOINTS  # noqa: F401
+from proxy.adapters.base import Adapter, Stamps, ENDPOINTS, SPEECH  # noqa: F401
 from proxy.adapters.deepseek import DeepSeek
 from proxy.adapters.generic import SGLang, VLLM, Generic, TandemLLM
 from proxy.adapters.openai import OpenAI

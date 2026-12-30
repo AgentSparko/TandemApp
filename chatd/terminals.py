@@ -37,6 +37,7 @@ import base64
 import hashlib
 import json
 import re
+import select
 import socket
 import struct
 import threading
@@ -97,30 +98,79 @@ def ws_accept(handler) -> bool:
     return True
 
 
+def _ws_frame(opcode: int, data: bytes) -> bytes:
+    n = len(data)
+    head = bytes([0x80 | opcode])
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += bytes([126]) + struct.pack(">H", n)
+    else:
+        head += bytes([127]) + struct.pack(">Q", n)
+    return head + data
+
+
+def _sock_writable(sock, timeout: float) -> bool:
+    if sock is None:
+        return True
+    try:
+        fd = sock.fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return True
+        _, w, _ = select.select([], [sock], [], timeout)
+        return bool(w)
+    except (AttributeError, OSError, ValueError):
+        return True
+
+
 class WsConn:
-    def __init__(self, handler):
+    def __init__(self, handler, *, write_timeout: float | None = None):
         self.r = handler.rfile
         self.w = handler.wfile
+        self.sock = getattr(handler, "connection", None)
+        self.write_timeout = write_timeout
         self.lock = threading.Lock()
         self.closed = False
 
-    def send(self, opcode: int, data: bytes) -> None:
-        n = len(data)
-        head = bytes([0x80 | opcode])
-        if n < 126:
-            head += bytes([n])
-        elif n < 65536:
-            head += bytes([126]) + struct.pack(">H", n)
+    def _shutdown_sock(self) -> None:
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # On BSD/macOS, SHUT_RDWR raises ENOTCONN after peer half-close (SHUT_WR)
+                # while the local write half remains open; shut down each half individually.
+                for how in (socket.SHUT_WR, socket.SHUT_RD):
+                    try:
+                        sock.shutdown(how)
+                    except OSError:
+                        pass
+
+    def _abort_close(self) -> None:
+        self.closed = True
+        self._shutdown_sock()
+
+    def send(self, opcode: int, data: bytes, *, lock_timeout: float | None = None) -> None:
+        frame = _ws_frame(opcode, data)
+        if lock_timeout is not None:
+            if not self.lock.acquire(timeout=lock_timeout):
+                self._abort_close()
+                return
         else:
-            head += bytes([127]) + struct.pack(">Q", n)
-        with self.lock:
+            self.lock.acquire()
+        try:
             if self.closed:
                 return
+            if self.write_timeout is not None and not _sock_writable(self.sock, self.write_timeout):
+                self._abort_close()
+                return
             try:
-                self.w.write(head + data)
+                self.w.write(frame)
                 self.w.flush()
             except (OSError, ValueError):
                 self.closed = True
+        finally:
+            self.lock.release()
 
     def binary(self, data: bytes) -> None:
         self.send(0x2, data)
@@ -132,59 +182,82 @@ class WsConn:
         """The next whole message (fragments joined); pings answered here. None: closed."""
         parts: list[bytes] = []
         total, first_op, frames = 0, None, 0
-        while True:
-            h = self.r.read(2)
-            if len(h) != 2:
-                return None
-            fin, op = h[0] & 0x80, h[0] & 0x0F
-            masked, n = h[1] & 0x80, h[1] & 0x7F
-            # RFC 6455 §5.5: control frames (0x8..0xF) must not be fragmented and have payload <= 125.
-            if (op & 0x8) and (not fin or n > 125):
-                self.closed = True
-                return None
-            if n == 126:
-                ext = self.r.read(2)
-                if len(ext) != 2:
+        try:
+            while True:
+                h = self.r.read(2)
+                if len(h) != 2:
+                    self._abort_close()
                     return None
-                n = struct.unpack(">H", ext)[0]
-            elif n == 127:
-                ext = self.r.read(8)
-                if len(ext) != 8:
+                fin, op = h[0] & 0x80, h[0] & 0x0F
+                masked, n = h[1] & 0x80, h[1] & 0x7F
+                # RFC 6455 §5.5: control frames (0x8..0xF) must not be fragmented and have payload <= 125.
+                if (op & 0x8) and (not fin or n > 125):
+                    self._abort_close()
                     return None
-                n = struct.unpack(">Q", ext)[0]
-            # Check the announced size before reading the payload: a 64-bit length is not a
-            # allocation request, and fragments must not grow one message without bound.
-            if n > WS_MAX_FRAME:
-                self.closed = True
-                return None
-            if op not in (0x8, 0x9, 0xA):
-                frames += 1
-                if frames > WS_MAX_FRAMES or total + n > WS_MAX_MESSAGE:
-                    self.closed = True
+                if n == 126:
+                    ext = self.r.read(2)
+                    if len(ext) != 2:
+                        self._abort_close()
+                        return None
+                    n = struct.unpack(">H", ext)[0]
+                elif n == 127:
+                    ext = self.r.read(8)
+                    if len(ext) != 8:
+                        self._abort_close()
+                        return None
+                    n = struct.unpack(">Q", ext)[0]
+                # Check the announced size before reading the payload: a 64-bit length is not a
+                # allocation request, and fragments must not grow one message without bound.
+                if n > WS_MAX_FRAME:
+                    self._abort_close()
                     return None
-            mask = self.r.read(4) if masked else b""
-            if masked and len(mask) != 4:
-                return None
-            data = self.r.read(n) if n else b""
-            if len(data) != n:
-                return None
-            if masked:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-            if op == 0x8:
-                self.send(0x8, data[:2])
-                self.closed = True
-                return None
-            if op == 0x9:
-                self.send(0xA, data)
-                continue
-            if op == 0xA:
-                continue
-            if first_op is None:
-                first_op = op
-            parts.append(data)
-            total += len(data)
-            if fin:
-                return first_op, b"".join(parts)
+                if op not in (0x8, 0x9, 0xA):
+                    frames += 1
+                    if frames > WS_MAX_FRAMES or total + n > WS_MAX_MESSAGE:
+                        self._abort_close()
+                        return None
+                mask = self.r.read(4) if masked else b""
+                if masked and len(mask) != 4:
+                    self._abort_close()
+                    return None
+                data = self.r.read(n) if n else b""
+                if len(data) != n:
+                    self._abort_close()
+                    return None
+                if masked:
+                    data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                if op == 0x8:
+                    # Never block behind a stalled writer holding self.lock: try a non-blocking
+                    # close echo only when idle & writable, then shut down the socket immediately.
+                    if self.lock.acquire(blocking=False):
+                        try:
+                            if not self.closed and _sock_writable(self.sock, 0.05):
+                                try:
+                                    self.w.write(_ws_frame(0x8, data[:2]))
+                                    self.w.flush()
+                                except (OSError, ValueError):
+                                    pass
+                            self.closed = True
+                        finally:
+                            self.lock.release()
+                    else:
+                        self.closed = True
+                    self._shutdown_sock()
+                    return None
+                if op == 0x9:
+                    self.send(0xA, data, lock_timeout=self.write_timeout)
+                    continue
+                if op == 0xA:
+                    continue
+                if first_op is None:
+                    first_op = op
+                parts.append(data)
+                total += len(data)
+                if fin:
+                    return first_op, b"".join(parts)
+        except (OSError, ValueError):
+            self._abort_close()
+            return None
 
 
 class Terminal:

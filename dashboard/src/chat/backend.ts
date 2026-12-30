@@ -5,6 +5,8 @@
 // mock (VIS-179).
 
 import { apiBase } from '../api/client';
+import type { CallCancelView, CallSessionView, CallStartOptions } from './call-wire';
+import type { CallSocket } from './call-session';
 import type { Attachment, Capabilities, ChatSettings, Conversation, ConversationSummary, ConversationUi, Folder, McpServer, McpServerDraft, PackageInfo, Preset, Prompt, SandboxFile, SandboxFileView, SandboxStatus, StampedEvent, Task, ToolInfo, ToolPolicy, UserToolkit, WebSearchPatch, WebSearchTest, WebSearchView } from './types';
 import type { StreamState } from '../lib/sse';
 
@@ -145,6 +147,15 @@ export interface ChatBackend {
   previewReport(id: string, report: PreviewReport): Promise<void>;
   /** PTY bytes as they come (the mock sends text) */
   terminal(id: string, session: string, onData: (data: string | Uint8Array) => void): TerminalSession;
+
+  // live video + voice calls (protocol v2)
+  startCall(id: string, opts?: CallStartOptions): Promise<CallSessionView>;
+  getCall(id: string, callId: string): Promise<CallSessionView>;
+  cancelCall(id: string, callId: string): Promise<CallCancelView>;
+  endCall(id: string, callId: string): Promise<CallSessionView | void>;
+  callWsUrl(wsPath: string): string;
+  /** Optional in-browser socket override used by MockChatBackend. */
+  openCallSocket?(id: string, callId: string, wsPath: string): CallSocket;
 }
 
 /** What a pane shows (chatd/panes.py `artifact`). A preview's target (SRV-511): `port` the server

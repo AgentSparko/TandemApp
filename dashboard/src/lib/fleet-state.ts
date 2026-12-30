@@ -82,7 +82,7 @@ async function loadRates(): Promise<void> {
       if (s.current.state === 'fresh' && s.current.value != null) tps[s.node] = s.current.value;
     } else {
       const n = state.nodes.find((x) => x.id === s.node);
-      if (n?.status === 'off') continue;
+      if (n?.status === 'off' || n?.status === 'standby' || n?.expected_offline) continue;
       const v = [...s.values].reverse().find((x) => x != null);
       if (v != null) tps[s.node] = v;
     }
@@ -170,14 +170,17 @@ export function readout(s: FleetState): Readout {
   const al = alerts.length ? `${alerts.length} active alert${alerts.length === 1 ? '' : 's'}` : 'no alerts';
   const mixed = s.alerts.find((a) => a.id === 'version-mismatch:all')?.title ?? null;
   return {
-    swatches: s.nodes.map((n) => ({
-      id: n.id,
-      alias: n.alias,
-      colour: n.colour,
-      alert: n.status === 'alert' || alerts.some((a) => a.node === n.id),
-      drain: n.status === 'draining' || n.status === 'off',
-      title: `${n.alias} · ${n.status === 'alert' ? n.status_text || 'alert' : n.status}`,
-    })),
+    swatches: s.nodes.map((n) => {
+      const standby = n.status === 'standby' || n.expected_offline === true;
+      return {
+        id: n.id,
+        alias: n.alias,
+        colour: n.colour,
+        alert: !standby && (n.status === 'alert' || alerts.some((a) => a.node === n.id)),
+        drain: n.status === 'draining' || n.status === 'off' || standby,
+        title: `${n.alias} · ${standby ? 'standby' : n.status === 'alert' ? n.status_text || 'alert' : n.status}`,
+      };
+    }),
     tps,
     alerts: alerts.length,
     mixed,

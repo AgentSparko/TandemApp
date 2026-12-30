@@ -70,6 +70,7 @@
         "up",
         "draining",
         "off",
+        "standby",
         "alert"
       ]
     },
@@ -364,6 +365,116 @@
         "process",
         "none"
       ]
+    },
+    "availability_policy": {
+      "type": "string",
+      "enum": [
+        "always_on",
+        "on_demand"
+      ]
+    },
+    "wol_mac": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expected_offline": {
+      "type": "boolean"
+    },
+    "gpus": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "driver": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pci_bus_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vram_total_gib": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "vram_used_gib": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "vram_free_gib": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "memory_unified": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "memory_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "util": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "temp_c": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "power_w": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
     },
     "operational": {
       "type": "object"

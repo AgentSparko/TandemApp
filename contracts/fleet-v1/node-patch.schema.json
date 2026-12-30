@@ -30,6 +30,20 @@
         "minLength": 1,
         "maxLength": 32
       }
+    },
+    "availability_policy": {
+      "type": "string",
+      "enum": [
+        "always_on",
+        "on_demand"
+      ]
+    },
+    "wol_mac": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"
     }
   },
   "minProperties": 1,

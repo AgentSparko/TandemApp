@@ -179,7 +179,7 @@ FEATURE_GROUPS = ("mode", "class", "effort", "packages", "side", "loops", "e1", 
 KEY_PREFIX = "tdm-"
 NODE_COLS = ("id", "alias", "colour", "icon", "tags", "class", "hw", "dmi", "serial", "transport",
              "endpoint", "address", "trust", "owner", "lease_end_ms", "cost_per_hour", "added_at",
-             "updated_at", "drain")
+             "updated_at", "drain", "availability_policy", "wol_mac")
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -224,7 +224,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   class TEXT NOT NULL DEFAULT 'spark', hw TEXT, dmi TEXT, serial TEXT,
   transport TEXT NOT NULL DEFAULT 'lan', endpoint TEXT NOT NULL, address TEXT,
   trust TEXT NOT NULL DEFAULT '{}', owner TEXT, lease_end_ms INTEGER, cost_per_hour REAL,
-  added_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  added_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  availability_policy TEXT NOT NULL DEFAULT 'always_on', wol_mac TEXT);
 CREATE TABLE IF NOT EXISTS layouts (
   page TEXT NOT NULL, device TEXT NOT NULL, doc TEXT NOT NULL, saved_at REAL NOT NULL,
   PRIMARY KEY (page, device));
@@ -279,7 +280,13 @@ ADDED = (("models", "price_offpeak", "TEXT"),
          # the Backends page's providers (proxy/presets.py): a stored cloud flag (NULL: the
          # kind's) and the preset a backend was made from (NULL: none)
          ("backends", "cloud", "INTEGER"),
-         ("backends", "preset", "TEXT"))
+         ("backends", "preset", "TEXT"),
+         # On-demand node standby policy and Wake-on-LAN MAC address
+         ("nodes", "availability_policy", "TEXT NOT NULL DEFAULT 'always_on'"),
+         ("nodes", "wol_mac", "TEXT"),
+         # Multi-modal / omni model output modalities and capability flags
+         ("models", "output_modalities", "TEXT"),
+         ("models", "capabilities", "TEXT"))
 
 
 def _inflight_col(v) -> int:
@@ -597,8 +604,17 @@ class ConfigDB:
     # ----------------------------------------------------------------- lifecycle
     def open(self) -> "ConfigDB":
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=15.0)
+        conn.execute("PRAGMA busy_timeout=15000")
+        for attempt in range(20):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 19:
+                    conn.close()
+                    raise
+                time.sleep(0.05)
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
         self._conn = conn
@@ -612,26 +628,46 @@ class ConfigDB:
     def migrate(self) -> int:
         with self._lock:
             c = self._conn
-            c.executescript(DDL)
-            # columns added to v1 after its first files existed: in place, idempotent, no row touched
-            for table, col, kind in ADDED:
-                if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
-                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
-            got = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            was = int(got[0]) if got else 0
-            if 0 < was < 2:
-                # schema 2: no in-flight cap unless the user set one. 64 was the default every
-                # backend got without asking; it becomes none (a variable that sets it again is
-                # applied over the row at this start, as always)
-                c.execute("UPDATE backends SET max_inflight = 0 WHERE max_inflight = ?",
-                          (OLD_DEFAULT_INFLIGHT,))
-            replica_rules(c)
-            if was < SCHEMA_VERSION:
-                rows = [("schema_version", str(SCHEMA_VERSION))]
-                if not was:
-                    rows.append(("created_at", str(_now_ms())))
-                c.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", rows)
-            c.commit()
+            if c.in_transaction:
+                c.commit()
+            prev_iso = c.isolation_level
+            c.isolation_level = None
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    for stmt in DDL.split(";"):
+                        stmt = stmt.strip()
+                        if stmt:
+                            c.execute(stmt)
+                    # columns added to v1 after its first files existed: in place, idempotent,
+                    # re-checked strictly inside BEGIN IMMEDIATE so concurrent startups never race
+                    for table, col, kind in ADDED:
+                        if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
+                            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+                    got = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                    was = int(got[0]) if got else 0
+                    if 0 < was < 2:
+                        # schema 2: no in-flight cap unless the user set one. 64 was the default
+                        # every backend got without asking; it becomes none (a variable that sets
+                        # it again is applied over the row at this start, as always)
+                        c.execute("UPDATE backends SET max_inflight = 0 WHERE max_inflight = ?",
+                                  (OLD_DEFAULT_INFLIGHT,))
+                    replica_rules(c)
+                    if was < SCHEMA_VERSION:
+                        rows = [("schema_version", str(SCHEMA_VERSION))]
+                        if not was:
+                            rows.append(("created_at", str(_now_ms())))
+                        c.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                                      rows)
+                    c.execute("COMMIT")
+                except BaseException:
+                    try:
+                        c.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+            finally:
+                c.isolation_level = prev_iso
             return was
 
     def close(self) -> None:
@@ -1124,19 +1160,26 @@ class ConfigDB:
                         c.execute("INSERT INTO models(backend_id, model_id, source, present, "
                                   "enabled) VALUES (?, ?, 'discovered', 1, 0)", (bid, m["id"]))
                     mods, eff = m.get("input_modalities"), m.get("effort")
+                    out_mods, caps = m.get("output_modalities"), m.get("capabilities")
                     c.execute("INSERT INTO models(backend_id, model_id, source, present, "
                               "discovered_at, context_length, name, max_output, input_modalities, "
-                              "effort) VALUES (?, ?, 'discovered', 1, ?, ?, ?, ?, ?, ?) "
+                              "effort, output_modalities, capabilities) VALUES (?, ?, 'discovered', "
+                              "1, ?, ?, ?, ?, ?, ?, ?, ?) "
                               "ON CONFLICT(backend_id, model_id) DO UPDATE SET present = 1, "
                               "discovered_at = excluded.discovered_at, context_length = "
                               "COALESCE(excluded.context_length, models.context_length), name = "
                               "COALESCE(excluded.name, models.name), max_output = "
                               "COALESCE(excluded.max_output, models.max_output), input_modalities "
                               "= COALESCE(excluded.input_modalities, models.input_modalities), "
-                              "effort = COALESCE(excluded.effort, models.effort)",
+                              "effort = COALESCE(excluded.effort, models.effort), "
+                              "output_modalities = COALESCE(excluded.output_modalities, "
+                              "models.output_modalities), capabilities = "
+                              "COALESCE(excluded.capabilities, models.capabilities)",
                               (bid, m["id"], now, m.get("context_length"), m.get("name"),
                                m.get("max_output"), json.dumps(mods) if mods is not None else None,
-                               json.dumps(eff) if eff is not None else None))
+                               json.dumps(eff) if eff is not None else None,
+                               json.dumps(out_mods) if out_mods is not None else None,
+                               json.dumps(caps) if caps is not None else None))
             for mid in listed:
                 c.execute("INSERT INTO models(backend_id, model_id, source, present) VALUES "
                           "(?, ?, 'list', 1) ON CONFLICT(backend_id, model_id) DO UPDATE SET "
@@ -1156,7 +1199,8 @@ class ConfigDB:
         sql = ("SELECT backend_id, model_id, public_id, enabled, present, source, discovered_at, "
                "context_length, price_input, price_cached_input, price_cache_write, "
                "price_output, currency, price_updated_at, fallback, price_offpeak, name, "
-               "max_output, input_modalities, effort, max_output_set, price_cache_write_1h "
+               "max_output, input_modalities, effort, max_output_set, price_cache_write_1h, "
+               "output_modalities, capabilities "
                "FROM models")
         args: tuple = ()
         if bid is not None:
@@ -1170,7 +1214,7 @@ class ConfigDB:
                 feats.setdefault((b, m), {})[f] = v
         out = []
         for (b, m, pub, en, present, src, disc, ctx, pi, pci, pcw, po, cur, pat, fb,
-             off, name, mout, mods, eff, mset, pcw1h) in rows:
+             off, name, mout, mods, eff, mset, pcw1h, out_mods, caps) in rows:
             price = None
             if pat is not None:
                 price = {"input": pi, "cached_input": pci, "cache_write": pcw, "output": po,
@@ -1189,6 +1233,8 @@ class ConfigDB:
                         # VIS-227: the operator's output limit, the card's before the provider's
                         "max_output_set": mset,
                         "input_modalities": json.loads(mods) if mods else None,
+                        "output_modalities": json.loads(out_mods) if out_mods else None,
+                        "capabilities": json.loads(caps) if caps else None,
                         "effort": json.loads(eff) if eff else None,
                         "fallback": json.loads(fb) if fb else None, "features": f,
                         "locks": {k: v for k, v in (("price", self.locks.get(("price", b, m))),)
@@ -1481,6 +1527,8 @@ class ConfigDB:
             d["tags"] = json.loads(d["tags"] or "[]")
             d["trust"] = json.loads(d["trust"] or "{}")
             d["drain"] = json.loads(d["drain"]) if d["drain"] else None
+            d["availability_policy"] = d.get("availability_policy") or "always_on"
+            d["wol_mac"] = d.get("wol_mac") or None
             out.append(d)
         return out
 
@@ -1496,7 +1544,8 @@ class ConfigDB:
                 used = {r[0] for r in self._conn.execute("SELECT colour FROM nodes")}
                 doc = dict(doc, colour=next((c for c in range(1, 9) if c not in used), 1))
             row = {"icon": "desk", "tags": [], "class": "spark", "transport": "lan",
-                   "trust": {}, **doc, "added_at": now, "updated_at": now}
+                   "trust": {}, "availability_policy": "always_on", "wol_mac": None,
+                   **doc, "added_at": now, "updated_at": now}
             row["tags"], row["trust"] = json.dumps(row["tags"]), json.dumps(row["trust"])
             cols = [c for c in NODE_COLS if c in row]
             self._conn.execute(f"INSERT INTO nodes({', '.join(cols)}) VALUES "

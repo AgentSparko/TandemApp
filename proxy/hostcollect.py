@@ -59,7 +59,7 @@ import urllib.request
 if __package__ in (None, ""):                                    # pragma: no cover
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from proxy import scrape  # noqa: E402
+from proxy import gpucatalog, scrape  # noqa: E402
 
 _AUTO = object()
 TOKEN_ENV = "TANDEM_COLLECTOR_TOKEN"
@@ -117,7 +117,7 @@ class HostCollector:
                  clock=time.time, fast_period: float = 5.0, scan_period: float = 15.0,
                  proc_ttl: float = 600.0,
                  paths: list[str] | None = None, home: str | None = None,
-                 label: str | None = None):
+                 label: str | None = None, platform: str | None = None):
         self.proc, self.sys_root = proc, sys_root
         self.psutil = _opt("psutil") if psutil_mod is _AUTO else psutil_mod
         self._nvml_mod = _opt("pynvml") if nvml_mod is _AUTO else nvml_mod
@@ -128,10 +128,15 @@ class HostCollector:
         self.paths = list(paths or [])
         self.home = home
         self.label = label or socket.gethostname()
+        self._platform = platform if platform is not None else (
+            sys.platform if sys_root == "/sys" else "linux"
+        )
         self._lock = threading.Lock()
         self._nvml = None              # the module after a good nvmlInit
         self._nvml_tried = False
         self._smi_ok: bool | None = None
+        self._iokit_ok: bool | None = None
+        self._iokit_name: str | None = None
         self._fast: dict | None = None
         self._fast_at = 0.0
         self._scan: dict | None = None
@@ -187,7 +192,8 @@ class HostCollector:
         g = f["gpus"][0]
         return {"name": g["name"], "temperature_c": g["temperature_c"], "power_w": g["power_w"],
                 "sm_clock_mhz": g["sm_clock_mhz"], "utilization": g["utilization"],
-                "source": f.get("gpu_source"), "sampled_at": _iso(self._fast_at)}
+                "source": g.get("source") or f.get("gpu_source"),
+                "sampled_at": _iso(self._fast_at)}
 
     # ------------------------------------------------------------------ fast part
     def _read_fast(self, now: float) -> dict:
@@ -195,7 +201,7 @@ class HostCollector:
         out = {"memory": self._memory(), "cpu": self._cpu(cur, prev, now),
                "gpus": [], "gpu_source": None, "disks": self._disks(cur, prev, now),
                "fs": self._fs(), "net": self._net(cur, prev, now)}
-        gpus, src = self._gpus()
+        gpus, src = self._gpus(cur, prev, now)
         out["gpus"], out["gpu_source"] = gpus, src
         if gpus and all(g.get("memory_unified") for g in gpus):
             out["memory"]["unified"] = True
@@ -391,24 +397,49 @@ class HostCollector:
             self._nvml = None
         return self._nvml
 
-    def _gpus(self) -> tuple[list[dict], str | None]:
+    def _gpus(self, cur: dict, prev: dict, now: float) -> tuple[list[dict], str | None]:
+        all_gpus: list[dict] = []
+        nv_gpus: list[dict] = []
         n = self._nvml_handle()
         if n is not None:
             try:
-                return self._gpus_nvml(n), "nvml"
+                nv_gpus = self._gpus_nvml(n)
             except Exception:                                        # noqa: BLE001
-                pass
+                nv_gpus = []
+        if not nv_gpus:
+            nv_gpus = self._gpus_nvidia_smi()
+        all_gpus.extend(nv_gpus)
+        drm_gpus = self._gpus_drm(cur, prev, now, skip_nvidia=bool(nv_gpus))
+        all_gpus.extend(drm_gpus)
+        if not all_gpus:
+            all_gpus.extend(self._gpus_iokit())
+        if not all_gpus:
+            return [], None
+        for idx, g in enumerate(all_gpus):
+            if nv_gpus and drm_gpus and g.get("source") != "nvml":
+                g["index"] = idx
+        sources = {g["source"] for g in all_gpus if g.get("source")}
+        if len(sources) == 1:
+            return all_gpus, next(iter(sources))
+        if len(sources) > 1:
+            return all_gpus, "mixed"
+        return all_gpus, None
+
+    def _gpus_nvidia_smi(self) -> list[dict]:
         rows = self._smi(["--query-gpu=index,name,utilization.gpu,memory.used,memory.total,"
                           "power.draw,power.limit,temperature.gpu,clocks.sm,clocks.mem",
                           "--format=csv,noheader,nounits"])
         if rows is None:
-            return [], None
+            return []
         out = []
         for p in rows:
             if len(p) < 10:
                 continue
             used, total = _smi_num(p[3]), _smi_num(p[4])
-            unified = total is None or "GB10" in p[1]
+            unified = total is None or gpucatalog.is_unified(vendor_id="0x10de", name=p[1],
+                                                             driver="nvidia",
+                                                             vram_total_bytes=None if total is None
+                                                             else int(total * 1024 * 1024))
             out.append({"index": int(_smi_num(p[0]) or 0), "name": p[1] or None, "uuid": None,
                         "utilization": _scale(_smi_num(p[2]), 0.01),
                         "memory_used_bytes": None if unified or used is None
@@ -418,8 +449,164 @@ class HostCollector:
                         "memory_unified": unified,
                         "power_w": _smi_num(p[5]), "power_limit_w": _smi_num(p[6]),
                         "temperature_c": _smi_num(p[7]), "sm_clock_mhz": _smi_num(p[8]),
-                        "mem_clock_mhz": _smi_num(p[9]), "source": "nvidia-smi"})
-        return out, "nvidia-smi"
+                        "mem_clock_mhz": _smi_num(p[9]), "source": "nvidia-smi",
+                        "vendor": "NVIDIA", "vendor_id": "0x10de", "device_id": None,
+                        "pci_bus_id": None, "driver": "nvidia",
+                        "memory_source": "unified" if unified else "nvidia-smi",
+                        "memory_pool": "unified" if unified else "device"})
+        return out
+
+    def _gpus_drm(self, cur: dict, prev: dict, now: float, *, skip_nvidia: bool) -> list[dict]:
+        """Linux DRM sysfs GPU provider (`xe`, `amdgpu`, `i915`, and generic render-node GPUs).
+        Never infers VRAM capacity from PCI BAR2 (`resource2`)."""
+        base = os.path.join(self.sys_root, "class", "drm")
+        try:
+            entries = sorted(
+                (n for n in os.listdir(base) if re.fullmatch(r"card\d+", n)),
+                key=lambda s: int(s[4:]),
+            )
+        except OSError:
+            return []
+        drm_prev = prev.get("drm") or {}
+        drm_cur: dict = {}
+        dt = now - prev.get("t", 0.0)
+        out: list[dict] = []
+        for card in entries:
+            dev_dir = os.path.join(base, card, "device")
+            if not os.path.isdir(dev_dir):
+                continue
+            uevent = _parse_uevent(_read_text(os.path.join(dev_dir, "uevent")))
+            driver = (uevent.get("DRIVER") or "").strip().lower()
+            if not driver:
+                try:
+                    driver = os.path.basename(os.readlink(os.path.join(dev_dir, "driver"))).lower()
+                except OSError:
+                    driver = ""
+            vendor = gpucatalog.norm_hex(_read_text(os.path.join(dev_dir, "vendor")))
+            device = gpucatalog.norm_hex(_read_text(os.path.join(dev_dir, "device")))
+            if not vendor and uevent.get("PCI_ID") and ":" in uevent["PCI_ID"]:
+                vp, dp = uevent["PCI_ID"].split(":", 1)
+                vendor, device = gpucatalog.norm_hex(vp), gpucatalog.norm_hex(dp)
+            if skip_nvidia and (driver in ("nvidia", "nouveau") or vendor == "0x10de"):
+                continue
+            if driver in _DRM_SKIP_DRIVERS:
+                continue
+            has_render = _drm_has_render_node(dev_dir)
+            if driver not in _DRM_COMPUTE_DRIVERS and not has_render:
+                continue
+            pci = (uevent.get("PCI_SLOT_NAME") or "").strip()
+            key = pci or card
+            prev_c = drm_prev.get(key) or {}
+            cur_c: dict = {}
+
+            name = _drm_gpu_name(dev_dir, driver, vendor, device)
+            uuid = f"drm-{pci}" if pci else f"drm-{card}"
+
+            # Memory: only use real VRAM sysfs files (e.g. amdgpu); NEVER inspect PCI BAR2 resource2.
+            vram_total = _read_int(os.path.join(dev_dir, "mem_info_vram_total"))
+            vram_used = _read_int(os.path.join(dev_dir, "mem_info_vram_used"))
+            if vram_total is not None and vram_total > 0:
+                unified = False
+                mem_total: int | None = vram_total
+                mem_used: int | None = vram_used if vram_used is not None and vram_used >= 0 else None
+            else:
+                unified = gpucatalog.is_unified(
+                    vendor_id=vendor, device_id=device, name=name, driver=driver,
+                    pci_bus_id=pci, vram_total_bytes=vram_total,
+                )
+                mem_total = None
+                mem_used = None
+
+            # Activity / utilization
+            util: float | None = None
+            busy_pct = _read_int(os.path.join(dev_dir, "gpu_busy_percent"))
+            if busy_pct is not None and 0 <= busy_pct <= 100:
+                util = round(busy_pct / 100.0, 4)
+            else:
+                idle_ms = _read_int(os.path.join(dev_dir, "tile0", "gt0", "gtidle", "idle_residency_ms"))
+                if idle_ms is not None:
+                    cur_c["idle_ms"] = idle_ms
+                    p_idle = prev_c.get("idle_ms")
+                    if p_idle is not None and dt > 0 and idle_ms >= p_idle:
+                        d_idle_ms = idle_ms - p_idle
+                        util = round(max(0.0, min(1.0, 1.0 - (d_idle_ms / (dt * 1000.0)))), 4)
+
+            # Clocks
+            sm_clk: float | None = None
+            mem_clk: float | None = None
+            for p_clk in (
+                os.path.join(dev_dir, "tile0", "gt0", "freq0", "act_freq"),
+                os.path.join(dev_dir, "tile0", "gt0", "freq0", "cur_freq"),
+                os.path.join(base, card, "gt_act_freq_mhz"),
+                os.path.join(base, card, "gt", "gt0", "rps_act_freq_mhz"),
+            ):
+                v_clk = _read_int(p_clk)
+                if v_clk is not None and v_clk >= 0:
+                    sm_clk = float(v_clk)
+                    break
+            if sm_clk is None:
+                sm_clk = _parse_amd_dpm_active_mhz(_read_text(os.path.join(dev_dir, "pp_dpm_sclk")))
+            mem_clk = _parse_amd_dpm_active_mhz(_read_text(os.path.join(dev_dir, "pp_dpm_mclk")))
+
+            # Hwmon power, limit, temperature, and fallback clock
+            power_w, power_lim_w, temp_c, hw_freq_mhz = _read_drm_hwmon(
+                dev_dir, cur_c, prev_c, dt
+            )
+            if sm_clk is None and hw_freq_mhz is not None:
+                sm_clk = hw_freq_mhz
+
+            if cur_c:
+                drm_cur[key] = cur_c
+            out.append({
+                "index": len(out), "name": name, "uuid": uuid,
+                "utilization": util,
+                "memory_used_bytes": None if unified else mem_used,
+                "memory_total_bytes": None if unified else mem_total,
+                "memory_unified": unified,
+                "power_w": power_w, "power_limit_w": power_lim_w,
+                "temperature_c": temp_c, "sm_clock_mhz": sm_clk,
+                "mem_clock_mhz": mem_clk, "source": "drm-sysfs",
+                "vendor": gpucatalog.vendor_name(vendor, name=name, driver=driver),
+                "vendor_id": vendor or None,
+                "device_id": device or None,
+                "pci_bus_id": pci or None,
+                "driver": driver or None,
+                "memory_source": "unified" if unified else ("drm-sysfs" if mem_total is not None else None),
+                "memory_pool": "unified" if unified else "device",
+            })
+        if drm_cur:
+            cur["drm"] = drm_cur
+        return out
+
+    def _gpus_iokit(self) -> list[dict]:
+        """Minimal Apple Silicon / macOS Metal provider (`iokit`) when running on Darwin."""
+        if self._platform != "darwin" or self._iokit_ok is False:
+            return []
+        if self._iokit_name is None:
+            name = None
+            try:
+                r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                   capture_output=True, text=True, timeout=1.0)
+                if r.returncode == 0 and r.stdout.strip():
+                    name = r.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                self._iokit_ok = False
+                return []
+            if not name:
+                self._iokit_ok = False
+                return []
+            self._iokit_ok = True
+            apple = gpucatalog.lookup_apple(name)
+            self._iokit_name = apple["name"] if apple else f"{name} GPU"
+        return [{
+            "index": 0, "name": self._iokit_name, "uuid": "iokit-gpu-0",
+            "utilization": None, "memory_used_bytes": None, "memory_total_bytes": None,
+            "memory_unified": True, "power_w": None, "power_limit_w": None,
+            "temperature_c": None, "sm_clock_mhz": None, "mem_clock_mhz": None,
+            "source": "iokit", "vendor": "Apple", "vendor_id": None, "device_id": None,
+            "pci_bus_id": None, "driver": "metal", "memory_source": "unified",
+            "memory_pool": "unified",
+        }]
 
     def _gpus_nvml(self, n) -> list[dict]:
         out = []
@@ -441,7 +628,18 @@ class HostCollector:
             mem = get(n.nvmlDeviceGetMemoryInfo)
             power = get(n.nvmlDeviceGetPowerUsage)
             limit = get(n.nvmlDeviceGetEnforcedPowerLimit)
-            unified = mem is None or bool(name and "GB10" in name)
+            pci = get(getattr(n, "nvmlDeviceGetPciInfo", lambda _h: None))
+            pci_bus_id = None
+            if pci is not None:
+                bus_id = getattr(pci, "busId", None)
+                if isinstance(bus_id, bytes):
+                    bus_id = bus_id.decode(errors="replace")
+                if isinstance(bus_id, str) and bus_id.strip():
+                    pci_bus_id = bus_id.strip().lower()
+            unified = mem is None or gpucatalog.is_unified(
+                vendor_id="0x10de", name=name, driver="nvidia",
+                vram_total_bytes=None if mem is None else int(mem.total),
+            )
             out.append({
                 "index": i, "name": name, "uuid": uuid,
                 "utilization": None if util is None else round(util.gpu / 100.0, 4),
@@ -454,7 +652,10 @@ class HostCollector:
                     n, "NVML_TEMPERATURE_GPU", 0)),
                 "sm_clock_mhz": get(n.nvmlDeviceGetClockInfo, getattr(n, "NVML_CLOCK_SM", 1)),
                 "mem_clock_mhz": get(n.nvmlDeviceGetClockInfo, getattr(n, "NVML_CLOCK_MEM", 2)),
-                "source": "nvml"})
+                "source": "nvml", "vendor": "NVIDIA", "vendor_id": "0x10de", "device_id": None,
+                "pci_bus_id": pci_bus_id, "driver": "nvidia",
+                "memory_source": "unified" if unified else "nvml",
+                "memory_pool": "unified" if unified else "device"})
         return out
 
     def _smi(self, args: list[str]) -> list[list[str]] | None:
@@ -476,10 +677,11 @@ class HostCollector:
     def _gpu_procs(self) -> dict | None:
         """pid -> GPU memory in bytes (None when the driver does not say), across devices; None
         when no source answers."""
+        got: dict = {}
+        answered = False
         n = self._nvml_handle()
         if n is not None:
             try:
-                got: dict = {}
                 for i in range(n.nvmlDeviceGetCount()):
                     h = n.nvmlDeviceGetHandleByIndex(i)
                     for fn in ("nvmlDeviceGetComputeRunningProcesses",
@@ -493,20 +695,76 @@ class HostCollector:
                             v = None if v is None or v < 0 or v >= 2 ** 63 else int(v)
                             old = got.get(p.pid)
                             got[p.pid] = v if old is None else old + (v or 0)
-                return got
+                answered = True
             except Exception:                                        # noqa: BLE001
                 pass
-        if not self._fast or self._fast.get("gpu_source") != "nvidia-smi":
+        if not answered and self._fast and any(
+            g.get("source") == "nvidia-smi" for g in self._fast.get("gpus") or []
+        ):
+            rows = self._smi(["--query-compute-apps=pid,used_memory",
+                              "--format=csv,noheader,nounits"])
+            if rows is not None:
+                answered = True
+                for p in rows:
+                    if len(p) >= 2 and p[0].isdigit():
+                        v = _smi_num(p[1])
+                        got[int(p[0])] = None if v is None else int(v * 1024 * 1024) + \
+                            (got.get(int(p[0])) or 0)
+        if self._fast and any(g.get("source") == "drm-sysfs" for g in self._fast.get("gpus") or []):
+            drm_procs = self._gpu_procs_drm()
+            if drm_procs is not None:
+                answered = True
+                for pid, v in drm_procs.items():
+                    old = got.get(pid)
+                    got[pid] = v if old is None else (old + v if v is not None else old)
+        return got if answered else None
+
+    def _gpu_procs_drm(self) -> dict[int, int] | None:
+        """Per-process DRM VRAM from `/proc/<pid>/fdinfo/*`, deduplicated by
+        `(pid, drm-pdev, drm-client-id)` so duplicate file descriptors never double-count."""
+        try:
+            pids = [int(x) for x in os.listdir(self.proc) if x.isdigit()]
+        except OSError:
             return None
-        rows = self._smi(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
-        if rows is None:
-            return None
-        got = {}
-        for p in rows:
-            if len(p) >= 2 and p[0].isdigit():
-                v = _smi_num(p[1])
-                got[int(p[0])] = None if v is None else int(v * 1024 * 1024) + \
-                    (got.get(int(p[0])) or 0)
+        got: dict[int, int] = {}
+        for pid in pids:
+            fdir = os.path.join(self.proc, str(pid), "fdinfo")
+            try:
+                fds = os.listdir(fdir)
+            except OSError:
+                continue
+            seen_clients: dict[tuple[str, str], int] = {}
+            for fd in fds:
+                text = _read_text(os.path.join(fdir, fd))
+                if not text or "drm-driver:" not in text:
+                    continue
+                pdev = ""
+                cid = ""
+                resident: int | None = None
+                memory: int | None = None
+                for line in text.splitlines():
+                    k, sep, val = line.partition(":")
+                    if not sep:
+                        continue
+                    k = k.strip().lower()
+                    val = val.strip()
+                    if k == "drm-pdev":
+                        pdev = val
+                    elif k == "drm-client-id":
+                        cid = val
+                    elif k == "drm-resident-vram":
+                        resident = _parse_drm_size_bytes(val)
+                    elif k == "drm-memory-vram":
+                        memory = _parse_drm_size_bytes(val)
+                vbytes = resident if resident is not None else memory
+                if vbytes is None:
+                    continue
+                ckey = (pdev, cid or fd)
+                prev_v = seen_clients.get(ckey)
+                if prev_v is None or vbytes > prev_v:
+                    seen_clients[ckey] = vbytes
+            if seen_clients:
+                got[pid] = sum(seen_clients.values())
         return got
 
     # ------------------------------------------------------------------ processes
@@ -792,6 +1050,147 @@ def _smi_num(x: str) -> float | None:
 
 def _scale(v, k):
     return None if v is None else round(v * k, 4)
+
+
+_DRM_COMPUTE_DRIVERS = frozenset({"xe", "i915", "amdgpu"})
+_DRM_SKIP_DRIVERS = frozenset({
+    "simple-framebuffer", "bochs-drm", "virtio_gpu", "ast", "mgag200", "cirrus", "qxl", "vkms",
+})
+_DRM_PCI_NAMES = gpucatalog.PCI_NAMES
+_DRM_SIZE_UNITS = {
+    "b": 1, "kib": 1024, "kb": 1024, "k": 1024,
+    "mib": 1024 ** 2, "mb": 1024 ** 2, "m": 1024 ** 2,
+    "gib": 1024 ** 3, "gb": 1024 ** 3, "g": 1024 ** 3,
+}
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _read_int(path: str) -> int | None:
+    t = _read_text(path)
+    if t is None:
+        return None
+    try:
+        return int(t.strip())
+    except ValueError:
+        return None
+
+
+def _parse_uevent(text: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _drm_has_render_node(dev_dir: str) -> bool:
+    try:
+        return any(n.startswith("renderD") for n in os.listdir(os.path.join(dev_dir, "drm")))
+    except OSError:
+        return False
+
+
+def _drm_gpu_name(dev_dir: str, driver: str, vendor: str, device: str) -> str:
+    pname = (_read_text(os.path.join(dev_dir, "product_name")) or "").strip()
+    return gpucatalog.device_name(vendor, device, product_name=pname, driver=driver)
+
+
+def _parse_amd_dpm_active_mhz(text: str | None) -> float | None:
+    for line in (text or "").splitlines():
+        if "*" not in line:
+            continue
+        m = re.search(r"(\d+)\s*Mhz", line, re.I)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def _parse_drm_size_bytes(val: str) -> int | None:
+    parts = val.strip().split()
+    if not parts:
+        return None
+    try:
+        num = int(parts[0])
+    except ValueError:
+        return None
+    if num < 0:
+        return None
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    mult = _DRM_SIZE_UNITS.get(unit)
+    return None if mult is None else num * mult
+
+
+def _read_drm_hwmon(dev_dir: str, cur_c: dict, prev_c: dict,
+                    dt: float) -> tuple[float | None, float | None, float | None, float | None]:
+    """Read `(power_w, power_limit_w, temperature_c, freq_mhz)` from `<dev_dir>/hwmon/hwmon*`.
+    Supports `power1_average` / `power1_input` (µW) and Intel `xe`/`i915` `energy1_input` (µJ)
+    delta watts with wrap/reset/non-positive-dt protection."""
+    hbase = os.path.join(dev_dir, "hwmon")
+    try:
+        hdirs = [os.path.join(hbase, n) for n in sorted(os.listdir(hbase)) if n.startswith("hwmon")]
+    except OSError:
+        return None, None, None, None
+    power_w: float | None = None
+    power_lim_w: float | None = None
+    temp_c: float | None = None
+    freq_mhz: float | None = None
+    for hdir in hdirs:
+        if power_w is None:
+            for pf in ("power1_average", "power1_input"):
+                pw_uw = _read_int(os.path.join(hdir, pf))
+                if pw_uw is not None and pw_uw >= 0:
+                    power_w = round(pw_uw / 1_000_000.0, 2)
+                    break
+        if power_w is None:
+            e_uj = _read_int(os.path.join(hdir, "energy1_input"))
+            if e_uj is not None and e_uj >= 0:
+                cur_c["energy_uj"] = e_uj
+                p_uj = prev_c.get("energy_uj")
+                if p_uj is not None and dt > 0 and e_uj >= p_uj:
+                    power_w = round((e_uj - p_uj) / (1_000_000.0 * dt), 2)
+        if power_lim_w is None:
+            for lf in ("power1_cap", "power1_cap_max"):
+                lim_uw = _read_int(os.path.join(hdir, lf))
+                if lim_uw is not None and lim_uw > 0:
+                    power_lim_w = round(lim_uw / 1_000_000.0, 1)
+                    break
+        if temp_c is None:
+            temps: list[tuple[int, float]] = []
+            try:
+                fnames = sorted(os.listdir(hdir))
+            except OSError:
+                fnames = []
+            for fn in fnames:
+                m = re.fullmatch(r"temp(\d+)_input", fn)
+                if not m:
+                    continue
+                tv = _read_int(os.path.join(hdir, fn))
+                if tv is None:
+                    continue
+                tc = tv / 1000.0
+                if not (-40.0 < tc < 150.0):
+                    continue
+                lbl = (_read_text(os.path.join(hdir, f"temp{m.group(1)}_label")) or "").strip().lower()
+                prio = 0 if lbl in ("pkg", "edge", "gpu", "junction", "die") else (
+                    2 if lbl == "vram" else 1
+                )
+                temps.append((prio, tc))
+            if temps:
+                temps.sort(key=lambda x: x[0])
+                temp_c = round(temps[0][1], 1)
+        if freq_mhz is None:
+            f_hz = _read_int(os.path.join(hdir, "freq1_input"))
+            if f_hz is not None and f_hz >= 0:
+                freq_mhz = round(f_hz / 1_000_000.0, 1)
+    return power_w, power_lim_w, temp_c, freq_mhz
 
 
 # ====================================================================== remote hosts

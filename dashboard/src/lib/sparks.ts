@@ -2,11 +2,297 @@
 // and filters, a node's link and lease in words, the identity colours a node may take, the tags an
 // edit sends, the actions a node offers and what a plan's job says. Pure: views/fleet/ draws it.
 
-import type { ActionPlan, AgentJob, FleetDeployment, FleetLink, FleetNode, NodeAction, NodePatch, NodeStatus } from '../api/fleet';
+import type { ActionPlan, AgentJob, AvailabilityPolicy, FleetDeployment, FleetLink, FleetNode, NodeAction, NodeGpuSummary, NodeMemory, NodePatch, NodeStatus, SampleGpu } from '../api/fleet';
+import type { ApiModelCard } from '../api/types';
 
 export type SortKey = 'alias' | 'status' | 'serves' | 'mem' | 'temp' | 'power' | 'version' | 'link' | 'lease';
 export type StatusFilter = 'all' | NodeStatus | 'drained';
 export type KindFilter = 'all' | 'owned' | 'rented';
+
+export const WOL_MAC_RE = /^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+
+/** True when a node is intentionally in on-demand standby rather than unexpectedly offline. */
+export function isStandbyNode(n: Pick<FleetNode, 'status' | 'expected_offline'>): boolean {
+  return n.status === 'standby' || n.expected_offline === true;
+}
+
+/** True when a node has no live telemetry (either unexpectedly off or in on-demand standby). */
+export function isOfflineNode(n: Pick<FleetNode, 'status' | 'expected_offline'>): boolean {
+  return n.status === 'off' || isStandbyNode(n);
+}
+
+/** Effective display status, normalizing `expected_offline` onto `standby`. */
+export function effectiveNodeStatus(n: Pick<FleetNode, 'status' | 'expected_offline'>): NodeStatus {
+  return isStandbyNode(n) ? 'standby' : n.status;
+}
+
+export interface NodeHardwareSummary {
+  gpuLabel: string;
+  countBadge: string | null;
+  memoryBadge: string | null;
+  runtimeBadge: string | null;
+  pillText: string;
+  discrete: boolean;
+}
+
+export type NodeMemoryWithHost = NodeMemory & {
+  unified?: boolean;
+  host_total?: number;
+  host_used?: number;
+};
+
+export interface NodeMemoryDisplay {
+  /** True when the node has discrete GPU VRAM separate from host RAM. */
+  discrete: boolean;
+  /** Discrete GPU VRAM total (GiB), null on unified-memory nodes. */
+  vramTotal: number | null;
+  /** Discrete GPU VRAM used (GiB), null when unknown or on unified-memory nodes. */
+  vramUsed: number | null;
+  /** Host RAM total (GiB). NEVER falls back to discrete VRAM capacity. */
+  ramTotal: number | null;
+  /** Host RAM used (GiB). */
+  ramUsed: number | null;
+}
+
+/** Strictly separate Host RAM (used / total GiB) from Discrete GPU VRAM (vram_used / vram_total GiB).
+ *  Never pairs host RAM usage with discrete GPU VRAM capacity. */
+export function resolveNodeMemory(
+  mem: NodeMemoryWithHost | null | undefined,
+  liveHostRamUsed: number | null | undefined,
+  node?: Pick<FleetNode, 'gpus'> | null,
+): NodeMemoryDisplay {
+  const m = mem as NodeMemoryWithHost | null | undefined;
+  const gpuDiscrete = (node?.gpus ?? []).some((g) => g.memory_unified === false);
+  const hasVram = m?.vram_total != null && Number.isFinite(m.vram_total) && m.vram_total > 0;
+  const discrete = m?.unified === false ? true : m?.unified === true ? false : hasVram || gpuDiscrete;
+
+  const ramUsed =
+    liveHostRamUsed != null && Number.isFinite(liveHostRamUsed)
+      ? liveHostRamUsed
+      : m?.host_used != null && Number.isFinite(m.host_used)
+        ? m.host_used
+        : null;
+
+  if (discrete) {
+    const vramTotal = hasVram
+      ? m!.vram_total!
+      : (() => {
+          const sum = (node?.gpus ?? []).reduce(
+            (a, g) => a + (!g.memory_unified && g.vram_total_gib != null && g.vram_total_gib > 0 ? g.vram_total_gib : 0),
+            0,
+          );
+          return sum > 0 ? Math.round(sum * 100) / 100 : null;
+        })();
+    const vramUsed =
+      m?.vram_used != null && Number.isFinite(m.vram_used)
+        ? m.vram_used
+        : (() => {
+            const discGpus = (node?.gpus ?? []).filter(
+              (g) => !g.memory_unified && g.vram_total_gib != null && g.vram_total_gib > 0,
+            );
+            if (discGpus.length && discGpus.every((g) => g.vram_used_gib != null && Number.isFinite(g.vram_used_gib))) {
+              return Math.round(discGpus.reduce((a, g) => a + g.vram_used_gib!, 0) * 100) / 100;
+            }
+            return null;
+          })();
+    // Strictly NEVER fall back to m.usable / m.vram_total for host RAM on a discrete-VRAM node.
+    const ramTotal = m?.host_total != null && Number.isFinite(m.host_total) && m.host_total > 0 ? m.host_total : null;
+    return { discrete: true, vramTotal, vramUsed, ramTotal, ramUsed };
+  }
+
+  const ramTotal =
+    m?.host_total != null && Number.isFinite(m.host_total) && m.host_total > 0
+      ? m.host_total
+      : m?.usable != null && Number.isFinite(m.usable) && m.usable > 0
+        ? m.usable
+        : null;
+  return { discrete: false, vramTotal: null, vramUsed: null, ramTotal, ramUsed };
+}
+
+export interface FleetMemoryTileSummary {
+  /** 'vram' when every live node in scope is discrete-VRAM; 'ram' otherwise. */
+  mode: 'vram' | 'ram';
+  label: string;
+  used: number | null;
+  cap: number | null;
+  /** Per-node values matching `mode` (VRAM used for 'vram', host RAM used for 'ram'). */
+  byNode: Record<string, number | null>;
+  vramTotal: number | null;
+  vramUsed: number | null;
+  ramUsed: number | null;
+  ramCap: number | null;
+  hasDiscrete: boolean;
+}
+
+/** Aggregate overview memory tile without ever pairing host RAM usage against discrete GPU VRAM. */
+export function summarizeFleetMemoryTile(
+  nodes: readonly Pick<FleetNode, 'id' | 'alias' | 'status' | 'expected_offline' | 'gpus'>[],
+  memory: readonly NodeMemoryWithHost[],
+  liveMemByNode: Record<string, number | null>,
+): FleetMemoryTileSummary {
+  const memById = new Map(memory.map((m) => [m.node, m]));
+  const items = nodes.map((n) => {
+    const off = isOfflineNode(n);
+    const liveRam = off ? null : (liveMemByNode[n.id] ?? null);
+    const m = off ? undefined : memById.get(n.id);
+    return { node: n, off, d: resolveNodeMemory(m, liveRam, n) };
+  });
+
+  const live = items.filter((x) => !x.off);
+  const discWithVram = live.filter((x) => x.d.discrete && x.d.vramTotal != null);
+  const hasDiscrete = live.some((x) => x.d.discrete);
+
+  const vramTotal = discWithVram.length
+    ? Math.round(discWithVram.reduce((a, x) => a + x.d.vramTotal!, 0) * 100) / 100
+    : null;
+  const vramUsed =
+    discWithVram.length && discWithVram.every((x) => x.d.vramUsed != null)
+      ? Math.round(discWithVram.reduce((a, x) => a + x.d.vramUsed!, 0) * 100) / 100
+      : null;
+
+  const ramRep = live.filter((x) => x.d.ramUsed != null);
+  const ramUsed = ramRep.length
+    ? Math.round(ramRep.reduce((a, x) => a + x.d.ramUsed!, 0) * 100) / 100
+    : null;
+  const ramWithCap = live.filter((x) => x.d.ramTotal != null);
+  const allRamCapped = ramRep.every((x) => x.d.ramTotal != null);
+  const ramCap =
+    ramWithCap.length && allRamCapped
+      ? Math.round(ramWithCap.reduce((a, x) => a + x.d.ramTotal!, 0) * 100) / 100
+      : null;
+
+  const allDiscrete = live.length > 0 && discWithVram.length === live.length;
+  if (allDiscrete && vramTotal != null) {
+    const byNode: Record<string, number | null> = {};
+    for (const x of items) byNode[x.node.id] = x.off ? null : x.d.vramUsed;
+    return {
+      mode: 'vram',
+      label: 'VRAM used',
+      used: vramUsed,
+      cap: vramTotal,
+      byNode,
+      vramTotal,
+      vramUsed,
+      ramUsed,
+      ramCap,
+      hasDiscrete: true,
+    };
+  }
+
+  const byNode: Record<string, number | null> = {};
+  for (const x of items) byNode[x.node.id] = x.off ? null : x.d.ramUsed;
+  return {
+    mode: 'ram',
+    label: hasDiscrete ? 'Host RAM used' : 'Memory used',
+    used: ramUsed,
+    cap: ramCap,
+    byNode,
+    vramTotal,
+    vramUsed,
+    ramUsed,
+    ramCap,
+    hasDiscrete,
+  };
+}
+
+export type MergedGpu = NodeGpuSummary & Partial<Pick<SampleGpu, 'sm_mhz' | 'mem_mhz' | 'power_cap_w' | 'throttled' | 'throttle' | 'enc' | 'dec'>>;
+
+/** Merge live sample GPU entries with node-level GPU summary entries so every GPU on the host is shown. */
+export function mergeNodeGpus(sampleGpus?: SampleGpu[] | null, summaryGpus?: NodeGpuSummary[] | null): MergedGpu[] {
+  const sg = sampleGpus ?? [];
+  const ng = summaryGpus ?? [];
+  if (sg.length) {
+    return sg.map((g, i) => ({ ...(ng[i] ?? {}), ...g }));
+  }
+  return ng.map((g) => ({ ...g }));
+}
+
+const fmtGibBadge = (v: number): string => {
+  const r = Math.round(v * 10) / 10;
+  return Math.abs(r - Math.round(r)) < 0.05 ? String(Math.round(r)) : r.toFixed(1);
+};
+
+/** Infer a concise runtime badge (`CUDA`, `Vulkan`, `ROCm`, `Metal`, `DRM`) from GPU metadata. */
+export function gpuRuntimeBadge(
+  g: Pick<NodeGpuSummary, 'vendor' | 'driver' | 'source' | 'name' | 'memory_source'> | Pick<SampleGpu, 'vendor' | 'driver' | 'source' | 'name' | 'memory_source'>,
+  cuda?: string | null,
+): string | null {
+  const src = (g.source ?? '').toLowerCase();
+  const vendor = (g.vendor ?? '').toLowerCase();
+  const drv = (g.driver ?? '').toLowerCase();
+  const name = (g.name ?? '').toLowerCase();
+  const msrc = (g.memory_source ?? '').toLowerCase();
+  if (src === 'iokit' || vendor.includes('apple') || name.includes('apple')) return 'Metal';
+  if (src === 'nvml' || src === 'nvidia-smi' || src === 'dcgm' || vendor.includes('nvidia') || name.includes('nvidia') || name.includes('gb10') || !!cuda) return 'CUDA';
+  if (vendor.includes('intel') || drv === 'xe' || drv === 'i915' || name.includes('intel') || name.includes('arc')) return 'Vulkan';
+  if (vendor.includes('amd') || drv === 'amdgpu' || name.includes('radeon') || name.includes('instinct')) return msrc === 'hal' || src === 'hal' ? 'Vulkan' : 'ROCm';
+  if (src === 'hal' || msrc === 'hal') return 'Vulkan';
+  if (src === 'drm-sysfs') return 'DRM';
+  return null;
+}
+
+/** Human-readable telemetry source badge (`NVML`, `DRM`, `Vulkan/HAL`, `IOKit`, etc.). */
+export function gpuSourceBadge(source?: string | null, memorySource?: string | null): string | null {
+  if (!source) return memorySource === 'hal' ? 'HAL' : null;
+  const s = source.toLowerCase();
+  if (s === 'nvml') return 'NVML';
+  if (s === 'nvidia-smi') return 'nvidia-smi';
+  if (s === 'dcgm') return 'DCGM';
+  if (s === 'iokit') return 'IOKit';
+  if (s === 'hal') return 'Vulkan/HAL';
+  if (s === 'drm-sysfs') return memorySource?.toLowerCase() === 'hal' ? 'DRM · HAL' : 'DRM';
+  return source;
+}
+
+/** Summarize a node's GPU(s), memory mode (Unified vs discrete VRAM), and runtime for pills/cards. */
+export function summarizeNodeHardware(
+  n: Pick<FleetNode, 'hw' | 'dmi' | 'gpus'> & { inventory?: Partial<FleetNode['inventory']> },
+  memory?: Pick<NodeMemory, 'usable' | 'vram_total'> | null,
+): NodeHardwareSummary {
+  const gpus = n.gpus ?? [];
+  const countBadge = gpus.length > 1 ? `${gpus.length}× GPU` : null;
+  if (gpus.length > 0) {
+    const g0 = gpus[0];
+    const gpuLabel = (g0.name?.trim() || n.hw || 'GPU').replace(/\s+/g, ' ');
+    const anyDiscrete = gpus.some((g) => g.memory_unified === false) || (memory?.vram_total != null && memory.vram_total > 0);
+    const allUnified = !anyDiscrete && gpus.every((g) => g.memory_unified === true);
+    const sumVram = gpus.reduce((a, g) => a + (g.vram_total_gib != null && g.vram_total_gib > 0 ? g.vram_total_gib : 0), 0);
+    const totalVram = sumVram > 0 ? sumVram : (memory?.vram_total != null && memory.vram_total > 0 ? memory.vram_total : null);
+    let memoryBadge: string | null = null;
+    if (allUnified) {
+      const uniTotal = g0.vram_total_gib && g0.vram_total_gib > 0 ? g0.vram_total_gib : memory?.usable && memory.usable > 0 ? memory.usable : null;
+      memoryBadge = uniTotal != null ? `Unified ${fmtGibBadge(uniTotal)} GiB` : 'Unified';
+    } else if (totalVram != null) {
+      memoryBadge = `${fmtGibBadge(totalVram)} GiB VRAM`;
+    }
+    const runtimeBadge = gpuRuntimeBadge(g0, n.inventory?.cuda);
+    const parts = [countBadge, gpuLabel, memoryBadge, runtimeBadge].filter((x): x is string => !!x);
+    return { gpuLabel, countBadge, memoryBadge, runtimeBadge, pillText: parts.join(' · '), discrete: anyDiscrete || (!allUnified && totalVram != null) };
+  }
+  const gpuLabel = /GX10/i.test(n.dmi) ? 'ASUS GX10' : (n.hw || 'GPU').replace(/^NVIDIA /, '').replace(/ Founders Edition$/, ' FE');
+  const discrete = memory?.vram_total != null && memory.vram_total > 0;
+  const memoryBadge = discrete ? `${fmtGibBadge(memory!.vram_total!)} GiB VRAM` : memory?.usable && memory.usable > 0 && /GB10|GX10|Spark/i.test(`${n.hw} ${n.dmi}`) ? `Unified ${fmtGibBadge(memory.usable)} GiB` : null;
+  const runtimeBadge = n.inventory?.cuda ? 'CUDA' : null;
+  const parts = [gpuLabel, memoryBadge, runtimeBadge].filter((x): x is string => !!x);
+  return { gpuLabel, countBadge: null, memoryBadge, runtimeBadge, pillText: parts.join(' · '), discrete };
+}
+
+export type ModalityPill = 'Vision' | 'Audio' | 'TTS' | 'Tools' | 'Thinking';
+
+/** Extract concise modality/capability pills from a `/v1/models` model card. */
+export function modelCapabilityPills(card: ApiModelCard | null | undefined): ModalityPill[] {
+  if (!card) return [];
+  const caps = card.tandem?.capabilities ?? card.capabilities;
+  const inMods = new Set((card.input_modalities ?? []).map((x) => x.toLowerCase()));
+  const outMods = new Set((card.output_modalities ?? []).map((x) => x.toLowerCase()));
+  const out: ModalityPill[] = [];
+  if (caps?.vision || inMods.has('image')) out.push('Vision');
+  if (caps?.audio_in || inMods.has('audio')) out.push('Audio');
+  if (caps?.tts || caps?.audio_out || outMods.has('audio')) out.push('TTS');
+  if (caps?.tools) out.push('Tools');
+  if (caps?.thinking) out.push('Thinking');
+  return out;
+}
 
 export interface SparkRow {
   node: FleetNode;
@@ -21,7 +307,7 @@ export interface SparkRow {
   lease: string;
 }
 
-const STATUS_RANK: Record<NodeStatus, number> = { alert: 0, off: 1, draining: 2, up: 3 };
+const STATUS_RANK: Record<NodeStatus, number> = { alert: 0, off: 1, draining: 2, standby: 3, up: 4 };
 
 /** The links that reach a node: its LAN or tunnel link, and its fabric ones. */
 export function linksOf(id: string, links: FleetLink[]): FleetLink[] {
@@ -62,7 +348,7 @@ export interface RowInputs {
 
 export function sparkRows(i: RowInputs, t = Date.now() / 1000): SparkRow[] {
   return i.nodes.map((n) => {
-    const off = n.status === 'off';
+    const off = isOfflineNode(n);
     const v = (k: 'mem' | 'temp' | 'power') => (off ? null : (i.now[k]?.[n.id] ?? null));
     const lw = linkWords(n, i.links);
     return {
@@ -86,7 +372,7 @@ export function sortRows(rows: SparkRow[], key: SortKey, dir: 'asc' | 'desc'): S
       case 'alias':
         return r.node.alias.toLowerCase();
       case 'status':
-        return STATUS_RANK[r.node.status] * 10 + (r.node.drain?.state === 'drained' ? 1 : 0);
+        return STATUS_RANK[effectiveNodeStatus(r.node)] * 10 + (r.node.drain?.state === 'drained' ? 1 : 0);
       case 'serves':
         return r.deps.map((d) => d.name).join(' ').toLowerCase() || null;
       case 'mem':
@@ -129,9 +415,11 @@ export function filterRows(rows: SparkRow[], f: RowFilter): SparkRow[] {
     if (f.kind === 'owned' && !n.owned) return false;
     if (f.kind === 'rented' && n.owned) return false;
     if (f.status === 'drained' && n.drain?.state !== 'drained') return false;
-    if (f.status !== 'all' && f.status !== 'drained' && n.status !== f.status) return false;
+    if (f.status === 'standby' && !isStandbyNode(n)) return false;
+    if (f.status !== 'all' && f.status !== 'drained' && f.status !== 'standby' && effectiveNodeStatus(n) !== f.status) return false;
     if (!q) return true;
-    const hay = [n.alias, ...n.tags, n.hw, n.dmi, n.address, n.version, ...r.deps.map((d) => d.name)].join(' ').toLowerCase();
+    const gpuWords = (n.gpus ?? []).flatMap((g) => [g.name, g.vendor, g.driver, g.source, gpuRuntimeBadge(g, n.inventory?.cuda)]);
+    const hay = [n.alias, ...n.tags, n.hw, n.dmi, n.address, n.version, effectiveNodeStatus(n), ...gpuWords, ...r.deps.map((d) => d.name)].filter(Boolean).join(' ').toLowerCase();
     return q.split(/\s+/).every((w) => hay.includes(w));
   });
 }
@@ -151,6 +439,8 @@ export interface EditDraft {
   colour: number;
   icon: FleetNode['icon'];
   tags: string;
+  availability_policy?: AvailabilityPolicy;
+  wol_mac?: string;
 }
 
 /** The PATCH of an edit: only what changed; an error in words for what the controller refuses. */
@@ -167,6 +457,17 @@ export function editPatch(n: FleetNode, d: EditDraft, others: Pick<FleetNode, 'i
   if (d.colour !== n.colour) p.colour = d.colour;
   if (d.icon !== n.icon) p.icon = d.icon;
   if (tags.join('\n') !== n.tags.join('\n')) p.tags = tags;
+  if (d.availability_policy !== undefined) {
+    const cur = n.availability_policy ?? 'always_on';
+    if (d.availability_policy !== cur) p.availability_policy = d.availability_policy;
+  }
+  if (d.wol_mac !== undefined) {
+    const raw = d.wol_mac.trim();
+    if (raw && !WOL_MAC_RE.test(raw)) return { patch: null, error: 'Wake-on-LAN MAC must be XX:XX:XX:XX:XX:XX.' };
+    const nextMac = raw ? raw.toUpperCase() : null;
+    const curMac = n.wol_mac ? n.wol_mac.trim().toUpperCase() : null;
+    if (nextMac !== curMac) p.wol_mac = nextMac;
+  }
   return { patch: Object.keys(p).length ? p : null };
 }
 

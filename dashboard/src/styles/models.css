@@ -88,6 +88,33 @@ qse-models .link-btn {
 .dcard-meta code {
   font-size: inherit;
 }
+.dcard-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.cap-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-strong);
+  background: var(--bg-inset);
+  color: var(--ink-2);
+  font: 600 var(--fs-xs) var(--font-mono);
+  letter-spacing: 0.02em;
+}
+.cap-pill[data-cap='vision'],
+.cap-pill[data-cap='audio'],
+.cap-pill[data-cap='tts'] {
+  color: var(--teal);
+  border-color: color-mix(in srgb, var(--teal) 38%, transparent);
+}
+.cap-pill[data-cap='thinking'] {
+  color: var(--cobalt-hi);
+  border-color: color-mix(in srgb, var(--cobalt) 38%, transparent);
+}
 .dcard-members {
   display: flex;
   flex-wrap: wrap;

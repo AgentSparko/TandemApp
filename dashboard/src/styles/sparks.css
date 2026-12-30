@@ -143,6 +143,23 @@ qse-fleet-page .drain-ink,
 .sp-row.is-off td:not(:first-child) {
   opacity: 0.6;
 }
+.sp-row.is-standby td:not(:first-child) {
+  opacity: 0.82;
+}
+.sp-hw-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 4px;
+}
+.sp-wake-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
 .sp-row.is-draining td:first-child {
   box-shadow: inset 3px 0 0 var(--cobalt-hi);
 }
@@ -352,6 +369,30 @@ qse-fleet-page .drain-ink,
 .sp-banner.is-off {
   border-color: var(--err);
   background: var(--err-wash), var(--bg-2);
+}
+.sp-banner.is-standby {
+  border-color: var(--rule-strong);
+  background: var(--bg-3);
+}
+.sp-banner.is-standby .sp-banner-g {
+  color: var(--ink-2);
+}
+.avail-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.avail-form input {
+  width: 100%;
+}
+.sp-memory-split {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 16px;
+}
+.sp-memory-split .sp-memory {
+  margin-top: 0;
 }
 .sp-charts {
   display: grid;

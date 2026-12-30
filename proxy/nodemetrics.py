@@ -117,18 +117,45 @@ class Reader:
         except Exception:                                            # noqa: BLE001
             split = None
         g = lambda b: None if b is None else round(b / GIB, 2)       # noqa: E731
+        fused = None
+        if hasattr(self.local, "fused_gpus"):
+            try:
+                fused = self.local.fused_gpus(now, h, watched=watched)
+            except Exception:                                        # noqa: BLE001
+                fused = None
+        hal = None
+        if fused is None and mem.get("unified") is not True and hasattr(self.local, "hal_vram"):
+            try:
+                hal = self.local.hal_vram(now, watched=watched)
+            except Exception:                                        # noqa: BLE001
+                hal = None
+        gpus = self._gpus(h, hal=hal, fused=fused)
         memory = {"total": g(mem.get("total_bytes")), "available": g(mem.get("available_bytes")),
                   "used": g(mem.get("used_bytes")), "swap_total": g(mem.get("swap_total_bytes")),
                   "swap_used": g(mem.get("swap_used_bytes")), "unified": mem.get("unified")}
         if split is not None:
             memory.update({k: split[k] for k in ("weights", "kv", "cache", "other", "ceiling")})
+            for k in ("vram_total", "vram_used", "vram_available"):
+                if split.get(k) is not None:
+                    memory[k] = split[k]
             if self._read("proc", "meminfo") is not None:          # no page cache figure else
                 memory["page"] = split["page"]
+        if memory.get("vram_total") is None:
+            disc = [x for x in gpus
+                    if not x.get("memory_unified") and x.get("vram_total_gib") is not None]
+            if disc:
+                memory["vram_total"] = round(sum(x["vram_total_gib"] for x in disc), 2)
+                if all(x.get("vram_used_gib") is not None for x in disc):
+                    memory["vram_used"] = round(sum(x["vram_used_gib"] for x in disc), 2)
+                if all(x.get("vram_free_gib") is not None for x in disc):
+                    memory["vram_available"] = round(sum(x["vram_free_gib"] for x in disc), 2)
+                elif memory.get("vram_used") is not None:
+                    memory["vram_available"] = round(max(0.0, memory["vram_total"] - memory["vram_used"]), 2)
         fabric_if = self.local.fabric_ports()
         out = {
             "t": now,
             "node": self.local.figures(now, h),
-            "gpus": self._gpus(h),
+            "gpus": gpus,
             "memory": memory,
             "cpu": {"util": _r(None if cpu.get("utilization") is None
                                else cpu["utilization"] * 100.0),
@@ -149,20 +176,66 @@ class Reader:
         return prune(out)
 
     # ------------------------------------------------------------------ GPU
-    def _gpus(self, h: dict) -> list[dict]:
+    def _gpus(self, h: dict, hal: dict | None = None,
+              fused: list[dict] | None = None) -> list[dict]:
         n = self.collector._nvml_handle() if self.collector is not None else None
+        if fused is not None:
+            gpu_list = fused
+        else:
+            raw_gpus = [gp for gp in h.get("gpus") or [] if isinstance(gp, dict)]
+            gpu_list = nodesource.fuse_gpus(raw_gpus, [hal] if hal else [])
         out = []
-        for gp in h.get("gpus") or []:
-            row = {"index": gp.get("index"), "name": gp.get("name"),
-                   "util": _r(None if gp.get("utilization") is None
-                              else gp["utilization"] * 100.0),
-                   "sm_mhz": gp.get("sm_clock_mhz"), "mem_mhz": gp.get("mem_clock_mhz"),
-                   "power_w": gp.get("power_w"), "power_cap_w": gp.get("power_limit_w"),
-                   "temp_c": gp.get("temperature_c")}
-            if n is not None:
+        for idx, gp in enumerate(gpu_list):
+            unified = gp.get("memory_unified")
+            mem_tot = gp.get("memory_total_bytes")
+            mem_used = gp.get("memory_used_bytes")
+            mem_free = gp.get("memory_free_bytes")
+            mem_src = gp.get("memory_source")
+            if not unified and mem_tot is not None and mem_tot > 0:
+                if mem_free is None and mem_used is not None:
+                    mem_free = max(0, mem_tot - mem_used)
+                if mem_used is None and mem_free is not None:
+                    mem_used = max(0, mem_tot - mem_free)
+                if mem_src is None:
+                    mem_src = gp.get("source")
+            row = {
+                "index": gp.get("index", idx),
+                "name": gp.get("name"),
+                "vendor": gp.get("vendor"),
+                "pci_bus_id": gp.get("pci_bus_id"),
+                "driver": gp.get("driver"),
+                "source": gp.get("source"),
+                "util": _r(None if gp.get("utilization") is None
+                           else gp["utilization"] * 100.0),
+                "sm_mhz": gp.get("sm_clock_mhz"),
+                "mem_mhz": gp.get("mem_clock_mhz"),
+                "power_w": gp.get("power_w"),
+                "power_cap_w": gp.get("power_limit_w"),
+                "temp_c": gp.get("temperature_c"),
+                "vram_total_gib": None if mem_tot is None else round(mem_tot / GIB, 2),
+                "vram_used_gib": None if mem_used is None else round(mem_used / GIB, 2),
+                "vram_free_gib": None if mem_free is None else round(mem_free / GIB, 2),
+                "memory_unified": unified,
+                "memory_source": mem_src,
+            }
+            # Strictly gate NVML-only extras on NVML GPUs so DRM/IOKit/HAL indices never hit NVML.
+            gp_src = gp.get("source")
+            is_nvml = (gp_src == "nvml") or (
+                gp_src is None and h.get("gpu_source") in (None, "nvml")
+                and (gp.get("driver") or "nvidia") == "nvidia"
+                and (gp.get("vendor") or "NVIDIA") == "NVIDIA"
+                and nodesource._gpu_vendor(gp) in (None, "nvidia")
+            )
+            if n is not None and is_nvml:
                 row.update(self._nvml_extra(n, gp.get("index") or 0))
             out.append(row)
         return out
+
+    @staticmethod
+    def _pick_hal_gpu(raw_gpus: list[dict], hal: dict) -> int | None:
+        """Choose which discrete GPU without sysfs VRAM receives HAL discrete VRAM fusion,
+        always rejecting contradictory vendors even on PCI bus ID collision."""
+        return nodesource.match_hal_gpu(raw_gpus, hal)
 
     @staticmethod
     def _nvml_extra(n, i: int) -> dict:

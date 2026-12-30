@@ -91,6 +91,18 @@
               "name": {
                 "type": "string"
               },
+              "vendor": {
+                "type": "string"
+              },
+              "pci_bus_id": {
+                "type": "string"
+              },
+              "driver": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
               "util": {
                 "type": "number"
               },
@@ -108,6 +120,21 @@
               },
               "temp_c": {
                 "type": "number"
+              },
+              "vram_total_gib": {
+                "type": "number"
+              },
+              "vram_used_gib": {
+                "type": "number"
+              },
+              "vram_free_gib": {
+                "type": "number"
+              },
+              "memory_unified": {
+                "type": "boolean"
+              },
+              "memory_source": {
+                "type": "string"
               },
               "throttled": {
                 "type": "boolean"
@@ -167,6 +194,15 @@
             },
             "unified": {
               "type": "boolean"
+            },
+            "vram_total": {
+              "type": "number"
+            },
+            "vram_used": {
+              "type": "number"
+            },
+            "vram_available": {
+              "type": "number"
             }
           },
           "required": [],

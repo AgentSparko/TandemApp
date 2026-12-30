@@ -9,7 +9,7 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { describeError } from '../../api/client';
-import { fleet, METRICS, type EngineUpdateChannel, type EngineUpdatePlan, type EngineUpdateView, type EngineUpgradeWhen, type FleetEvent, type FleetLink, type FleetNode, type MetricKey, type MetricSeries, type NodeMemory, type Range } from '../../api/fleet';
+import { fleet, METRICS, wakeNode, type AvailabilityPolicy, type EngineUpdateChannel, type EngineUpdatePlan, type EngineUpdateView, type EngineUpgradeWhen, type FleetEvent, type FleetLink, type FleetNode, type FleetSample, type MetricKey, type MetricSeries, type NodeMemory, type Range } from '../../api/fleet';
 import type { ChartEvent } from '../../charts/fleet-chart';
 import '../../charts/fleet-chart';
 import { refreshContext, type ContextContent } from '../../lib/context';
@@ -18,12 +18,12 @@ import { refreshFleet } from '../../lib/fleet-state';
 import { segments } from '../../lib/engine-words';
 import { lastValue } from '../../lib/monitor';
 import type { View } from '../../lib/router';
-import { colourChoices, drainLine, editPatch, leaseWords, linksOf, nodeActions, type EditDraft } from '../../lib/sparks';
+import { colourChoices, drainLine, editPatch, gpuRuntimeBadge, isOfflineNode, isStandbyNode, leaseWords, linksOf, mergeNodeGpus, nodeActions, summarizeNodeHardware, WOL_MAC_RE, type EditDraft } from '../../lib/sparks';
 import { openWindow } from '../../ui/workspace';
 import { icon } from '../../ui/bits';
 import { isHollow, nodeChip, nodeColour, statusWords, STATUS_GLYPH } from '../../ui/node-chip';
 import { MonitorPage } from '../monitor/base';
-import { clock, eventRow, fmt, memBar, memLegend, since, signInCard, span, typeBadge } from '../monitor/bits';
+import { clock, eventRow, fmt, gpuCards, memBar, memLegend, since, signInCard, span, typeBadge, vramBar } from '../monitor/bits';
 import { chartEvents, checkSession, fromFleet, needsSignIn, onSession } from '../monitor/data';
 import './action-dialog';
 import type { QseNodeAction } from './action-dialog';
@@ -47,12 +47,21 @@ export class QseSparkNode extends MonitorPage {
   @state() private charts: Partial<Record<MetricKey, MetricSeries>> = {};
   @state() private marks: ChartEvent[] = [];
   @state() private memory: NodeMemory | null = null;
+  @state() private sample: FleetSample | null = null;
   @state() private links: FleetLink[] = [];
   @state() private events: FleetEvent[] = [];
   @state() private gone = false;
   @state() private edit: EditDraft | null = null;
   @state() private editErr = '';
   @state() private saving = false;
+  @state() private availPolicy: AvailabilityPolicy | null = null;
+  @state() private availMac: string | null = null;
+  @state() private availSaving = false;
+  @state() private availErr = '';
+  @state() private availSaved = '';
+  @state() private wakeBusy = false;
+  @state() private wakeMsg = '';
+  @state() private wakeErr = '';
   @state() private testing = '';
   @state() private testErr: Record<string, string> = {};
   @state() private engineUpd: EngineUpdateView | null = null;
@@ -110,6 +119,14 @@ export class QseSparkNode extends MonitorPage {
     if (ch.has('nodeId') && ch.get('nodeId') !== undefined) {
       this.edit = null;
       this.charts = {};
+      this.sample = null;
+      this.availPolicy = null;
+      this.availMac = null;
+      this.availErr = '';
+      this.availSaved = '';
+      this.wakeBusy = false;
+      this.wakeMsg = '';
+      this.wakeErr = '';
       this.showAllServes = false;
       this.servesFilter = '';
       this.stopEngPoll();
@@ -140,9 +157,10 @@ export class QseSparkNode extends MonitorPage {
     const src = `node:${id}`;
     const readEng = !this.engChecking;
     const viewSeq = readEng ? ++this.engViewSeq : -1;
-    const [series, mem, topo, evs, engUpd] = await Promise.all([
+    const [series, mem, sample, topo, evs, engUpd] = await Promise.all([
       Promise.all(CHARTS.map((k) => fleet.metrics({ source: src, metric: k, range: this.range }).catch(() => null))),
       fleet.memory().catch(() => null),
+      fromFleet(() => fleet.sample(id)).catch(() => null),
       fromFleet(() => fleet.topology()).catch(() => null),
       fleet.events({ node: id, limit: 8 }).catch(() => null),
       readEng ? fleet.engineUpdate(id).catch(() => null) : Promise.resolve(null),
@@ -157,6 +175,7 @@ export class QseSparkNode extends MonitorPage {
     this.charts = charts;
     this.marks = marks;
     this.memory = mem?.nodes.find((m) => m.node === id) ?? null;
+    if (sample && sample !== 'absent') this.sample = sample;
     if (topo && topo !== 'absent') this.links = linksOf(id, topo.links);
     if (evs) this.events = evs.events;
     if (engUpd && viewSeq === this.engViewSeq) {
@@ -171,15 +190,16 @@ export class QseSparkNode extends MonitorPage {
   protected context(): ContextContent {
     const n = this.node;
     if (!n) return { title: 'Spark', body: html`<p class="small muted">${this.gone ? 'This Spark is not in the fleet any more.' : 'Reading the fleet…'}</p>` };
+    const off = isOfflineNode(n);
     const now = (k: MetricKey) => lastValue(this.charts[k]?.series[0]?.values ?? []);
     return {
       title: n.alias,
       body: html`<section class="csec"><div class="csec-h"><span class="eyebrow">Now</span></div>
           <div class="insp-figs">
-            <div><span>tok/s</span><b class="num">${n.status === 'off' ? '—' : fmt(now('tps'))}</b></div>
-            <div><span>GPU °C</span><b class="num">${n.status === 'off' ? '—' : fmt(now('temp'))}</b></div>
-            <div><span>W</span><b class="num">${n.status === 'off' ? '—' : fmt(now('power'))}</b></div>
-            <div><span>GiB</span><b class="num">${n.status === 'off' ? '—' : fmt(now('mem'), 1)}</b></div>
+            <div><span>tok/s</span><b class="num">${off ? '—' : fmt(now('tps'))}</b></div>
+            <div><span>GPU °C</span><b class="num">${off ? '—' : fmt(now('temp'))}</b></div>
+            <div><span>W</span><b class="num">${off ? '—' : fmt(now('power'))}</b></div>
+            <div><span>GiB</span><b class="num">${off ? '—' : fmt(now('mem'), 1)}</b></div>
           </div></section>
         <section class="csec"><div class="csec-h"><span class="eyebrow">Latest events</span><a class="small" href="#/events">All</a></div>${this.events.length ? html`<div class="ev-list is-compact">${this.events.slice(0, 5).map((e) => eventRow(e, this.fleetState!.nodes, this.fleetState!.deployments))}</div>` : html`<p class="small muted">No events of ${n.alias} yet.</p>`}</section>`,
     };
@@ -188,7 +208,14 @@ export class QseSparkNode extends MonitorPage {
   // ---- edit in place -------------------------------------------------------------------------------
   private startEdit(): void {
     const n = this.node!;
-    this.edit = { alias: n.alias, colour: n.colour, icon: n.icon, tags: n.tags.join(', ') };
+    this.edit = {
+      alias: n.alias,
+      colour: n.colour,
+      icon: n.icon,
+      tags: n.tags.join(', '),
+      availability_policy: n.availability_policy ?? 'always_on',
+      wol_mac: n.wol_mac ?? '',
+    };
     this.editErr = '';
   }
 
@@ -210,6 +237,8 @@ export class QseSparkNode extends MonitorPage {
       await fleet.patchNode(n.id, patch);
       this.edit = null;
       this.editErr = '';
+      this.availPolicy = null;
+      this.availMac = null;
       refreshFleet();
     } catch (e) {
       const x = describeError(e);
@@ -217,6 +246,60 @@ export class QseSparkNode extends MonitorPage {
       this.editErr = x.status === 401 ? 'Sign in with the admin password to change a Spark.' : x.message;
     } finally {
       this.saving = false;
+    }
+  }
+
+  private async saveAvailability(n: FleetNode): Promise<void> {
+    if (this.availSaving) return;
+    const nextPolicy = this.availPolicy ?? n.availability_policy ?? 'always_on';
+    const rawMac = (this.availMac ?? n.wol_mac ?? '').trim();
+    if (rawMac && !WOL_MAC_RE.test(rawMac)) {
+      this.availErr = 'Wake-on-LAN MAC must be XX:XX:XX:XX:XX:XX.';
+      return;
+    }
+    const nextMac = rawMac ? rawMac.toUpperCase() : null;
+    const curPolicy = n.availability_policy ?? 'always_on';
+    const curMac = n.wol_mac ? n.wol_mac.trim().toUpperCase() : null;
+    const patch: { availability_policy?: AvailabilityPolicy; wol_mac?: string | null } = {};
+    if (nextPolicy !== curPolicy) patch.availability_policy = nextPolicy;
+    if (nextMac !== curMac) patch.wol_mac = nextMac;
+    if (!Object.keys(patch).length) {
+      this.availSaved = 'No changes to save.';
+      return;
+    }
+    this.availSaving = true;
+    this.availErr = '';
+    this.availSaved = '';
+    try {
+      await fleet.patchNode(n.id, patch);
+      this.availPolicy = null;
+      this.availMac = null;
+      this.availSaved = 'Saved.';
+      refreshFleet();
+    } catch (e) {
+      const x = describeError(e);
+      if (x.status === 401) await checkSession(true);
+      this.availErr = x.status === 401 ? 'Sign in with the admin password to change availability settings.' : x.message;
+    } finally {
+      this.availSaving = false;
+    }
+  }
+
+  private async onWake(n: FleetNode): Promise<void> {
+    if (this.wakeBusy) return;
+    this.wakeBusy = true;
+    this.wakeMsg = '';
+    this.wakeErr = '';
+    try {
+      const r = await wakeNode(n.id);
+      this.wakeMsg = `Wake-on-LAN magic packet sent to ${r.mac}.`;
+      refreshFleet();
+    } catch (e) {
+      const x = describeError(e);
+      if (x.status === 401) await checkSession(true);
+      this.wakeErr = x.status === 401 ? 'Sign in with the admin password to wake a node.' : x.message;
+    } finally {
+      this.wakeBusy = false;
     }
   }
 
@@ -234,6 +317,11 @@ export class QseSparkNode extends MonitorPage {
           <span class="xs faint">Colours 5 to 8 repeat the four hues hollow; their chart lines are dashed.</span>
         </fieldset>
         <label class="field"><span>Icon</span><select data-edit-icon @change=${(e: Event) => set({ icon: (e.target as HTMLSelectElement).value as FleetNode['icon'] })}>${ICONS.map((i) => html`<option value=${i} ?selected=${d.icon === i}>${i}</option>`)}</select></label>
+        <label class="field"><span>Availability policy</span><select data-edit-policy @change=${(e: Event) => set({ availability_policy: (e.target as HTMLSelectElement).value as AvailabilityPolicy })}>
+          <option value="always_on" ?selected=${(d.availability_policy ?? 'always_on') === 'always_on'}>Always on</option>
+          <option value="on_demand" ?selected=${d.availability_policy === 'on_demand'}>On demand (workstation)</option>
+        </select></label>
+        <label class="field"><span>Wake-on-LAN MAC (optional)</span><input class="num" data-edit-wol placeholder="AA:BB:CC:DD:EE:FF" .value=${d.wol_mac ?? ''} @input=${(e: Event) => set({ wol_mac: (e.target as HTMLInputElement).value })} /></label>
       </div>
       ${this.editErr ? html`<p class="small err-ink" data-edit-error>${this.editErr}</p>` : nothing}
       ${needsSignIn() ? signInCard('Changing a Spark', false) : nothing}
@@ -243,36 +331,55 @@ export class QseSparkNode extends MonitorPage {
 
   // ---- parts ---------------------------------------------------------------------------------------
   private header(n: FleetNode): TemplateResult {
-    const st = n.status;
-    const tone = st === 'off' ? 'err-ink' : st === 'alert' ? 'warn-ink' : st === 'draining' ? 'drain-ink' : 'ok-ink';
+    const standby = isStandbyNode(n);
+    const st = standby ? 'standby' : n.status;
+    const tone = standby ? 'standby-ink' : st === 'off' ? 'err-ink' : st === 'alert' ? 'warn-ink' : st === 'draining' ? 'drain-ink' : 'ok-ink';
+    const hw = summarizeNodeHardware(n, this.memory);
     const lease = n.lease_end != null ? html` · lease <span class=${n.lease_end - Date.now() / 1000 < 3 * 86400 ? 'warn-ink' : ''}>${leaseWords(n)}</span>${n.cost_per_hour ? ` (${n.cost_per_hour.toFixed(2)} an hour)` : ''}` : nothing;
     return html`<nav class="xs muted sp-crumb" aria-label="Breadcrumb"><a href="#/sparks">Sparks</a> / <span>${n.alias}</span></nav>
       <header class="page-head sp-node-head" data-page="spark" data-node=${n.id}>
         <span class="sp-node-sw ${isHollow(n.colour) ? 'is-hollow' : ''}" style=${`--c:${nodeColour(n.colour)}`} aria-hidden="true"></span>
         <div class="sp-node-t">
-          <div class="eyebrow">Fleet · Spark · ${n.icon}</div>
+          <div class="eyebrow">Fleet · Node · ${n.icon}</div>
           <div class="row sp-node-title">
             <h1 data-node-alias>${n.alias}</h1>
-            <span class="sp-status ${tone}" data-status=${st}><span aria-hidden="true">${STATUS_GLYPH[st]}</span> ${statusWords(n)}</span>
+            ${standby
+              ? html`<span class="standby-pill" data-status="standby"><span aria-hidden="true">${STATUS_GLYPH.standby}</span> Standby</span>`
+              : html`<span class="sp-status ${tone}" data-status=${st}><span aria-hidden="true">${STATUS_GLYPH[st]}</span> ${statusWords(n)}</span>`}
+            <span class="hw-pill num" data-hw-pill>${hw.pillText}</span>
+            ${n.availability_policy === 'on_demand' ? html`<span class="tag">on demand</span>` : nothing}
             ${n.tags.map((t) => html`<span class="tag">${t}</span>`)}
           </div>
           <p class="page-sub">${n.dmi || n.hw} · ${n.transport === 'tunnel' ? 'SSH tunnel' : n.transport === 'ssh' ? 'SSH' : 'LAN'} <span class="num">${n.address}</span> · TandemLLM <span class="num">${n.version || '—'}</span>${lease}</p>
         </div>
-        ${this.edit ? nothing : html`<button type="button" class="btn btn-sm" data-edit @click=${() => this.startEdit()}>${icon('edit')} Edit alias, colour, icon, tags</button>`}
+        ${this.edit ? nothing : html`<button type="button" class="btn btn-sm" data-edit @click=${() => this.startEdit()}>${icon('edit')} Edit identity &amp; policy</button>`}
       </header>`;
   }
 
   private banners(n: FleetNode): TemplateResult {
     const d = drainLine(n);
+    const standby = isStandbyNode(n);
     const op = n.operational;
-    const hasEngineIssue = !!op?.engines?.some((e) => e.http !== 'up');
-    const hasAgentIssue = op?.agent?.state === 'unreachable' || op?.agent?.state === 'auth_refused' || op?.agent?.state === 'identity_mismatch';
+    const hasEngineIssue = !standby && !!op?.engines?.some((e) => e.http !== 'up');
+    const hasAgentIssue = !standby && (op?.agent?.state === 'unreachable' || op?.agent?.state === 'auth_refused' || op?.agent?.state === 'identity_mismatch');
     const showRecovery = hasEngineIssue || hasAgentIssue || !!op?.duplicate_of;
     const targetId = n.transport === 'ssh' ? (op?.duplicate_of ? `node:${op.duplicate_of}` : n.id) : `node:${n.id}`;
     const healthHref = `#/health/${encodeURIComponent(targetId)}`;
     return html`${d ? html`<div class="panel sp-banner is-drain" data-drain=${n.drain!.state} role="status"><span class="sp-banner-g" aria-hidden="true">◐</span><div><b>${d.title}</b><p class="small muted">${d.text}${n.drain!.by ? ` Drained by ${n.drain!.by} at ${clock(n.drain!.since)}.` : ''}</p></div>${n.drain!.state === 'drained' ? html`<button type="button" class="btn btn-sm" @click=${() => this.dialog?.open(n, 'undrain')}>Undrain</button>` : nothing}</div>` : nothing}
-      ${n.status === 'alert' ? html`<div class="panel sp-banner is-alert" role="status"><span class="sp-banner-g" aria-hidden="true">⚠</span><div><b>${sayText(n.status_text)}</b><p class="small muted">See the alert in <a href="#/events">Events &amp; Alerts</a>${n.drain ? '' : `, or drain ${n.alias} until it is fixed`}.</p></div></div>` : nothing}
-      ${n.status === 'off' && !n.drain ? html`<div class="panel sp-banner is-off" role="status"><span class="sp-banner-g" aria-hidden="true">○</span><div><b>${n.alias} is off</b><p class="small muted">${sayText(n.status_text)}</p></div></div>` : nothing}
+      ${n.status === 'alert' && !standby ? html`<div class="panel sp-banner is-alert" role="status"><span class="sp-banner-g" aria-hidden="true">⚠</span><div><b>${sayText(n.status_text)}</b><p class="small muted">See the alert in <a href="#/events">Events &amp; Alerts</a>${n.drain ? '' : `, or drain ${n.alias} until it is fixed`}.</p></div></div>` : nothing}
+      ${standby && !n.drain
+        ? html`<div class="panel sp-banner is-standby" data-standby-banner role="status">
+            <span class="sp-banner-g" aria-hidden="true">${STATUS_GLYPH.standby}</span>
+            <div>
+              <b>${n.alias} is in standby</b>
+              <p class="small muted">${n.status_text || 'On-demand workstation offline. Offline alerts are suppressed while in standby.'}</p>
+              ${this.wakeMsg ? html`<p class="xs ok-ink" data-wake-msg>${this.wakeMsg}</p>` : nothing}
+              ${this.wakeErr ? html`<p class="xs err-ink" data-wake-err>${this.wakeErr}</p>` : nothing}
+            </div>
+            ${n.wol_mac ? html`<button type="button" class="btn btn-primary btn-sm" data-act="wake" ?disabled=${this.wakeBusy} @click=${() => void this.onWake(n)}>${this.wakeBusy ? 'Waking…' : 'Wake node'}</button>` : nothing}
+          </div>`
+        : nothing}
+      ${n.status === 'off' && !standby && !n.drain ? html`<div class="panel sp-banner is-off" role="status"><span class="sp-banner-g" aria-hidden="true">○</span><div><b>${n.alias} is off</b><p class="small muted">${sayText(n.status_text)}</p></div>${n.wol_mac ? html`<button type="button" class="btn btn-sm" data-act="wake" ?disabled=${this.wakeBusy} @click=${() => void this.onWake(n)}>${this.wakeBusy ? 'Waking…' : 'Wake node'}</button>` : nothing}</div>` : nothing}
       ${showRecovery
         ? html`<div class="panel sp-banner is-alert" data-operational-banner role="status"><span class="sp-banner-g" aria-hidden="true">⚠</span><div><b>Operational status</b><p class="small muted">${[
             op?.agent ? `Agent: ${op.agent.state.replace(/_/g, ' ')}` : '',
@@ -284,7 +391,51 @@ export class QseSparkNode extends MonitorPage {
         : nothing}`;
   }
 
+  private gpusPanel(n: FleetNode): TemplateResult | typeof nothing {
+    const list = mergeNodeGpus(this.sample?.sample?.gpus, n.gpus);
+    if (!list.length) return nothing;
+    return html`<section class="panel" data-panel="gpus">
+      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">GPUs <span class="xs muted num">${list.length}</span></h2><p class="panel-sub">Every accelerator reported by this host</p></div></header>
+      ${gpuCards(list, n.inventory.cuda, this.sample?.sample?.memory?.unified)}
+    </section>`;
+  }
+
+  private availabilityPanel(n: FleetNode): TemplateResult {
+    const policy = this.availPolicy ?? n.availability_policy ?? 'always_on';
+    const macVal = this.availMac ?? n.wol_mac ?? '';
+    const dirty = policy !== (n.availability_policy ?? 'always_on') || (macVal.trim().toUpperCase() || null) !== (n.wol_mac ? n.wol_mac.trim().toUpperCase() : null);
+    return html`<section class="panel" data-panel="availability">
+      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Availability &amp; Wake</h2><p class="panel-sub">Control whether offline suppresses alerts and send Wake-on-LAN.</p></div></header>
+      <div class="avail-form">
+        <div class="seg" role="radiogroup" aria-label="Availability policy">
+          <button type="button" role="radio" class="seg-btn ${policy === 'always_on' ? 'is-on' : ''}" aria-checked=${policy === 'always_on'} data-policy="always_on" @click=${() => ((this.availPolicy = 'always_on'), (this.availErr = ''), (this.availSaved = ''))}>Always on</button>
+          <button type="button" role="radio" class="seg-btn ${policy === 'on_demand' ? 'is-on' : ''}" aria-checked=${policy === 'on_demand'} data-policy="on_demand" @click=${() => ((this.availPolicy = 'on_demand'), (this.availErr = ''), (this.availSaved = ''))}>On demand (workstation)</button>
+        </div>
+        <p class="xs muted">${policy === 'on_demand' ? 'Shows as Standby when powered down instead of triggering offline error alarms.' : 'Expected to stay online; unreachable triggers a node-down alert.'}</p>
+        <label class="field">
+          <span>Wake-on-LAN MAC</span>
+          <input class="num" data-avail-mac placeholder="AA:BB:CC:DD:EE:FF" .value=${macVal} @input=${(e: Event) => ((this.availMac = (e.target as HTMLInputElement).value), (this.availErr = ''), (this.availSaved = ''))} />
+        </label>
+        <div class="row">
+          <button type="button" class="btn btn-primary btn-sm" data-avail-save ?disabled=${!dirty || this.availSaving} @click=${() => void this.saveAvailability(n)}>${this.availSaving ? 'Saving…' : 'Save'}</button>
+          <button type="button" class="btn btn-sm" data-act="wake-node" ?disabled=${!n.wol_mac || this.wakeBusy} title=${n.wol_mac ? `Send Wake-on-LAN magic packet to ${n.wol_mac}` : 'Save a Wake-on-LAN MAC address first'} @click=${() => void this.onWake(n)}>${this.wakeBusy ? 'Waking…' : 'Wake node'}</button>
+          ${this.availSaved ? html`<span class="xs ok-ink">${this.availSaved}</span>` : nothing}
+        </div>
+        ${this.availErr ? html`<p class="xs err-ink" data-avail-err>${this.availErr}</p>` : nothing}
+        ${this.wakeMsg ? html`<p class="xs ok-ink" data-wake-msg>${this.wakeMsg}</p>` : nothing}
+        ${this.wakeErr ? html`<p class="xs err-ink" data-wake-err>${this.wakeErr}</p>` : nothing}
+      </div>
+    </section>`;
+  }
+
   private chartsPanel(n: FleetNode): TemplateResult {
+    const sm = this.sample?.sample?.memory;
+    const vramTotal = sm?.vram_total ?? this.memory?.vram_total ?? null;
+    const vramUsed = sm?.vram_used ?? this.memory?.vram_used ?? null;
+    const vramAvail = sm?.vram_available ?? this.memory?.vram_available ?? (vramTotal != null && vramUsed != null ? Math.max(0, vramTotal - vramUsed) : null);
+    const isDiscrete = sm?.unified === false || (vramTotal != null && vramTotal > 0) || (n.gpus?.some((g) => g.memory_unified === false) ?? false);
+    const vramSrc = this.sample?.sample?.gpus?.find((g) => g.memory_source)?.memory_source ?? n.gpus?.find((g) => g.memory_source)?.memory_source ?? null;
+    const off = isOfflineNode(n);
     return html`<section class="panel" data-panel="quick-charts">
       <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Quick charts</h2><p class="panel-sub">${n.alias} only · ◆ events</p></div>
         <div class="panel-tools"><div class="seg" role="radiogroup" aria-label="Range">${RANGES.map((r) => html`<button type="button" role="radio" class="seg-btn ${this.range === r ? 'is-on' : ''}" aria-checked=${this.range === r} data-range=${r} @click=${() => ((this.range = r), (this.charts = {}), this.reload())}>${r}</button>`)}</div></div></header>
@@ -296,7 +447,22 @@ export class QseSparkNode extends MonitorPage {
             ? html`<qse-fleet-chart chart-id=${`node-${k}`} .series=${m.series.map((s) => ({ id: s.node, alias: n.alias, colour: n.colour, values: s.values }))} agg=${m.agg} unit=${m.unit} .t0=${m.t0} .step=${m.step_s} .decimals=${info.decimals} .cap=${m.cap} .max=${info.max ?? null} .events=${this.marks} mode="lines" no-switch .height=${130} aria-label=${`${n.alias} ${info.label} over ${m.range}`}></qse-fleet-chart>`
             : html`<div class="skeleton" style="height:130px"></div>`}</div>`;
       })}</div>
-      ${this.memory ? html`<div class="sp-memory"><div class="small muted">Unified memory</div>${memBar(this.memory)}${memLegend(this.memory)}</div>` : html`<p class="small muted">No memory split from ${n.alias}${n.status === 'off' ? ' while it is off' : ''}.</p>`}
+      ${isDiscrete
+        ? html`<div class="sp-memory-split">
+            ${vramTotal != null && vramTotal > 0
+              ? html`<div class="sp-memory" data-mem-vram>
+                  <div class="row-between small muted"><span>Discrete VRAM${vramSrc ? html` <span class="tag gpu-msrc">${vramSrc.toUpperCase()}</span>` : nothing}</span><span class="num">${vramUsed != null ? `${fmt(vramUsed, 1)} / ` : ''}${fmt(vramTotal, 1)} GiB${vramAvail != null ? ` · ${fmt(vramAvail, 1)} free` : ''}</span></div>
+                  ${vramBar(vramUsed, vramTotal, false, vramSrc)}
+                </div>`
+              : nothing}
+            <div class="sp-memory" data-mem-ram>
+              <div class="row-between small muted"><span>Host RAM</span><span class="num">${sm?.used != null && sm?.total != null ? `${fmt(sm.used, 1)} / ${fmt(sm.total, 1)} GiB${sm.available != null ? ` · ${fmt(sm.available, 1)} available` : ''}` : this.memory ? `${fmt(this.memory.usable, 1)} GiB usable` : '—'}</span></div>
+              ${this.memory ? html`${memBar(this.memory)}${memLegend(this.memory)}` : nothing}
+            </div>
+          </div>`
+        : this.memory
+          ? html`<div class="sp-memory"><div class="small muted">Unified memory</div>${memBar(this.memory)}${memLegend(this.memory)}</div>`
+          : html`<p class="small muted">No memory split from ${n.alias}${off ? (isStandbyNode(n) ? ' while in standby' : ' while it is off') : ''}.</p>`}
     </section>`;
   }
 
@@ -399,8 +565,9 @@ export class QseSparkNode extends MonitorPage {
         <div><dt>node id</dt><dd class="num">${n.id}</dd></div>
         <div><dt>OS</dt><dd>${v(inv.os)}</dd></div>
         <div><dt>kernel</dt><dd class="num">${v(inv.kernel)}</dd></div>
-        <div><dt>driver / CUDA</dt><dd class="num">${v(inv.driver)} / ${v(inv.cuda)}</dd></div>
+        <div><dt>${inv.cuda ? 'driver / CUDA' : 'driver / runtime'}</dt><dd class="num">${v(inv.driver ?? n.gpus?.[0]?.driver ?? null)} / ${inv.cuda ? inv.cuda : (n.gpus?.[0] ? (gpuRuntimeBadge(n.gpus[0], inv.cuda) ?? v(null)) : v(null))}</dd></div>
         <div><dt>TandemLLM</dt><dd class="num">${n.version || NOT_READ}</dd></div>
+        <div><dt>availability</dt><dd>${n.availability_policy === 'on_demand' ? 'On demand (workstation)' : 'Always on'}${n.wol_mac ? html` · WoL <span class="num">${n.wol_mac}</span>` : nothing}</dd></div>
         <div><dt>disks</dt><dd>${v(inv.disk)}</dd></div>
         <div><dt>NICs</dt><dd>${v(inv.nics)}</dd></div>
         <div><dt>CX7</dt><dd>${inv.cx7 ?? html`<span class="muted">No ConnectX network interface detected</span>`}</dd></div>
@@ -651,8 +818,8 @@ export class QseSparkNode extends MonitorPage {
       return html`<nav class="xs muted sp-crumb"><a href="#/sparks">Sparks</a></nav><header class="page-head" data-page="spark-gone"><div class="eyebrow">Fleet · Spark</div><h1>Not in the fleet</h1><p class="page-sub">No Spark ${this.nodeId} is paired with this controller: it was forgotten or released.</p></header><a class="btn" href="#/sparks">All Sparks</a>`;
     return html`${this.header(n)}${this.edit ? this.editPanel(n) : nothing}${this.banners(n)}
       <div class="g-wide">
-        <div class="mon-col">${this.chartsPanel(n)}${this.actionsPanel(n)}${this.linksPanel(n)}</div>
-        <div class="mon-col">${this.servesPanel(n)}${this.engineUpdatePanel(n)}${this.inventoryPanel(n)}</div>
+        <div class="mon-col">${this.gpusPanel(n)}${this.chartsPanel(n)}${this.actionsPanel(n)}${this.linksPanel(n)}</div>
+        <div class="mon-col">${this.servesPanel(n)}${this.availabilityPanel(n)}${this.engineUpdatePanel(n)}${this.inventoryPanel(n)}</div>
       </div>
       <p class="xs faint mon-foot">read ${clock(Date.now() / 1000)} · every 10 s while live</p>`;
   }

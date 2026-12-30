@@ -27,6 +27,24 @@
         "type": "string"
       }
     },
+    "runtime": {
+      "enum": [
+        "auto",
+        "cuda",
+        "vulkan",
+        "rocm",
+        "metal",
+        "cpu"
+      ]
+    },
+    "engine_mode": {
+      "enum": [
+        "managed_script",
+        "attach_engine",
+        "external_port",
+        "skip"
+      ]
+    },
     "options": {
       "type": "object",
       "additionalProperties": {
@@ -54,6 +72,42 @@
           },
           "upgrade": {
             "type": "boolean"
+          },
+          "runtime": {
+            "enum": [
+              "auto",
+              "cuda",
+              "vulkan",
+              "rocm",
+              "metal",
+              "cpu"
+            ]
+          },
+          "engine_mode": {
+            "enum": [
+              "managed_script",
+              "attach_engine",
+              "external_port",
+              "skip"
+            ]
+          },
+          "engine_port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "engine_kind": {
+            "enum": [
+              "tandemllm",
+              "vllm",
+              "sglang",
+              "generic"
+            ]
+          },
+          "engine_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
           }
         },
         "additionalProperties": false

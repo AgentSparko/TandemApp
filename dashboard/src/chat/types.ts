@@ -5,6 +5,7 @@
 // contract says nothing yet, the "Designer requests" section at its end names the gap.
 
 import type { CacheSource } from '../api/types';
+import type { CallCapabilities } from './call-wire';
 
 // ---- conversations ----------------------------------------------------------------------------
 
@@ -627,8 +628,20 @@ export interface ModelInfo {
   max_len: number;
   profiles: { id: string; name: string; description: string }[];
   backend?: 'engine' | 'proxy' | 'cloud';
+  input_modalities?: string[];
+  output_modalities?: string[];
   /** `effort_default`: a provider's default level (DeepSeek's high), from its model list */
-  capabilities?: { thinking: boolean; effort_levels: string[]; effort_default?: string | null; tools: boolean; vision: boolean; structured: boolean };
+  capabilities?: {
+    thinking: boolean;
+    effort_levels: string[];
+    effort_default?: string | null;
+    tools: boolean;
+    vision: boolean;
+    structured: boolean;
+    audio_in?: boolean;
+    audio_out?: boolean;
+    tts?: boolean;
+  };
   loaded?: boolean;
 }
 
@@ -644,6 +657,8 @@ export interface Capabilities {
   web_search?: { provider: WebSearchProvider; providers: WebSearchProvider[] };
   /** vision helper default and auto-picked model id (absent on an older server) */
   vision_helper?: { default: string; auto: string | null };
+  /** live interactive video + voice call support (protocol v2) */
+  calls?: CallCapabilities;
 }
 
 // ---- web search (SRV-469, VIS-157) -------------------------------------------------------------
@@ -833,6 +848,7 @@ export type ChatEvent =
   | { type: 'run.done'; run_id: string; message_id: string; stats: TurnStats; status: MessageStatus }
   | { type: 'run.error'; run_id: string; message_id: string; message: string; retryable: boolean }
   | { type: 'message.created'; message: Message; task_id?: string }
+  | { type: 'message.updated'; message: Message; task_id?: string }
   /** `task_id`: a worker's part, for its Task card only (VIS-E15) */
   | { type: 'part.added'; message_id: string; part: Part; task_id?: string }
   | { type: 'part.delta'; message_id: string; index: number; delta: string; field?: 'text' | 'input'; task_id?: string }

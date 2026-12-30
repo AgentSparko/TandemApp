@@ -297,10 +297,12 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                                                      release=self.engine.release_memory)
         self.snaps = Snapshots(os.path.join(data_dir, "snapshots"))
         self._library: tuple[float, bool] | None = None
+        from chatd.calls import CallManager
         from chatd.mcp import Mcp
         from chatd.owui import Owui
         self.mcp = Mcp(self, os.path.dirname(os.path.abspath(data_dir)))
         self.owui = Owui(self)
+        self.calls = CallManager(self)
         self.interrupted_at_start = self._interrupt_leftovers()
         self.ticker = threading.Thread(target=self._tick, name="chatd-ticker", daemon=True)
         self.sweeper = threading.Thread(target=self._sweep, name="chatd-sweeper", daemon=True)
@@ -741,6 +743,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
 
     def delete(self, cid: str) -> None:
         conv = self.conv(cid)
+        if getattr(self, "calls", None) is not None:
+            self.calls.end_for_conversation(cid)
         run = conv.run
         if run is not None and run.active:
             run.stop("cancel")
@@ -790,7 +794,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         with self.store.tx() as db:
             for c in [cid, *kids]:                  # its task conversations go with it (VIS-E15)
                 for table in ("events", "messages", "runs", "queue", "todos", "compactions",
-                              "sandboxes", "terminals", "tasks"):
+                              "sandboxes", "terminals", "tasks", "call_turns", "call_sessions"):
                     db.execute(f"DELETE FROM {table} WHERE conversation_id = ?", (c,))
                 db.execute("DELETE FROM permission_rules WHERE conversation_id = ?", (c,))
                 db.execute("DELETE FROM conversations WHERE id = ?", (c,))
@@ -1841,6 +1845,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         caps["web_search"] = {"provider": ws["provider"], "providers": list(websearch.PROVIDERS)}
         caps["vision_helper"] = {"default": vh_def,
                                  "auto": vmodels[0]["id"] if vmodels else None}
+        caps["calls"] = self.calls.capabilities(self._caps[1].get("_models") or [])
         return caps
 
     def vision_models(self, *, require_loaded: bool = True) -> list[dict]:
@@ -1888,6 +1893,32 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         for m in models:
             card = m.get("tandem") if isinstance(m.get("tandem"), dict) else {}
             c = card.get("capabilities") or {}
+            in_mods = [str(x).lower() for x in (m.get("input_modalities")
+                                                or card.get("input_modalities") or [])
+                       if isinstance(x, str)]
+            out_mods = [str(x).lower() for x in (m.get("output_modalities")
+                                                 or card.get("output_modalities") or [])
+                        if isinstance(x, str)]
+            vision_cap = (
+                c["vision"]
+                if isinstance(c.get("vision"), bool)
+                else ("image" in in_mods or "vision" in in_mods)
+            )
+            audio_in = (
+                c["audio_in"]
+                if isinstance(c.get("audio_in"), bool)
+                else ("audio" in in_mods)
+            )
+            audio_out = (
+                c["audio_out"]
+                if isinstance(c.get("audio_out"), bool)
+                else ("audio" in out_mods)
+            )
+            tts_cap = (
+                c["tts"]
+                if isinstance(c.get("tts"), bool)
+                else bool(audio_out)
+            )
             ours = m.get("owned_by") in ("local", "tandemllm") or card.get("backend") == "engine"
             w = eng.get("weights") if ours else None
             levels = c.get("effort_levels") or []
@@ -1902,16 +1933,23 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                 # Hermes, tests); the Chat tab always runs under its own, chat-app
                 "profiles": [],
                 "backend": "engine" if ours else "cloud" if cloud else "proxy",
+                "input_modalities": in_mods or (["text"] + (["image"] if vision_cap else [])
+                                                + (["audio"] if audio_in else [])),
+                "output_modalities": out_mods or (["text"] + (["audio"] if (audio_out or tts_cap)
+                                                              else [])),
                 "capabilities": {
                     "thinking": bool(c.get("thinking", False)),
                     "effort_levels": [x for x in levels if x != "off"],
                     # a provider's default level (DeepSeek's `high`), null for our engine
                     "effort_default": c.get("effort_default"),
-                    "tools": bool(c.get("tools", True)), "vision": bool(c.get("vision", False)),
+                    "tools": bool(c.get("tools", True)), "vision": vision_cap,
+                    "audio_in": audio_in, "audio_out": audio_out, "tts": tts_cap,
                     "structured": bool(c.get("structured", False))},
                 "loaded": bool(card.get("loaded", True)),
                 "_local_helper": bool(ours or (not cloud and card.get("kind") in (
                     None, "vllm", "sglang", "tandemllm", "engine"))),
+                "_node": card.get("node") or card.get("host") or card.get("backend")
+                         or ("engine" if ours else None),
                 # chatd's own use, not part of the contract's list
                 # the weight profile the engine serves (QSE_WEIGHTS, ops/use-profile.sh)
                 "_profile": (w.get("name") if isinstance(w, dict) else None) or card.get("pack"),
@@ -2151,8 +2189,32 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                                  "stats": stats, "status": "interrupted"},
                           run_id=r["id"])
         self.store.run("UPDATE tasks SET status = 'interrupted' WHERE status = 'running'")
+        now = now_ms()
+        for ct in self.store.all(
+            "SELECT id, assistant_message_id FROM call_turns WHERE status = 'running'"
+        ):
+            if ct["assistant_message_id"]:
+                self.store.run(
+                    "UPDATE messages SET status = 'interrupted' WHERE id = ? AND status = 'streaming'",
+                    (ct["assistant_message_id"],),
+                )
+        ct_n = self.store.run(
+            "UPDATE call_turns SET status = 'interrupted', interrupted = 1, "
+            "ended = COALESCE(ended, ?) WHERE status = 'running'",
+            (now,),
+        )
+        cs_n = self.store.run(
+            "UPDATE call_sessions SET status = 'interrupted', ended = COALESCE(ended, ?) "
+            "WHERE status IN ('active', 'starting')",
+            (now,),
+        )
         if n:
             self.log(f"[start] {n} run(s) left running by the last chatd are interrupted")
+        if cs_n or ct_n:
+            self.log(
+                f"[start] {cs_n} call session(s) and {ct_n} call turn(s) left active "
+                f"by the last chatd are interrupted"
+            )
         return n
 
     def _title(self, cid: str) -> None:
@@ -2239,6 +2301,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         """chatd stops: every run ends `interrupted` (Continue resumes it after the restart)."""
         self.stopping.set()
         self.sandboxes.stopping.set()
+        if getattr(self, "calls", None) is not None:
+            self.calls.shutdown()
         with self.convs_lock:
             runs = [c.run for c in self.convs.values() if c.run is not None and c.run.active]
         for r in runs:

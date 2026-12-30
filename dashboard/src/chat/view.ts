@@ -109,6 +109,11 @@ export class QseChat extends LightElement {
   @state() private notice: { kind: 'ok' | 'warn'; text: string } | null = null;
   /** VIS-219: what the Agents switch did, under the composer until the next send */
   @state() private agentsNote: string | null = null;
+  /** Live interactive video + voice call overlay (lazy-loaded on first start) */
+  @state() private callOpen = false;
+  @state() private callMinimized = false;
+  @state() private callStageReady = false;
+  @state() private callConvId: string | null = null;
   @query('qse-chat-composer') private composer!: QseChatComposer | null;
 
   /** the list of chats in the shell's left panel, the Context panel in its right sidebar, and each
@@ -177,6 +182,7 @@ export class QseChat extends LightElement {
     this.listPoll?.stop();
     if (this.tick) clearInterval(this.tick);
     this.stopReprobe();
+    if (this.callOpen) this.closeCall();
     super.disconnectedCallback();
   }
 
@@ -674,6 +680,7 @@ export class QseChat extends LightElement {
     this.dropInlineFor(id);
     this.list = this.list.filter((x) => x.id !== id);
     if (this.conv?.id === id) {
+      if (this.callConvId === id) this.closeCall();
       this.detach();
       this.conv = null;
       lsSet(LS.last, null);
@@ -784,6 +791,30 @@ export class QseChat extends LightElement {
     await this.patchSettings({ model: p.model, profile: p.profile, effort: p.effort, thinking: p.thinking, tools: p.tools, prompt_id: p.prompt_id, ...(p.packages ? { packages: p.packages } : {}), ...(p.mcp ? { mcp: p.mcp } : {}) });
     this.say('ok', `Preset "${p.name}" applied to this chat.`);
     this.goto(this.conv?.id ?? null);
+  }
+
+  private async startLiveCall(): Promise<void> {
+    if (!this.backend || !this.caps?.calls?.enabled) return;
+    if (this.callOpen && this.callConvId === this.conv?.id) {
+      this.callMinimized = false;
+      return;
+    }
+    let c = this.conv;
+    if (!c) c = (await this.newChat()) ?? null;
+    if (!c) return;
+    if (!this.callStageReady) {
+      await import('./call-stage');
+      this.callStageReady = true;
+    }
+    this.callConvId = c.id;
+    this.callMinimized = false;
+    this.callOpen = true;
+  }
+
+  private closeCall(): void {
+    this.callOpen = false;
+    this.callMinimized = false;
+    this.callConvId = null;
   }
 
   // ---- panes ------------------------------------------------------------------------------------
@@ -1014,10 +1045,27 @@ export class QseChat extends LightElement {
       <div class="ch-body">
         <div class="ch-threadwrap">
           ${this.lost ? downBanner() : nothing}
+          ${this.callOpen && this.callStageReady && this.callConvId ? this.renderCallStage() : nothing}
           ${c ? this.renderThread(c) : this.renderEmpty()}
           ${this.renderComposer(c)}
         </div>
       </div>`;
+  }
+
+  private renderCallStage(): TemplateResult {
+    const cid = this.callConvId!;
+    const c = this.conv?.id === cid ? this.conv : null;
+    return html`<tandem-call-stage
+      class=${this.callMinimized ? 'cs-host is-minimized' : 'cs-host is-open'}
+      .backend=${this.backend}
+      .caps=${this.caps}
+      .conversationId=${cid}
+      .defaultModel=${c?.settings.model ?? this.caps?.defaults.model ?? ''}
+      .defaultThinking=${c?.settings.thinking ?? this.caps?.defaults.thinking ?? true}
+      .minimized=${this.callMinimized}
+      @call-minimize=${(e: CustomEvent<{ minimized: boolean }>) => (this.callMinimized = Boolean(e.detail.minimized))}
+      @call-closed=${() => this.closeCall()}
+    ></tandem-call-stage>`;
   }
 
   private renderThread(c: Conversation): TemplateResult {
@@ -1063,11 +1111,12 @@ export class QseChat extends LightElement {
   }
 
   private renderComposer(c: Conversation | null): TemplateResult {
-    return html`<qse-chat-composer .settings=${c?.settings ?? this.caps?.defaults ?? null} .caps=${this.caps} .tools=${this.tools} .packages=${this.packages} .resources=${this.resources} .prompts=${this.prompts} .running=${!!c?.run} .draft=${c ? (lsGet(LS.draft(c.id)) ?? '') : ''}
+    return html`<qse-chat-composer .settings=${c?.settings ?? this.caps?.defaults ?? null} .caps=${this.caps} .tools=${this.tools} .packages=${this.packages} .resources=${this.resources} .prompts=${this.prompts} .running=${!!c?.run} .callActive=${this.callOpen && this.callConvId === c?.id} .draft=${c ? (lsGet(LS.draft(c.id)) ?? '') : ''}
       .rereadTokens=${c?.messages.length ? c.context.used : null} .agentsNote=${this.agentsNote}
       @ch-agents-note-close=${() => (this.agentsNote = null)}
       .upload=${this.backend?.kind === 'remote' ? (f: File) => this.backend!.uploadAttachment(f) : null}
       @ch-send=${(e: CustomEvent<{ text: string; attachments: Attachment[] }>) => void this.send(e.detail.text, e.detail.attachments)}
+      @ch-start-call=${() => void this.startLiveCall()}
       @ch-stop=${() => c && void this.guard(() => this.backend!.stop(c.id), 'Stop')}
       @ch-draft=${(e: CustomEvent<{ text: string }>) => c && lsSet(LS.draft(c.id), e.detail.text || null)}
       @ch-mcp-prompt=${(e: CustomEvent<{ serverId: string; name: string; args: Record<string, string> }>) => void this.guard(() => this.backend!.mcpPrompt(e.detail.serverId, e.detail.name, e.detail.args, c?.id ?? null).then((t) => this.composer?.setText(t)), 'MCP prompt')}

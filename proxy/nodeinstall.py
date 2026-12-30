@@ -55,6 +55,7 @@ import fnmatch
 import glob
 import hashlib
 import io
+import json
 import os
 import re
 import shlex
@@ -65,8 +66,13 @@ import zipfile
 from proxy import _version, preflight, sshonce
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE_MODES = ("managed_script", "attach_engine", "external_port", "skip")
+RUNTIMES = ("auto",) + preflight.RUNTIMES
+ENGINE_KINDS = ("tandemllm", "vllm", "sglang", "generic")
 DEFAULTS = {"prefix": "~/.local/share/tandemllm", "state_dir": "~/.tandemllm/node", "port": 7700,
-            "unit": "tandemnode", "virtual": None, "engine": True, "upgrade": False}
+            "unit": "tandemnode", "virtual": None, "engine": True, "upgrade": False,
+            "runtime": "auto", "engine_mode": None, "engine_port": None,
+            "engine_kind": "tandemllm", "engine_id": "engine"}
 STEPS = (("check", "Check the box"), ("upload", "Upload TandemNode {v}"),
          ("agent", "Install TandemNode {v}"), ("engine", "Install the engine's runtime {ref}"),
          ("unit", "Start the agent ({unit}.service)"), ("pair", "Pair and pin its certificate"))
@@ -78,6 +84,141 @@ INSTALL_SH_ENV, ENGINE_REF_ENV = "TANDEM_ENGINE_INSTALL_SH", "TANDEM_ENGINE_REF"
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 #: a systemd unit base name (no slashes, whitespace, quotes, or '..')
 UNIT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
+#: an engine id for engines.json (1..64 safe chars, no '/', no '..')
+ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+#: Self-contained remote merge script for attach_engine / external_port onboarding.
+#: Holds an exclusive flock on <state_dir>/engines.json.lock, preserves all existing
+#: entries and management fields, rejects conflicting id/port, no-ops identically, backs
+#: up existing engines.json to engines.json.bak, and atomically swaps via os.replace.
+_ATTACH_ENGINE_PY = r"""
+import fcntl, json, os, re, sys, tempfile
+
+KINDS = ("tandemllm", "vllm", "sglang", "generic")
+MANAGED = ("start", "stop", "restart", "cwd", "env", "local_env", "start_timeout_s")
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def atomic_write(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                               prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def seed_managed(tandem_dir):
+    if not tandem_dir:
+        return None
+    td = os.path.expanduser(tandem_dir)
+    env = os.path.join(td, "run", "ops", "serve.env")
+    port = None
+    try:
+        with open(env, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PORT="):
+                    port = int(line.split("=", 1)[1].strip().strip("\"'"))
+    except (OSError, ValueError):
+        port = None
+    if not port:
+        return None
+    ctl = os.path.join(td, "bin", "tandem")
+    return {
+        "id": "engine", "kind": "tandemllm", "port": port,
+        "start": ["bash", ctl, "start"], "stop": ["bash", ctl, "stop"],
+        "restart": ["bash", ctl, "restart"],
+        "local_env": os.path.join(td, "run", "local.env"),
+    }
+
+
+state_dir = os.path.expanduser(sys.argv[1])
+tandem_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+spec = json.loads(sys.stdin.read())
+eid = spec.get("id")
+kind = spec.get("kind")
+port = spec.get("port")
+
+if not isinstance(eid, str) or not ID_RE.fullmatch(eid) or "/" in eid or ".." in eid:
+    sys.stderr.write(f"invalid engine_id {eid!r}\n")
+    sys.exit(2)
+if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+    sys.stderr.write(f"invalid engine_port {port!r}\n")
+    sys.exit(2)
+if kind not in KINDS:
+    sys.stderr.write(f"invalid engine_kind {kind!r}\n")
+    sys.exit(2)
+
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
+os.chmod(state_dir, 0o700)
+path = os.path.join(state_dir, "engines.json")
+lfd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    raw_old = None
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            raw_old = f.read()
+        try:
+            doc = json.loads(raw_old.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            sys.stderr.write(f"{path}: invalid JSON ({exc})\n")
+            sys.exit(2)
+        if not isinstance(doc, dict) or not isinstance(doc.get("engines"), list) or not all(
+                isinstance(x, dict) for x in doc["engines"]):
+            sys.stderr.write(f"{path}: expected object with 'engines' list of objects\n")
+            sys.exit(2)
+        entries = list(doc["engines"])
+    else:
+        doc = {"engines": []}
+        entries = []
+        seeded = seed_managed(tandem_dir)
+        if seeded is not None:
+            entries.append(seeded)
+
+    for item in entries:
+        iid = item.get("id")
+        iport = item.get("port")
+        ikind = item.get("kind") or "tandemllm"
+        imanaged = any(item.get(k) for k in MANAGED)
+        if iid == eid:
+            if iport == port and ikind == kind and not imanaged:
+                print(f"already registered unmanaged {kind} engine {eid} on 127.0.0.1:{port}")
+                sys.exit(0)
+            sys.stderr.write(
+                f"conflict: engine id {eid!r} already exists in {path} "
+                f"(port={iport}, kind={ikind}, managed={imanaged})\n"
+            )
+            sys.exit(2)
+        if iport == port:
+            sys.stderr.write(
+                f"conflict: port {port} is already registered to engine {iid!r} in {path}\n"
+            )
+            sys.exit(2)
+
+    entries.append({"id": eid, "kind": kind, "port": port})
+    new_doc = dict(doc, engines=entries)
+    if raw_old is not None:
+        atomic_write(path + ".bak", raw_old)
+    atomic_write(path, (json.dumps(new_doc, indent=2) + "\n").encode("utf-8"))
+    print(f"registered unmanaged {kind} engine {eid} on 127.0.0.1:{port}")
+finally:
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lfd)
+""".strip()
 
 
 class InstallError(Exception):
@@ -100,6 +241,12 @@ def tag_ok(ref: str) -> bool:
 def unit_ok(name: str) -> bool:
     """A safe systemd user unit base name (without .service)."""
     return bool(UNIT_RE.fullmatch(name or "")) and ".." not in name
+
+
+def engine_id_ok(eid: str) -> bool:
+    """A safe engine id for engines.json: 1..64 chars [A-Za-z0-9._-], no '/', no '..'."""
+    return isinstance(eid, str) and bool(ENGINE_ID_RE.fullmatch(eid)) and "/" not in eid \
+        and ".." not in eid
 
 
 # ---------------------------------------------------------------------- the package
@@ -360,6 +507,13 @@ def _q(s: str) -> str:
     return shlex.quote(s)
 
 
+def _engine_mode(opts: dict) -> str:
+    mode = opts.get("engine_mode")
+    if mode is not None:
+        return str(mode)
+    return "managed_script" if opts.get("engine", True) else "skip"
+
+
 class Install:
     """One node's install. `target`: {host, port, user, jumps, key_file, tunnel, host_key};
     `secret`: {"password": ...} or {"key": ...} or {} (key file or agent), dropped at the end."""
@@ -376,23 +530,45 @@ class Install:
         self.state = "queued"
         self.error: dict | None = None
         self.node: str | None = None
+        self.runtime: str | None = None if self.o.get("runtime") == "auto" else self.o.get("runtime")
         self.started_at = self.ended_at = None
-        ref = package.engine_ref_or_none() if self.o["engine"] else None
-        self.steps = [{"id": sid, "label": label.format(v=version, unit=self.o["unit"],
-                                                        ref=ref or "").strip(),
-                       "state": "skip" if sid == "engine" and not self.o["engine"] else "todo",
-                       "detail": None, "started_at": None, "ended_at": None}
-                      for sid, label in STEPS]
+        mode = _engine_mode(self.o)
+        ref = package.engine_ref_or_none() if mode == "managed_script" else None
+        self.steps = []
+        for sid, label in STEPS:
+            if sid == "engine" and mode in ("attach_engine", "external_port"):
+                eport = int(self.o.get("engine_port") or 8000)
+                text = f"Attach local engine (:{eport})"
+                st = "todo"
+            elif sid == "engine" and mode == "skip":
+                text = label.format(v=version, unit=self.o["unit"], ref="").strip()
+                st = "skip"
+            else:
+                text = label.format(v=version, unit=self.o["unit"], ref=ref or "").strip()
+                st = "todo"
+            self.steps.append({"id": sid, "label": text, "state": st, "detail": None,
+                               "started_at": None, "ended_at": None})
         self.log: list[dict] = []
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ what it shows
     def view(self) -> dict:
         with self._lock:
+            opts = {k: self.o[k] for k in ("prefix", "port", "unit", "engine")}
+            if self.runtime is not None:
+                opts["runtime"] = self.runtime
+            elif self.o.get("runtime") and self.o.get("runtime") != "auto":
+                opts["runtime"] = self.o["runtime"]
+            if self.o.get("engine_mode") is not None:
+                opts["engine_mode"] = self.o["engine_mode"]
+            if self.o.get("engine_port") is not None:
+                opts["engine_port"] = int(self.o["engine_port"])
+            if self.o.get("engine_mode") in ("attach_engine", "external_port"):
+                opts["engine_kind"] = self.o.get("engine_kind") or "tandemllm"
+                opts["engine_id"] = self.o.get("engine_id") or "engine"
             return {"state": self.state, "version": self.version, "node": self.node,
                     "error": self.error, "started_at": self.started_at,
-                    "ended_at": self.ended_at, "options": {k: self.o[k] for k in
-                                                           ("prefix", "port", "unit", "engine")},
+                    "ended_at": self.ended_at, "options": opts,
                     "steps": [dict(s) for s in self.steps], "log": list(self.log[-LOG_MAX:])}
 
     def _say(self, step: str, text: str, level: str = "info") -> None:
@@ -484,12 +660,16 @@ class Install:
                 self._fail("check", "version_mismatch", f"{self.t['host']} has TandemNode {have}; the "
                                                         f"fleet runs {self.version}: update it there "
                                                         f"first. Install refuses another version")
-        rows = preflight.checks(f, self.version, self.clock())
+        rt = (self.o.get("runtime") or "auto").strip().lower()
+        if rt == "auto":
+            rt = preflight.detect_runtime(f)
+        self.runtime = rt
+        rows = preflight.checks(f, self.version, self.clock(), runtime=rt)
         bad = [r for r in rows if r["state"] == "fail" and r["id"] != "tandemllm"]
         if bad:
             self._fail("check", "preflight_failed", "; ".join(f"{r['label']}: {r['value']}"
                                                               for r in bad))
-        return f"{f.get('dgx') or f.get('os') or 'Linux'} · TandemNode " + \
+        return f"{f.get('dgx') or f.get('os') or 'Linux'} · {rt} · TandemNode " + \
             (have or "not installed")
 
     def _upload(self) -> str:
@@ -528,6 +708,51 @@ class Install:
         return f"TandemNode {m.group(1)} in {self.o['prefix']}/venv"
 
     def _engine(self) -> str:
+        mode = _engine_mode(self.o)
+        if mode == "skip":
+            return "engine install skipped"
+        if mode in ("attach_engine", "external_port"):
+            raw_port = self.o.get("engine_port")
+            if isinstance(raw_port, bool):
+                self._fail("engine", "bad_request", f"invalid engine_port {raw_port!r}")
+            try:
+                port = 8000 if raw_port is None else int(raw_port)
+            except (TypeError, ValueError):
+                self._fail("engine", "bad_request", f"invalid engine_port {raw_port!r}")
+            if not 0 < port < 65536:
+                self._fail("engine", "bad_request", f"invalid engine_port {raw_port!r}")
+            kind = str(self.o.get("engine_kind") or "tandemllm")
+            if kind not in ENGINE_KINDS:
+                self._fail("engine", "bad_request", f"invalid engine_kind {kind!r}")
+            eid = str(self.o.get("engine_id") or "engine").strip()
+            if not engine_id_ok(eid):
+                self._fail("engine", "bad_request",
+                           f"invalid engine_id {eid!r}: expected 1..64 chars [A-Za-z0-9._-], "
+                           f"no '/' or '..'")
+            # Unmanaged entry (no start/stop/restart commands) merged safely under flock so
+            # pre-existing managed/unmanaged engines in engines.json are never overwritten.
+            payload = (json.dumps({"id": eid, "kind": kind, "port": port}) + "\n").encode()
+            p = _q(self.o["prefix"])
+            sd = _q(self.o["state_dir"])
+            tdir = _q(self.o["prefix"] + "/engine")
+            cmd = (f"set -eu; {p}/venv/bin/python -c {shlex.quote(_ATTACH_ENGINE_PY)} "
+                   f"{sd} {tdir}")
+            rc, out, err = self._ssh("engine", cmd, payload)
+            if rc != 0:
+                self._fail("engine", "install_failed", _last(err) or _last(out) or
+                           f"exit status {rc}")
+            return f"attached {kind} engine {eid} on 127.0.0.1:{port} (unmanaged)"
+        # managed_script runs the engine's install.sh --runtime-only, which currently installs
+        # the CUDA runtime only. Non-CUDA hosts must use attach_engine/external_port or skip.
+        rt = (self.runtime or self.o.get("runtime") or "cuda").strip().lower()
+        if rt not in ("cuda", "auto"):
+            self._fail(
+                "engine",
+                "unsupported_runtime",
+                f"managed_script engine install only supports CUDA (install.sh installs the "
+                f"CUDA runtime), not {rt!r}; use engine_mode='attach_engine' to attach an "
+                f"existing local engine or engine_mode='skip' to install TandemNode only",
+            )
         script = self.pkg.install_sh()
         if script is None:
             self._fail("engine", "no_installer", f"this controller has no engine installer to "
@@ -558,7 +783,7 @@ class Install:
             self._fail("unit", "bad_request", f"invalid unit name {o['unit']!r}")
         p = _q(o["prefix"])
         unit = shlex.quote(o["unit"] + ".service")
-        tdir = f" --tandem-dir {_q(o['prefix'] + '/engine')}" if o["engine"] else ""
+        tdir = f" --tandem-dir {_q(o['prefix'] + '/engine')}" if _engine_mode(o) == "managed_script" else ""
         wait = (f"{p}/venv/bin/python -c \"import sys; from proxy import nodeagent; "
                 f"a = nodeagent.parser().parse_args(sys.argv[1:]); a.state_dir = "
                 f"__import__('os').path.expanduser(a.state_dir); "

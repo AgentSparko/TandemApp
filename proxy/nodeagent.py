@@ -149,9 +149,10 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import http.client
 import json
 import os
-import http.client
+import platform
 import queue
 import re
 import select
@@ -341,13 +342,21 @@ class Agent:
         ident = self.local.identity()
         inv = self.local.inventory()
         owner = self.store.owner()
+        h = self.local._last_host or self.local.host() or {}
+        gpus = [{"index": x.get("index"), "name": x.get("name"), "vendor": x.get("vendor"),
+                 "driver": x.get("driver"), "source": x.get("source"),
+                 "pci_bus_id": x.get("pci_bus_id"),
+                 "memory_unified": x.get("memory_unified")}
+                for x in h.get("gpus") or [] if isinstance(x, dict)]
         return nodemetrics.prune({
             "id": self.node_id(),
             "hostname": ident["alias"] + (f"-{self.virtual}" if self.virtual else ""),
             "serial": ident["serial"],
             "hw": ident["hw"], "dmi": ident["dmi"], "address": ident["address"],
+            "arch": platform.machine() or None,
             "os": inv.get("os"), "kernel": inv.get("kernel"),
             "driver": inv.get("driver"), "cuda": inv.get("cuda"),
+            "gpus": gpus or None,
             "tandemllm": self.code_release() or None, "code_sha": self.code_sha,
             "virtual": self.virtual,
             "agent": {"listen": [{"address": a, "port": m["port"], "mode": m["mode"]}
@@ -387,7 +396,7 @@ class Agent:
         g = lambda b: None if b is None else round(b / nodesource.GIB, 2)   # noqa: E731
         inv = nodemetrics.prune({
             "fleet": self.local.inventory(), "lan": self.local.lan(), "disks": disks,
-            "nics": nics,
+            "nics": nics, "arch": platform.machine() or None,
             "memory": {"total_gib": g(mem.get("total_bytes")),
                        "swap_total_gib": g(mem.get("swap_total_bytes")),
                        "unified": mem.get("unified")},
@@ -395,7 +404,13 @@ class Agent:
                     "performance": sum(1 for v in caps.values() if v == "performance") or None,
                     "efficiency": sum(1 for v in caps.values() if v == "efficiency") or None},
             "gpus": [{"index": x.get("index"), "name": x.get("name"), "uuid": x.get("uuid"),
-                      "memory_unified": x.get("memory_unified")} for x in h.get("gpus") or []]})
+                      "vendor": x.get("vendor"), "vendor_id": x.get("vendor_id"),
+                      "device_id": x.get("device_id"), "pci_bus_id": x.get("pci_bus_id"),
+                      "driver": x.get("driver"), "source": x.get("source"),
+                      "memory_total_gib": g(x.get("memory_total_bytes")),
+                      "memory_source": x.get("memory_source"),
+                      "memory_unified": x.get("memory_unified")}
+                     for x in h.get("gpus") or [] if isinstance(x, dict)]})
         self._inv, self._inv_at = inv, now
         return inv
 

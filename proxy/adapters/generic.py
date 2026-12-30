@@ -11,7 +11,7 @@ three."""
 
 from __future__ import annotations
 
-from proxy.adapters.base import CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES, Adapter
+from proxy.adapters.base import CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES, SPEECH, Adapter
 
 # SRV-733: what the relay does not pass between a client and our engine: the hop's own headers,
 # what the relay writes itself (the body's length and type, the host), a cookie of this server,
@@ -35,8 +35,8 @@ class Generic(Adapter):
     cloud = False
 
     def routes(self) -> tuple[str, ...]:
-        # vLLM and SGLang serve the Responses API too; a server that does not answers its own 404
-        return (CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES)
+        # vLLM and SGLang serve the Responses API too; TandemLLM and TTS backends serve /v1/audio/speech
+        return (CHAT, COMPLETIONS, EMBEDDINGS, RESPONSES, SPEECH)
 
 
 class TandemLLM(Generic):

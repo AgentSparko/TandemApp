@@ -168,6 +168,24 @@
                       "boolean",
                       "null"
                     ]
+                  },
+                  "audio_in": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "audio_out": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "tts": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
                   }
                 },
                 "additionalProperties": false

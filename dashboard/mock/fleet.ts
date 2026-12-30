@@ -728,18 +728,32 @@ export class MockFleet {
   }
 
   // ---- state at a time ---------------------------------------------------------------------
-  private status(n: NodeSim, now: number): { status: NodeStatus; text: string } {
-    if (!this.alive(n, now)) return { status: 'off', text: this.rebooting(n.node.id, now) ? 'rebooting' : 'not reachable' };
+  private status(n: NodeSim, now: number): { status: NodeStatus; text: string; expected_offline: boolean } {
+    if (!this.alive(n, now)) {
+      if (!this.rebooting(n.node.id, now) && n.node.availability_policy === 'on_demand') {
+        return { status: 'standby', text: 'standby (on-demand host offline)', expected_offline: true };
+      }
+      return { status: 'off', text: this.rebooting(n.node.id, now) ? 'rebooting' : 'not reachable', expected_offline: false };
+    }
     const d = this.drainView(n.node.id, now);
-    if (d) return { status: 'draining', text: d.state === 'draining' ? `draining · ${d.inflight} in flight` : 'drained · nothing in flight' };
-    if (this.throttled(n, now)) return { status: 'alert', text: `thermal throttle, GPU ${Math.round(this.value('temp', n.node.id, now) ?? 0)} °C` };
-    return { status: 'up', text: 'up' };
+    if (d) return { status: 'draining', text: d.state === 'draining' ? `draining · ${d.inflight} in flight` : 'drained · nothing in flight', expected_offline: false };
+    if (this.throttled(n, now)) return { status: 'alert', text: `thermal throttle, GPU ${Math.round(this.value('temp', n.node.id, now) ?? 0)} °C`, expected_offline: false };
+    return { status: 'up', text: 'up', expected_offline: false };
   }
 
   nodes(now: number): FleetNode[] {
     return this.f.nodes.filter((n) => n.node.since <= now).map((n) => {
       const s = this.status(n, now);
-      return { ...n.node, version: this.ops.version(n.node.id, n.node.version, now), status: s.status, status_text: s.text, drain: this.drainView(n.node.id, now) };
+      return {
+        ...n.node,
+        version: this.ops.version(n.node.id, n.node.version, now),
+        status: s.status,
+        status_text: s.text,
+        availability_policy: n.node.availability_policy ?? 'always_on',
+        wol_mac: n.node.wol_mac ?? null,
+        expected_offline: s.expected_offline,
+        drain: this.drainView(n.node.id, now),
+      };
     });
   }
 
@@ -1592,6 +1606,17 @@ export class MockFleet {
       }
       return bad(404, 'not_found', `no route ${method} ${path}`);
     }
+    if (method === 'POST' && parts.length === 3 && parts[0] === 'nodes' && parts[2] === 'wake') {
+      const id = decodeURIComponent(parts[1]);
+      const n = this.f.nodes.find((x) => x.node.id === id && x.node.since <= now);
+      if (!n) return bad(404, 'not_found', `no node ${id}`);
+      const mac = n.node.wol_mac;
+      if (!mac || !/^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mac)) {
+        return bad(409, 'no_wol_mac', `${n.node.alias} has no Wake-on-LAN MAC address configured`);
+      }
+      this.f.events.push({ at: now, item: { id: `e-wake-${id}-${++this.seq}`, type: 'node', severity: null, node: id, deployment: null, text: `Wake-on-LAN sent to ${n.node.alias}`, detail: `magic packet to ${mac} by admin` } });
+      return { status: 200, body: { ok: true, node: id, mac } };
+    }
     if (parts.length === 4 && parts[0] === 'nodes' && parts[2] === 'actions' && (method === 'GET' || method === 'POST')) {
       const id = decodeURIComponent(parts[1]);
       if (!this.f.nodes.some((x) => x.node.id === id && x.node.since <= now)) return bad(404, 'not_found', `no node ${id}`);
@@ -1618,7 +1643,13 @@ export class MockFleet {
         const why = nodePatchError(body, others);
         if (why) return bad(400, 'bad_request', why);
         const p = body as NodePatch;
-        n.node = { ...n.node, ...p, ...(p.alias != null ? { alias: p.alias.trim() } : {}), ...(p.tags ? { tags: [...new Set(p.tags.map((t) => t.trim()))] } : {}) };
+        n.node = {
+          ...n.node,
+          ...p,
+          ...(p.alias != null ? { alias: p.alias.trim() } : {}),
+          ...(p.tags ? { tags: [...new Set(p.tags.map((t) => t.trim()))] } : {}),
+          ...('wol_mac' in p ? { wol_mac: p.wol_mac ? p.wol_mac.trim().toUpperCase() : null } : {}),
+        };
       }
       return { status: 200, body: this.nodes(now).find((x) => x.id === id) };
     }
@@ -1701,8 +1732,8 @@ export function rulePatchError(b: unknown, r: FleetRule, nodes: string[]): strin
 /** what is wrong with a node's PATCH body (null: nothing), as the controller says it (proxy/fleet.py) */
 export function nodePatchError(b: unknown, others: Pick<FleetNode, 'alias' | 'colour'>[]): string | null {
   const p = b as Record<string, unknown> | null;
-  if (!p || typeof p !== 'object' || Array.isArray(p) || !Object.keys(p).length) return 'the body is an object with alias, colour, icon or tags';
-  const extra = Object.keys(p).find((k) => !['alias', 'colour', 'icon', 'tags'].includes(k));
+  if (!p || typeof p !== 'object' || Array.isArray(p) || !Object.keys(p).length) return 'the body is an object with alias, colour, icon, tags, availability_policy or wol_mac';
+  const extra = Object.keys(p).find((k) => !['alias', 'colour', 'icon', 'tags', 'availability_policy', 'wol_mac'].includes(k));
   if (extra) return `node: unknown field '${extra}'`;
   if ('alias' in p) {
     const a = typeof p.alias === 'string' ? p.alias.trim() : '';
@@ -1718,6 +1749,12 @@ export function nodePatchError(b: unknown, others: Pick<FleetNode, 'alias' | 'co
   if ('icon' in p && !['desk', 'cloud', 'rack'].includes(p.icon as string)) return 'icon is desk, cloud or rack';
   if ('tags' in p && (!Array.isArray(p.tags) || p.tags.length > 16 || !p.tags.every((t) => typeof t === 'string' && t.trim().length > 0 && t.trim().length <= 32)))
     return 'tags is a list of at most 16 words of 1 to 32 characters';
+  if ('availability_policy' in p && p.availability_policy !== 'always_on' && p.availability_policy !== 'on_demand') {
+    return 'availability_policy is always_on or on_demand';
+  }
+  if ('wol_mac' in p && p.wol_mac !== null && (typeof p.wol_mac !== 'string' || !/^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(p.wol_mac.trim()))) {
+    return 'wol_mac is a MAC address XX:XX:XX:XX:XX:XX or null';
+  }
   return null;
 }
 

@@ -10,10 +10,13 @@
 
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
+import { request } from '../../api/client';
 import { fleet, membersWord, sparksOf, type FleetDeployment, type MetricSeries, type NodeMemory } from '../../api/fleet';
+import type { ApiModelCard, ApiModelsList } from '../../api/types';
 import { openSelection, refreshContext, type ContextContent } from '../../lib/context';
 import { lastValue, shareParts } from '../../lib/monitor';
 import { countWords, depActions, ink, depCounts, managedWords, MEMBER_WORD, memberStateWords, memberTone, scoped, setSimpleMode, simpleMode, SPLIT_NO_PLAN, STATUS_GLYPH, statusTone, tileFigures, TYPE_HELP, TYPE_WORD, type DepActionId } from '../../lib/models';
+import { modelCapabilityPills } from '../../lib/sparks';
 import type { View } from '../../lib/router';
 import { nodeChip } from '../../ui/node-chip';
 import { MonitorPage } from '../monitor/base';
@@ -50,6 +53,7 @@ export class QseModels extends MonitorPage {
   protected readonly view: View = 'models';
   @state() private figs: Record<string, Figures> = {};
   @state() private memory: NodeMemory[] = [];
+  @state() private modelCards: ApiModelCard[] = [];
   @state() private simple = simpleMode();
   @state() private depFilter = '';
   @state() private activeOnly = false;
@@ -84,8 +88,9 @@ export class QseModels extends MonitorPage {
     const nodeTps = this.fleetState?.tps ?? {};
     // Avoid flooding HTTP/1.1 with 150+ concurrent requests when a cloud backend exposes 70+ idle models.
     const toProbe = deps.length <= 12 ? deps : deps.filter((d) => d.record !== false || d.status !== 'serving' || d.members.some((m) => (nodeTps[m] ?? 0) > 0)).slice(0, 20);
-    const [mem, ...rows] = await Promise.all([
+    const [mem, apiModels, ...rows] = await Promise.all([
       fleet.memory().catch(() => null),
+      request<ApiModelsList>('/v1/models').catch(() => null),
       ...toProbe.map((d) =>
         Promise.all([
           fleet.metrics({ source: `deployment:${d.id}`, metric: 'tps', range }).catch(() => null),
@@ -111,6 +116,15 @@ export class QseModels extends MonitorPage {
     });
     this.figs = figs;
     if (mem) this.memory = mem.nodes;
+    if (apiModels?.data) this.modelCards = apiModels.data;
+  }
+
+  private cardFor(d: FleetDeployment): ApiModelCard | undefined {
+    return (
+      this.modelCards.find((c) => c.id === d.api_id) ??
+      this.modelCards.find((c) => c.tandem?.deployment === d.id) ??
+      this.modelCards.find((c) => c.id === d.model || c.tandem?.model === d.model)
+    );
   }
 
   protected context(): ContextContent {
@@ -138,6 +152,7 @@ export class QseModels extends MonitorPage {
   private detail(d: FleetDeployment): void {
     const f = this.fleetState!;
     const mw = managedWords(d);
+    const caps = modelCapabilityPills(this.cardFor(d));
     openSelection(
       d.name,
       html`<dl class="kv small">
@@ -146,6 +161,7 @@ export class QseModels extends MonitorPage {
           <div><dt>API id</dt><dd class="num">${d.api_id}</dd></div>
           <div><dt>status</dt><dd>${d.status_text}</dd></div>
           <div><dt>${mw.label}</dt><dd>${mw.text}</dd></div>
+          ${caps.length ? html`<div><dt>capabilities</dt><dd class="dcard-caps">${caps.map((p) => html`<span class="cap-pill" data-cap=${p.toLowerCase()}>${p}</span>`)}</dd></div>` : nothing}
         </dl>
         <div class="csec-h"><span class="eyebrow">Members</span></div>
         <ul class="dm-list">${(d.member_states ?? []).map((m) => {
@@ -194,12 +210,13 @@ export class QseModels extends MonitorPage {
     const ms = d.member_states ?? d.members.map((m) => ({ node: m, alias: m, engine: null, backend: null, model: d.model, managed: false, control: undefined as 'agent' | 'local' | 'ssh' | 'none' | undefined, state: 'off' as const, text: '', routable: false }));
     const unmanaged = d.record === false || !d.managed ? ms.find((m) => !m.managed && m.control !== 'local') : null;
     const job = d.job;
+    const caps = modelCapabilityPills(this.cardFor(d));
     return html`<article class="panel dcard is-${d.status}" data-dep=${d.id} data-type=${d.type}>
       <button type="button" class="dcard-h" @click=${() => this.detail(d)} aria-label=${`${d.name}: details`}>
         <span class="row">${typeBadge(d.type)}<span class="small ${ink(statusTone(d.status))}" data-dep-status=${d.status} title=${d.status_text}><span aria-hidden="true">${STATUS_GLYPH[d.status]}</span> ${d.status}</span><span class="tag dcard-m is-${mw.label}" title=${mw.text}>${mw.label}</span></span>
         <span class="num small"><b data-dep-rate>${fmt(rate)}</b> tok/s</span>
       </button>
-      <div><h3 class="dcard-name">${d.name}</h3><div class="xs muted num dcard-meta">${[d.model, d.pack, d.ctx ? `ctx ${d.ctx.toLocaleString('en-US')}` : ''].filter(Boolean).join(' · ')} · model id <code>${d.api_id}</code></div></div>
+      <div><h3 class="dcard-name">${d.name}</h3><div class="xs muted num dcard-meta">${[d.model, d.pack, d.ctx ? `ctx ${d.ctx.toLocaleString('en-US')}` : ''].filter(Boolean).join(' · ')} · model id <code>${d.api_id}</code></div>${caps.length ? html`<div class="dcard-caps" data-dep-caps>${caps.map((p) => html`<span class="cap-pill" data-cap=${p.toLowerCase()}>${p}</span>`)}</div>` : nothing}</div>
       ${role || d.role ? html`<p class="xs muted">${d.role ?? 'role'}${role ? ` · beside ${role.name}` : ''}</p>` : nothing}
       <div class="dcard-members">${memberChips(d, f.nodes)}${d.type === 'split' ? html`<span class="xs muted">${d.split ? `two stages, cut at layer ${d.split.cut} of ${d.split.layers}` : 'two stages'}</span>` : nothing}</div>
       ${fig?.line.length && first ? sparkline(fig.line, first.colour, 32, `${d.name} decode over ${this.scope.range}`) : nothing}

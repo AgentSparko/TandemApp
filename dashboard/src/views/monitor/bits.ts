@@ -6,6 +6,7 @@ import { html, nothing, svg, type TemplateResult } from 'lit';
 import { fleet, type Agg, type DeploymentType, type FleetAlert, type FleetDeployment, type FleetEvent, type FleetNode, type NodeMemory, type NodeSample } from '../../api/fleet';
 import { linear, monotonePath, type Pt } from '../../charts/svg';
 import { ackInfo, aggregateNow, eventGlyph, eventTone, NOT_EXPOSED, shareSegments, shareTip, type SharePart } from '../../lib/monitor';
+import { gpuRuntimeBadge, gpuSourceBadge, isStandbyNode, summarizeNodeHardware, type MergedGpu } from '../../lib/sparks';
 import { openWindow } from '../../ui/workspace';
 import { icon } from '../../ui/bits';
 import '../../ui/model-list';
@@ -100,6 +101,60 @@ export function memLegend(m: NodeMemory): TemplateResult {
     <li><i class="m-free"></i>free <span class="num">${Math.max(0, m.usable - used).toFixed(1)}</span></li>
     <li class="muted">of <span class="num">${m.usable}</span> GiB usable</li>
   </ul>`;
+}
+
+/** Discrete GPU VRAM gauge bar (`used / total GiB`) with optional source badge (`HAL`, `sysfs`, etc.). */
+export function vramBar(used: number | null | undefined, total: number | null | undefined, sm = false, source?: string | null): TemplateResult | typeof nothing {
+  if (total == null || !Number.isFinite(total) || total <= 0) return nothing;
+  const u = used != null && Number.isFinite(used) ? Math.max(0, used) : 0;
+  const pct = Math.max(0, Math.min(100, (u / total) * 100));
+  const free = Math.max(0, total - u);
+  const srcTxt = source ? ` · ${source.toUpperCase()}` : '';
+  const label = used != null ? `VRAM ${u.toFixed(1)} / ${total.toFixed(1)} GiB · free ${free.toFixed(1)} GiB${srcTxt}` : `VRAM ${total.toFixed(1)} GiB total${srcTxt}`;
+  return html`<div class="umem vram-bar ${sm ? 'is-sm' : ''}" role="img" aria-label=${label} title=${label}>
+    <i class="m-vram" style="width:${pct.toFixed(2)}%"></i>
+  </div>`;
+}
+
+/** Per-GPU detail cards shared by Node Detail and Hardware sheets. */
+export function gpuCards(gpus: MergedGpu[], cuda?: string | null, unifiedMemoryHint?: boolean): TemplateResult {
+  return html`<div class="gpu-list">
+    ${gpus.map((g, i) => {
+      const idx = g.index ?? i;
+      const rt = gpuRuntimeBadge(g, cuda);
+      const src = gpuSourceBadge(g.source, g.memory_source);
+      const unified = g.memory_unified === true || (g.memory_unified == null && unifiedMemoryHint === true && g.vram_total_gib == null);
+      const hasVram = !unified && g.vram_total_gib != null && g.vram_total_gib > 0;
+      const msrc = g.memory_source ? g.memory_source.toUpperCase() : null;
+      return html`<article class="gpu-card" data-gpu-index=${idx}>
+        <div class="gpu-card-h">
+          <div class="row"><span class="xs muted num">GPU ${idx}</span><b>${g.name || 'GPU'}</b></div>
+          <div class="row gpu-badges">
+            ${rt ? html`<span class="hw-pill">${rt}</span>` : nothing}
+            ${src ? html`<span class="tag">${src}</span>` : nothing}
+            ${unified ? html`<span class="tag">Unified</span>` : nothing}
+            ${g.driver ? html`<span class="xs muted num">driver ${g.driver}</span>` : nothing}
+          </div>
+        </div>
+        ${g.vendor || g.pci_bus_id ? html`<div class="xs faint num gpu-meta">${[g.vendor, g.pci_bus_id].filter(Boolean).join(' · ')}</div>` : nothing}
+        ${hasVram
+          ? html`<div class="gpu-vram" data-gpu-vram>
+              <div class="row-between xs muted">
+                <span>Discrete VRAM${msrc ? html` <span class="tag gpu-msrc">${msrc}</span>` : nothing}</span>
+                <span class="num">${g.vram_used_gib != null ? `${fmt(g.vram_used_gib, 1)} / ` : ''}${fmt(g.vram_total_gib, 1)} GiB${g.vram_free_gib != null ? ` · ${fmt(g.vram_free_gib, 1)} free` : ''}</span>
+              </div>
+              ${vramBar(g.vram_used_gib, g.vram_total_gib, true, g.memory_source)}
+            </div>`
+          : nothing}
+        <div class="gpu-stats num">
+          <div><span class="xs muted">Util</span><b>${g.util == null ? '—' : `${fmt(g.util)} %`}</b></div>
+          <div><span class="xs muted">Temp</span><b class=${(g.temp_c ?? 0) >= 85 ? 'warn-ink' : ''}>${g.temp_c == null ? '—' : `${fmt(g.temp_c)} °C`}</b></div>
+          <div><span class="xs muted">Power</span><b>${g.power_w == null ? '—' : `${fmt(g.power_w)} W${g.power_cap_w != null ? ` / ${fmt(g.power_cap_w)}` : ''}`}</b></div>
+          <div><span class="xs muted">Clocks</span><b>${g.sm_mhz == null && g.mem_mhz == null ? '—' : [g.sm_mhz != null ? `${fmt(g.sm_mhz)} MHz` : null, g.mem_mhz != null ? `mem ${fmt(g.mem_mhz)}` : null].filter(Boolean).join(' · ')}</b></div>
+        </div>
+      </article>`;
+    })}
+  </div>`;
 }
 
 // ---- a node's sparkline --------------------------------------------------------------------------
@@ -226,23 +281,38 @@ export interface InspectorData {
  *  hardware, version, trust and lease, and the windows to open on it. */
 export function inspector(d: InspectorData): TemplateResult {
   const n = d.node;
-  const v = (k: string, dec = 0) => fmt(d.now[k], dec);
+  const standby = isStandbyNode(n);
+  const v = (k: string, dec = 0) => (standby || n.status === 'off' ? '—' : fmt(d.now[k], dec));
   const p = n.pairing;
   const trust = p.state === 'local' ? 'this machine' : p.state === 'paired' ? `paired by ${p.via}${p.fingerprint ? ` · ${p.fingerprint.slice(0, 12)}…` : ''}` : 'not paired';
   const lease = n.lease_end ? `ends in ${span(n.lease_end - Date.now() / 1000)}${n.cost_per_hour ? ` · ${n.cost_per_hour.toFixed(2)}/h` : ''}` : n.owned ? 'owned' : 'none';
+  const hw = summarizeNodeHardware(n, d.memory);
+  const vramTotal = d.sample?.memory?.vram_total ?? d.memory?.vram_total ?? null;
+  const vramUsed = d.sample?.memory?.vram_used ?? d.memory?.vram_used ?? null;
+  const isDiscrete = d.sample?.memory?.unified === false || (vramTotal != null && vramTotal > 0);
   return html`<div class="insp" data-inspector=${n.id}>
-    <div class="insp-h">${nodeChip(n, { lg: true })}<span class="small muted">${statusWords(n)}</span></div>
-    ${n.status === 'alert' || n.status === 'off' ? html`<p class="small ${n.status === 'off' ? 'err-ink' : 'warn-ink'}">⚠ ${n.status_text}</p>` : nothing}
+    <div class="insp-h">${nodeChip(n, { lg: true })}<span class="small ${standby ? 'standby-pill' : 'muted'}">${standby ? html`<span aria-hidden="true">◌</span> Standby` : statusWords(n)}</span></div>
+    ${standby
+      ? html`<p class="small muted">On-demand host in standby${n.wol_mac ? html` · WoL <span class="num">${n.wol_mac}</span>` : nothing}</p>`
+      : n.status === 'alert' || n.status === 'off'
+        ? html`<p class="small ${n.status === 'off' ? 'err-ink' : 'warn-ink'}">⚠ ${n.status_text}</p>`
+        : nothing}
+    <div class="hw-pill-line"><span class="hw-pill num">${hw.pillText}</span></div>
     <div class="insp-figs">
       <div><span>tok/s</span><b class="num">${v('tps')}</b></div>
       <div><span>GPU °C</span><b class="num">${v('temp')}</b></div>
       <div><span>W</span><b class="num">${v('power')}</b></div>
       <div><span>GPU %</span><b class="num">${v('gpu')}</b></div>
     </div>
-    ${d.memory ? html`<div class="insp-mem"><div class="small muted">Unified memory <span class="num">${(d.memory.weights + d.memory.kv + d.memory.cache + d.memory.other).toFixed(1)} of ${d.memory.usable} GiB</span></div>${memBar(d.memory, true)}</div>` : nothing}
+    ${isDiscrete && vramTotal != null
+      ? html`<div class="insp-mem"><div class="small muted">Discrete VRAM <span class="num">${vramUsed != null ? `${vramUsed.toFixed(1)} of ` : ''}${vramTotal.toFixed(1)} GiB</span></div>${vramBar(vramUsed, vramTotal, true)}</div>`
+      : nothing}
+    ${d.memory
+      ? html`<div class="insp-mem"><div class="small muted">${isDiscrete ? 'Host RAM' : 'Unified memory'} <span class="num">${(d.memory.weights + d.memory.kv + d.memory.cache + d.memory.other).toFixed(1)} of ${d.memory.usable} GiB</span></div>${memBar(d.memory, true)}</div>`
+      : nothing}
     <dl class="kv">
       <div><dt>serves</dt><dd>${serves(n, d.deps)}</dd></div>
-      <div><dt>reach</dt><dd>${n.transport === 'tunnel' ? 'SSH tunnel' : 'LAN'} · <span class="num">${n.address}</span></dd></div>
+      <div><dt>reach</dt><dd>${n.transport === 'tunnel' ? 'SSH tunnel' : n.transport === 'ssh' ? 'SSH' : 'LAN'} · <span class="num">${n.address}</span></dd></div>
       <div><dt>hardware</dt><dd>${n.dmi || n.hw}</dd></div>
       <div><dt>version</dt><dd class="num">${n.version || '—'}</dd></div>
       <div><dt>trust</dt><dd>${trust}</dd></div>

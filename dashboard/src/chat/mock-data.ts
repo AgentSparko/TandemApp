@@ -58,6 +58,15 @@ export const CAPABILITIES: Capabilities = {
   defaults: DEFAULT_SETTINGS,
   session: { password_set: false, signed_in: true, sandbox: 'ready' },
   web_search: { provider: 'duckduckgo', providers: ['off', 'duckduckgo', 'searxng'] },
+  calls: {
+    enabled: true,
+    protocol_version: 2,
+    omni_models: ['deepseek-flash'],
+    default_model: 'deepseek-flash',
+    tts_available: true,
+    thinking_available: true,
+    tools_available: true,
+  },
 };
 
 export const TOOLS: ToolInfo[] = [

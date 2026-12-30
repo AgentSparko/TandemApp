@@ -1,0 +1,1222 @@
+// Live interactive call session controller: orchestrates REST start/cancel/end, binary + JSON
+// WebSocket framing, mic/camera/screen capture, VAD/PTT commit, instant (< 10 ms) barge-in with
+// client-side epoch filtering, live thinking + tool execution chips, inline permission replies,
+// and leak-free teardown.
+
+import type { ChatBackend } from './backend';
+import { CallAudioEngine, type CallAudioCallbacks, type CallAudioController } from './call-audio';
+import { CallMediaCapture, checkMediaSupport, diagnoseMediaError, type CallCaptureController, type CapturedFrame, type MediaDeviceOption } from './call-capture';
+import { VoiceActivityDetector, type VadOptions } from './call-vad';
+import {
+  decodeServerBinary,
+  encodeMicAudio,
+  encodeVideoFrame,
+  MIC_SAMPLE_RATE,
+  parseServerJson,
+  type CallAvailableTool,
+  type CallClientMsg,
+  type CallLiveState,
+  type CallServerMsg,
+  type CallSessionView,
+  type CallStartOptions,
+  type CallToolSummary,
+} from './call-wire';
+
+export type CallPhase = 'idle' | 'connecting' | CallLiveState;
+export type CallInputMode = 'vad' | 'ptt';
+
+export interface CallSocket {
+  readonly readyState: number;
+  binaryType: string;
+  onopen: ((ev?: unknown) => void) | null;
+  onmessage: ((ev: { data: string | ArrayBuffer | Blob }) => void) | null;
+  onerror: ((ev?: unknown) => void) | null;
+  onclose: ((ev?: unknown) => void) | null;
+  send(data: string | ArrayBuffer | ArrayBufferView): void;
+  close(code?: number): void;
+}
+
+export interface CallLiveTool {
+  callId: string;
+  name: string;
+  label: string;
+  arguments: string;
+  status: 'running' | 'asking' | 'done' | 'failed' | 'denied';
+  summary?: string;
+}
+
+export interface CallPendingPermission {
+  id: string;
+  epoch: number;
+  name: string;
+  summary: string;
+  risk: string;
+}
+
+export interface CallTranscriptTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  epoch: number;
+  text: string;
+  reasoning?: string;
+  toolCalls?: CallToolSummary[];
+  interrupted?: boolean;
+  hasAudio?: boolean;
+  framesAttached?: number;
+  ttfaMs?: number | null;
+  ttsRtf?: number | null;
+  at: number;
+}
+
+export interface CallSnapshot {
+  phase: CallPhase;
+  callId: string | null;
+  conversationId: string | null;
+  model: string;
+  node: string | null;
+  epoch: number;
+  detail: string | null;
+  error: string | null;
+  mediaNotice: string | null;
+  thinking: boolean;
+  toolsEnabled: boolean;
+  videoEnabled: boolean;
+  speakToolCues: boolean;
+  ttsAvailable: boolean;
+  audioIn: boolean;
+  inputMode: CallInputMode;
+  pttActive: boolean;
+  micMuted: boolean;
+  micReady: boolean;
+  speakerMuted: boolean;
+  cameraOn: boolean;
+  screenOn: boolean;
+  cameras: MediaDeviceOption[];
+  mics: MediaDeviceOption[];
+  selectedCameraId: string | null;
+  availableTools: CallAvailableTool[];
+  activeTurnId: string | null;
+  liveThinking: string;
+  liveCaptions: string;
+  liveTools: CallLiveTool[];
+  pendingPermission: CallPendingPermission | null;
+  ttfaMs: number | null;
+  ttsRtf: number | null;
+  turnsCompleted: number;
+  framesSent: number;
+  micSpeaking: boolean;
+  assistantAudioActive: boolean;
+  inputBars: number[];
+  outputBars: number[];
+  transcript: CallTranscriptTurn[];
+  startedAtMs: number | null;
+}
+
+export interface CallSessionDeps {
+  backend: ChatBackend;
+  createSocket?: (url: string) => CallSocket;
+  createAudio?: (cbs: CallAudioCallbacks) => CallAudioController;
+  createCapture?: (opts: { onChange: () => void }) => CallCaptureController;
+  vadOptions?: VadOptions;
+  /** Interval between keepalive pings (ms). 0 disables timers (useful in tests). Default 20_000. */
+  pingIntervalMs?: number;
+  /** Interval between JPEG keyframes while video is active (ms). Default 1000. */
+  videoSampleMs?: number;
+}
+
+const WS_OPEN = 1;
+const PRE_ROLL_CHUNKS = 3; // ~300 ms pre-roll so initial speech syllables are never clipped
+
+function emptyBars(): number[] {
+  return new Array<number>(12).fill(0);
+}
+
+function initialSnapshot(): CallSnapshot {
+  return {
+    phase: 'idle',
+    callId: null,
+    conversationId: null,
+    model: '',
+    node: null,
+    epoch: 0,
+    detail: null,
+    error: null,
+    mediaNotice: null,
+    thinking: true,
+    toolsEnabled: true,
+    videoEnabled: true,
+    speakToolCues: true,
+    ttsAvailable: true,
+    audioIn: true,
+    inputMode: 'vad',
+    pttActive: false,
+    micMuted: false,
+    micReady: false,
+    speakerMuted: false,
+    cameraOn: false,
+    screenOn: false,
+    cameras: [],
+    mics: [],
+    selectedCameraId: null,
+    availableTools: [],
+    activeTurnId: null,
+    liveThinking: '',
+    liveCaptions: '',
+    liveTools: [],
+    pendingPermission: null,
+    ttfaMs: null,
+    ttsRtf: null,
+    turnsCompleted: 0,
+    framesSent: 0,
+    micSpeaking: false,
+    assistantAudioActive: false,
+    inputBars: emptyBars(),
+    outputBars: emptyBars(),
+    transcript: [],
+    startedAtMs: null,
+  };
+}
+
+export class CallSessionController {
+  private readonly backend: ChatBackend;
+  private readonly createSocket: (url: string) => CallSocket;
+  private readonly audio: CallAudioController;
+  private readonly capture: CallCaptureController;
+  private readonly vad: VoiceActivityDetector;
+  private readonly pingIntervalMs: number;
+  private readonly videoSampleMs: number;
+
+  private snap: CallSnapshot = initialSnapshot();
+  private listeners = new Set<(snap: CallSnapshot) => void>();
+  private ws: CallSocket | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private ended = false;
+  private endRestSent = false;
+  private minValidEpoch = 0;
+  private micSeq = 0;
+  private videoSeq = 0;
+  private videoGen = 0;
+  private switchingCamera = false;
+  private preRoll: Int16Array[] = [];
+  private vadSentChunks = 0;
+  private pttSentChunks = 0;
+  private pendingUserText: string | null = null;
+  private recordedAssistantTurns = new Set<string>();
+  private unloadBound = false;
+
+  constructor(deps: CallSessionDeps) {
+    this.backend = deps.backend;
+    this.pingIntervalMs = deps.pingIntervalMs ?? 20_000;
+    this.videoSampleMs = deps.videoSampleMs ?? 1000;
+    this.createSocket =
+      deps.createSocket ??
+      ((url: string) => {
+        const sock = new WebSocket(url);
+        sock.binaryType = 'arraybuffer';
+        return sock as unknown as CallSocket;
+      });
+
+    this.vad = new VoiceActivityDetector({
+      ...deps.vadOptions,
+      onSpeechStart: () => {
+        this.handleVadSpeechStart();
+        deps.vadOptions?.onSpeechStart?.();
+      },
+      onSpeechEnd: (dur) => {
+        this.handleVadSpeechEnd(dur);
+        deps.vadOptions?.onSpeechEnd?.(dur);
+      },
+      onBargeIn: () => {
+        this.handleVadBargeIn();
+        deps.vadOptions?.onBargeIn?.();
+      },
+      onLevel: (_rms, bars) => {
+        this.patch({ inputBars: bars, micSpeaking: this.vad.speaking });
+        deps.vadOptions?.onLevel?.(_rms, bars);
+      },
+    });
+
+    const audioFactory = deps.createAudio ?? ((cbs) => new CallAudioEngine(cbs));
+    this.audio = audioFactory({
+      onMicChunk: (pcm16) => this.handleMicChunk(pcm16),
+      onOutputLevel: (_rms, bars) => this.patch({ outputBars: bars }),
+      onPlaybackChange: (playing) => this.patch({ assistantAudioActive: playing }),
+    });
+
+    const captureFactory = deps.createCapture ?? ((opts) => new CallMediaCapture(opts));
+    this.capture = captureFactory({
+      onChange: () => this.handleCaptureChange(),
+    });
+  }
+
+  get snapshot(): CallSnapshot {
+    return this.snap;
+  }
+
+  get mediaCapture(): CallCaptureController {
+    return this.capture;
+  }
+
+  subscribe(fn: (snap: CallSnapshot) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) fn(this.snap);
+  }
+
+  private patch(p: Partial<CallSnapshot>): void {
+    this.snap = { ...this.snap, ...p };
+    this.emit();
+  }
+
+  // ---- Lifecycle ------------------------------------------------------------------------------
+
+  async start(conversationId: string, opts: CallStartOptions = {}): Promise<CallSessionView | null> {
+    if (this.snap.phase !== 'idle' && this.snap.phase !== 'ended' && this.snap.phase !== 'error') {
+      await this.end();
+    }
+    this.ended = false;
+    this.endRestSent = false;
+    this.minValidEpoch = 0;
+    this.micSeq = 0;
+    this.videoSeq = 0;
+    this.preRoll = [];
+    this.vadSentChunks = 0;
+    this.pttSentChunks = 0;
+    this.pendingUserText = null;
+    this.recordedAssistantTurns.clear();
+    this.vad.reset();
+
+    const wantVideo = opts.video_enabled ?? opts.mode !== 'audio';
+    this.patch({
+      ...initialSnapshot(),
+      phase: 'connecting',
+      conversationId,
+      model: opts.model ?? '',
+      thinking: opts.thinking ?? true,
+      toolsEnabled: opts.tools_enabled ?? true,
+      videoEnabled: wantVideo,
+      speakToolCues: opts.speak_tool_cues ?? true,
+      startedAtMs: Date.now(),
+    });
+
+    let view: CallSessionView;
+    try {
+      view = await this.backend.startCall(conversationId, {
+        ...opts,
+        mode: opts.mode ?? (wantVideo ? 'video' : 'audio'),
+        video_enabled: wantVideo,
+        replace: opts.replace ?? true,
+      });
+    } catch (e) {
+      this.patch({ phase: 'error', error: (e as Error)?.message || 'Failed to start call session' });
+      return null;
+    }
+    if (this.ended) {
+      void this.backend.endCall(conversationId, view.call_id).catch(() => undefined);
+      return null;
+    }
+
+    this.minValidEpoch = view.epoch ?? 0;
+    this.patch({
+      callId: view.call_id,
+      conversationId: view.conversation_id,
+      model: view.model,
+      node: view.node ?? null,
+      epoch: view.epoch ?? 0,
+      thinking: view.thinking,
+      toolsEnabled: view.tools_enabled,
+      videoEnabled: view.video_enabled,
+      speakToolCues: view.speak_tool_cues,
+      ttsAvailable: view.tts_available,
+      audioIn: view.audio_in,
+      availableTools: view.available_tools ?? [],
+    });
+
+    this.bindUnload();
+    this.connectSocket(view);
+
+    // Best-effort media initialization: failures show an actionable banner without blocking text-in + audio-out
+    await this.initLocalMedia(wantVideo);
+    return view;
+  }
+
+  private async initLocalMedia(wantVideo: boolean): Promise<void> {
+    if (this.ended) return;
+    const support = checkMediaSupport(false);
+    if (support) {
+      this.patch({ mediaNotice: support.message, micReady: false });
+      return;
+    }
+    const notices: string[] = [];
+    try {
+      await this.audio.startMic();
+      if (this.ended) {
+        this.disposeMediaAndSocket();
+        return;
+      }
+      this.patch({ micReady: true });
+    } catch (err) {
+      if (!this.ended) {
+        notices.push(diagnoseMediaError(err, 'microphone').message);
+        this.patch({ micReady: false });
+      }
+    }
+
+    if (wantVideo && !this.ended) {
+      try {
+        await this.capture.startCamera();
+        if (this.ended) {
+          this.disposeMediaAndSocket();
+          return;
+        }
+        if (this.capture.activeStream || this.capture.cameraStream) {
+          this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+        }
+      } catch (err) {
+        if (!this.ended) {
+          notices.push(diagnoseMediaError(err, 'camera').message);
+        }
+      }
+    }
+
+    if (!this.ended) {
+      const devices = await this.capture.listDevices().catch(() => ({ cameras: [], mics: [] }));
+      if (this.ended) {
+        this.disposeMediaAndSocket();
+        return;
+      }
+      this.patch({
+        cameras: devices.cameras,
+        mics: devices.mics,
+        selectedCameraId: this.capture.cameraDeviceId,
+        cameraOn: Boolean(this.capture.cameraStream),
+        screenOn: Boolean(this.capture.screenStream),
+        mediaNotice: notices.length ? notices.join(' ') : null,
+      });
+    }
+  }
+
+  private connectSocket(view: CallSessionView): void {
+    const sock = this.backend.openCallSocket
+      ? this.backend.openCallSocket(view.conversation_id, view.call_id, view.ws_path)
+      : this.createSocket(this.backend.callWsUrl(view.ws_path));
+    sock.binaryType = 'arraybuffer';
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (this.ws !== sock || this.ended) return;
+      if (this.snap.phase === 'connecting') {
+        this.patch({ phase: 'listening', error: null });
+      }
+      if (this.pingIntervalMs > 0) {
+        this.stopPing();
+        this.pingTimer = setInterval(() => {
+          this.sendJson({ type: 'ping', t: Date.now() });
+        }, this.pingIntervalMs);
+      }
+    };
+
+    sock.onmessage = (ev) => {
+      if (this.ws !== sock || this.ended) return;
+      const data = ev.data;
+      if (typeof data === 'string') {
+        const msg = parseServerJson(data);
+        if (msg) this.handleServerMessage(msg);
+        return;
+      }
+      if (data instanceof ArrayBuffer) {
+        this.handleServerBinary(data);
+        return;
+      }
+      if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        void data.arrayBuffer().then((buf) => {
+          if (this.ws === sock && !this.ended) this.handleServerBinary(buf);
+        });
+      }
+    };
+
+    sock.onerror = () => {
+      if (this.ws !== sock && this.ws !== null) return;
+      this.ended = true;
+      this.disposeMediaAndSocket();
+      this.patch({
+        phase: 'error',
+        error: 'Call connection encountered a network error.',
+        ...this.terminalMediaPatch(),
+      });
+    };
+
+    sock.onclose = () => {
+      if (this.ws !== sock && this.ws !== null) return;
+      this.ended = true;
+      this.disposeMediaAndSocket();
+      this.patch({
+        phase: 'ended',
+        detail: this.snap.detail ?? 'disconnected',
+        ...this.terminalMediaPatch(),
+      });
+    };
+  }
+
+  private bindUnload(): void {
+    if (this.unloadBound || typeof window === 'undefined') return;
+    this.unloadBound = true;
+    window.addEventListener('beforeunload', this.onBeforeUnload);
+  }
+
+  private unbindUnload(): void {
+    if (!this.unloadBound || typeof window === 'undefined') return;
+    this.unloadBound = false;
+    window.removeEventListener('beforeunload', this.onBeforeUnload);
+  }
+
+  private onBeforeUnload = (): void => {
+    const cid = this.snap.conversationId;
+    const callId = this.snap.callId;
+    this.ended = true;
+    this.disposeMediaAndSocket();
+    if (cid && callId && this.backend.kind === 'remote') {
+      try {
+        void fetch(`/v1/chat-app/conversations/${encodeURIComponent(cid)}/calls/${encodeURIComponent(callId)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          keepalive: true,
+        });
+      } catch {
+        /* best effort */
+      }
+    }
+  };
+
+  private stopPing(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private terminalMediaPatch(): Partial<CallSnapshot> {
+    return {
+      cameraOn: false,
+      screenOn: false,
+      micReady: false,
+      micSpeaking: false,
+      pttActive: false,
+      assistantAudioActive: false,
+      pendingPermission: null,
+      inputBars: emptyBars(),
+      outputBars: emptyBars(),
+    };
+  }
+
+  /** Idempotent terminal cleanup of mic, camera/screen, timers, VAD buffers, and WebSocket. */
+  private disposeMediaAndSocket(): void {
+    this.videoGen += 1;
+    this.switchingCamera = false;
+    this.unbindUnload();
+    this.stopPing();
+    this.capture.dispose();
+    this.audio.dispose();
+    this.vad.reset();
+    this.preRoll = [];
+    this.vadSentChunks = 0;
+    this.pttSentChunks = 0;
+
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close(1000);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async end(): Promise<void> {
+    this.ended = true;
+    const cid = this.snap.conversationId;
+    const callId = this.snap.callId;
+
+    // Always invoke idempotent media + socket teardown unconditionally (never gated on phase)
+    this.disposeMediaAndSocket();
+
+    this.patch({
+      phase: 'ended',
+      detail: this.snap.detail ?? 'ended',
+      ...this.terminalMediaPatch(),
+    });
+
+    if (cid && callId && !this.endRestSent) {
+      this.endRestSent = true;
+      try {
+        await this.backend.endCall(cid, callId);
+      } catch {
+        /* best effort teardown */
+      }
+    }
+  }
+
+  // ---- Wire send helpers ----------------------------------------------------------------------
+
+  private sendJson(msg: CallClientMsg): boolean {
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendMicChunk(pcm16: Int16Array): boolean {
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
+    try {
+      this.micSeq = (this.micSeq + 1) >>> 0;
+      this.ws.send(encodeMicAudio(this.micSeq, pcm16));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendVideoFrame(frame: CapturedFrame): boolean {
+    if (!this.snap.videoEnabled || !this.ws || this.ws.readyState !== WS_OPEN) return false;
+    try {
+      this.videoSeq = (this.videoSeq + 1) >>> 0;
+      this.ws.send(encodeVideoFrame(this.videoSeq, frame.width, frame.height, frame.jpeg));
+      this.patch({ framesSent: this.snap.framesSent + 1 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // ---- Server message & binary handlers -------------------------------------------------------
+
+  private handleServerBinary(buf: ArrayBuffer): void {
+    let frame;
+    try {
+      frame = decodeServerBinary(buf);
+    } catch {
+      return;
+    }
+    // Instant barge-in epoch filter: drop stale audio frames immediately before playback
+    if (frame.epoch < this.minValidEpoch) return;
+    if (frame.epoch > this.snap.epoch) {
+      this.patch({ epoch: frame.epoch });
+    }
+    this.audio.enqueuePcm(frame.pcm, frame.sampleRate);
+  }
+
+  /** Advance client epoch filter and immediately flush playback when server advances epoch. */
+  private advanceEpoch(epoch: number): void {
+    if (epoch > this.minValidEpoch) {
+      this.minValidEpoch = epoch;
+      this.audio.flush();
+    }
+  }
+
+  private handleServerMessage(msg: CallServerMsg): void {
+    switch (msg.type) {
+      case 'session.ready':
+        this.patch({
+          callId: msg.call_id,
+          conversationId: msg.conversation_id,
+          model: msg.model,
+          node: msg.node ?? null,
+          thinking: msg.thinking,
+          toolsEnabled: msg.tools_enabled,
+          videoEnabled: msg.video_enabled,
+          speakToolCues: msg.speak_tool_cues,
+          ttsAvailable: msg.tts_available,
+          availableTools: msg.available_tools ?? this.snap.availableTools,
+          phase: this.snap.phase === 'connecting' ? 'listening' : this.snap.phase,
+        });
+        return;
+
+      case 'state':
+        if (msg.state === 'ended') {
+          this.ended = true;
+          this.disposeMediaAndSocket();
+          this.patch({
+            phase: 'ended',
+            detail: msg.detail ?? null,
+            epoch: Math.max(this.snap.epoch, msg.epoch),
+            ...this.terminalMediaPatch(),
+          });
+          return;
+        }
+        if (msg.epoch < this.minValidEpoch) return;
+        this.advanceEpoch(msg.epoch);
+        this.patch({
+          phase: msg.state,
+          epoch: Math.max(this.snap.epoch, msg.epoch),
+          detail: msg.detail ?? null,
+          ...(msg.state === 'listening' ? { pendingPermission: null } : {}),
+        });
+        return;
+
+      case 'turn.start': {
+        if (msg.epoch < this.minValidEpoch) return;
+        this.advanceEpoch(msg.epoch);
+        const typed = this.pendingUserText;
+        this.pendingUserText = null;
+        const userLabel =
+          typed ||
+          (msg.has_audio && msg.frames_attached > 0
+            ? '[Video + Voice turn]'
+            : msg.has_audio
+              ? '[Voice turn]'
+              : '[Video turn]');
+        const userTurn: CallTranscriptTurn = {
+          id: msg.user_message_id || `${msg.turn_id}:user`,
+          role: 'user',
+          epoch: msg.epoch,
+          text: userLabel,
+          hasAudio: msg.has_audio,
+          framesAttached: msg.frames_attached,
+          at: Date.now(),
+        };
+        this.patch({
+          epoch: msg.epoch,
+          activeTurnId: msg.turn_id,
+          liveThinking: '',
+          liveCaptions: '',
+          liveTools: [],
+          pendingPermission: null,
+          error: null,
+          transcript: [...this.snap.transcript, userTurn],
+        });
+        return;
+      }
+
+      case 'thinking.delta':
+        if (msg.epoch < this.minValidEpoch) return;
+        this.patch({
+          liveThinking: this.snap.liveThinking + msg.text,
+          phase: this.snap.phase === 'listening' ? 'thinking' : this.snap.phase,
+        });
+        return;
+
+      case 'tool.call': {
+        if (msg.epoch < this.minValidEpoch) return;
+        const existing = this.snap.liveTools.find((t) => t.callId === msg.call_id);
+        const tool: CallLiveTool = {
+          callId: msg.call_id,
+          name: msg.name,
+          label: msg.label || msg.name,
+          arguments: msg.arguments,
+          status: 'running',
+        };
+        const liveTools = existing
+          ? this.snap.liveTools.map((t) => (t.callId === msg.call_id ? { ...t, ...tool } : t))
+          : [...this.snap.liveTools, tool];
+        this.patch({ liveTools, phase: 'tool_running', detail: tool.label });
+        return;
+      }
+
+      case 'permission.request': {
+        if (msg.epoch < this.minValidEpoch) return;
+        const liveTools = this.snap.liveTools.map((t) => (t.callId === msg.id ? { ...t, status: 'asking' as const } : t));
+        this.patch({
+          liveTools,
+          pendingPermission: {
+            id: msg.id,
+            epoch: msg.epoch,
+            name: msg.name,
+            summary: msg.summary,
+            risk: msg.risk ?? 'exec',
+          },
+        });
+        return;
+      }
+
+      case 'tool.result': {
+        if (msg.epoch < this.minValidEpoch) return;
+        const status: CallLiveTool['status'] =
+          msg.status === 'done' ? 'done' : msg.status === 'denied' ? 'denied' : 'failed';
+        const liveTools = this.snap.liveTools.map((t) =>
+          t.callId === msg.call_id ? { ...t, status, summary: msg.summary } : t,
+        );
+        const pendingPermission =
+          this.snap.pendingPermission?.id === msg.call_id ? null : this.snap.pendingPermission;
+        this.patch({ liveTools, pendingPermission });
+        return;
+      }
+
+      case 'assistant.delta': {
+        if (msg.epoch < this.minValidEpoch) return;
+        const toolBusy = this.snap.liveTools.some((t) => t.status === 'running' || t.status === 'asking');
+        const nextPhase =
+          this.snap.phase === 'listening' || this.snap.phase === 'thinking' || (this.snap.phase === 'tool_running' && !toolBusy)
+            ? 'speaking'
+            : this.snap.phase;
+        this.patch({ liveCaptions: this.snap.liveCaptions + msg.text, phase: nextPhase });
+        return;
+      }
+
+      case 'tts.start': {
+        if (msg.epoch < this.minValidEpoch) return;
+        this.advanceEpoch(msg.epoch);
+        const toolBusy = this.snap.liveTools.some((t) => t.status === 'running' || t.status === 'asking');
+        this.patch({
+          epoch: Math.max(this.snap.epoch, msg.epoch),
+          ...(!toolBusy ? { phase: 'speaking' as const } : {}),
+        });
+        return;
+      }
+
+      case 'tts.end':
+        if (msg.epoch < this.minValidEpoch) return;
+        this.patch({
+          ttfaMs: msg.ttfa_ms ?? this.snap.ttfaMs,
+          ttsRtf: msg.rtf ?? this.snap.ttsRtf,
+        });
+        return;
+
+      case 'turn.done': {
+        const turnKey = msg.turn_id || `ep_${msg.epoch}`;
+        const hasBody = Boolean(msg.text || msg.reasoning || (msg.tool_calls && msg.tool_calls.length));
+        let transcript = this.snap.transcript;
+        if (hasBody && !this.recordedAssistantTurns.has(turnKey)) {
+          this.recordedAssistantTurns.add(turnKey);
+          transcript = [
+            ...transcript,
+            {
+              id: msg.assistant_message_id || `${turnKey}:assistant`,
+              role: 'assistant',
+              epoch: msg.epoch,
+              text: msg.text,
+              reasoning: msg.reasoning || undefined,
+              toolCalls: msg.tool_calls?.length ? msg.tool_calls : undefined,
+              interrupted: msg.interrupted,
+              ttfaMs: msg.ttfa_ms,
+              ttsRtf: msg.tts_rtf,
+              at: Date.now(),
+            },
+          ];
+        }
+        // Stale interrupted turn.done only appends transcript; never overwrites active epoch UI
+        if (msg.epoch < this.minValidEpoch) {
+          if (transcript !== this.snap.transcript) this.patch({ transcript });
+          return;
+        }
+        this.advanceEpoch(msg.epoch);
+        this.patch({
+          epoch: Math.max(this.snap.epoch, msg.epoch),
+          transcript,
+          activeTurnId: null,
+          pendingPermission: null,
+          ttfaMs: msg.ttfa_ms ?? this.snap.ttfaMs,
+          ttsRtf: msg.tts_rtf ?? this.snap.ttsRtf,
+          turnsCompleted: this.snap.turnsCompleted + 1,
+        });
+        return;
+      }
+
+      case 'turn.error':
+        if (msg.epoch < this.minValidEpoch) return;
+        this.advanceEpoch(msg.epoch);
+        if (msg.code === 'empty_input') {
+          this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), detail: msg.message });
+          return;
+        }
+        this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), error: msg.message });
+        return;
+
+      case 'pong':
+        return;
+    }
+  }
+
+  // ---- Audio / VAD / PTT / Barge-in -----------------------------------------------------------
+
+  private isAssistantBusy(): boolean {
+    const p = this.snap.phase;
+    return p === 'thinking' || p === 'tool_running' || p === 'speaking' || this.snap.assistantAudioActive;
+  }
+
+  /** Feed an incoming 16 kHz PCM16 mic frame (also callable directly in unit tests). */
+  handleMicChunk(pcm16: Int16Array): void {
+    if (this.ended || this.snap.micMuted) return;
+    if (this.snap.inputMode === 'ptt') {
+      // In PTT mode, compute live meter levels without auto-committing
+      this.vad.process(pcm16, MIC_SAMPLE_RATE, { enabled: false, assistantSpeaking: false });
+      if (this.snap.pttActive) {
+        if (this.sendMicChunk(pcm16)) this.pttSentChunks++;
+      }
+      return;
+    }
+
+    // VAD hands-free mode
+    const busy = this.isAssistantBusy();
+    // Maintain short pre-roll before speech starts so leading phonemes are preserved
+    if (!this.vad.speaking) {
+      this.preRoll.push(pcm16);
+      if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
+    }
+
+    const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
+      assistantSpeaking: busy,
+      enabled: this.snap.phase === 'listening' || this.snap.phase === 'error',
+    });
+
+    // If VAD is actively in speech (not just started — onSpeechStart already flushed preRoll including current frame)
+    if (res.speaking && !res.speechStarted && !res.bargedIn) {
+      if (this.sendMicChunk(pcm16)) this.vadSentChunks++;
+    }
+  }
+
+  private handleVadSpeechStart(): void {
+    this.vadSentChunks = 0;
+    for (const chunk of this.preRoll) {
+      if (this.sendMicChunk(chunk)) this.vadSentChunks++;
+    }
+    this.preRoll = [];
+    this.patch({ micSpeaking: true });
+  }
+
+  private handleVadBargeIn(): void {
+    this.interrupt();
+    this.vadSentChunks = 0;
+    for (const chunk of this.preRoll) {
+      if (this.sendMicChunk(chunk)) this.vadSentChunks++;
+    }
+    this.preRoll = [];
+    this.patch({ micSpeaking: true });
+  }
+
+  private handleVadSpeechEnd(_speechDurationMs: number): void {
+    const hadAudio = this.vadSentChunks > 0;
+    this.vadSentChunks = 0;
+    this.patch({ micSpeaking: false });
+    if (hadAudio && !this.ended && this.snap.inputMode === 'vad') {
+      void this.commitInput();
+    }
+  }
+
+  /** Instant local + server barge-in: flushes playback (< 10 ms), bumps local epoch filter, sends turn.cancel. */
+  interrupt(): void {
+    this.audio.flush();
+    const nextEpoch = Math.max(this.minValidEpoch, this.snap.epoch) + 1;
+    this.minValidEpoch = nextEpoch;
+    this.patch({
+      epoch: nextEpoch,
+      phase: this.snap.phase === 'ended' ? 'ended' : 'listening',
+      detail: null,
+      pendingPermission: null,
+      assistantAudioActive: false,
+      outputBars: emptyBars(),
+    });
+    const sent = this.sendJson({ type: 'turn.cancel' });
+    if (!sent && this.snap.conversationId && this.snap.callId) {
+      void this.backend.cancelCall(this.snap.conversationId, this.snap.callId).catch(() => undefined);
+    }
+  }
+
+  /** Commit buffered audio/video and/or explicit text to start a turn. */
+  async commitInput(text?: string): Promise<void> {
+    if (this.ended) return;
+    const trimmed = text?.trim() ?? '';
+    if (trimmed) {
+      if (this.isAssistantBusy()) this.interrupt();
+      this.pendingUserText = trimmed;
+    }
+
+    // Grab one fresh keyframe right at turn commit when video is active
+    if (this.snap.videoEnabled && this.capture.activeStream) {
+      const vGen = this.videoGen;
+      const frame = await this.capture.captureNow().catch(() => null);
+      if (frame && !this.ended && this.snap.videoEnabled && vGen === this.videoGen) {
+        this.sendVideoFrame(frame);
+      }
+    }
+    if (this.ended) return;
+
+    const msg: CallClientMsg = {
+      type: 'input.commit',
+      ...(trimmed ? { text: trimmed } : {}),
+      include_video: this.snap.videoEnabled,
+      thinking: this.snap.thinking,
+      tools: this.snap.toolsEnabled,
+    };
+    this.sendJson(msg);
+  }
+
+  async sendText(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || this.ended) return;
+    await this.commitInput(trimmed);
+  }
+
+  // ---- Controls & settings --------------------------------------------------------------------
+
+  private sendVideoCleared(disableVideo: boolean): void {
+    if (disableVideo) {
+      this.sendJson({ type: 'call.settings', video_enabled: false, clear_video: true });
+    }
+    this.sendJson({ type: 'media.clear', video: true });
+  }
+
+  private handleCaptureChange(): void {
+    const cameraOn = Boolean(this.capture.cameraStream);
+    const screenOn = Boolean(this.capture.screenStream);
+    const hasVideo = cameraOn || screenOn;
+    const hadVideo = this.snap.cameraOn || this.snap.screenOn;
+    const stoppedAllVideo = hadVideo && !hasVideo;
+    const stoppedOneSource = (this.snap.screenOn && !screenOn) || (this.snap.cameraOn && !cameraOn);
+    if (stoppedAllVideo || stoppedOneSource) {
+      this.videoGen += 1;
+    }
+
+    this.patch({
+      cameraOn,
+      screenOn,
+      selectedCameraId: this.capture.cameraDeviceId,
+      ...(stoppedAllVideo && !this.switchingCamera ? { videoEnabled: false } : {}),
+      ...(stoppedOneSource && hasVideo ? { videoEnabled: true } : {}),
+    });
+
+    if (this.ended) return;
+    if (stoppedAllVideo) {
+      this.capture.stopSampling();
+      if (this.switchingCamera) {
+        this.sendJson({ type: 'media.clear', video: true });
+      } else {
+        this.sendVideoCleared(true);
+      }
+    } else if (stoppedOneSource) {
+      this.sendJson({ type: 'media.clear', video: true });
+      if (hasVideo) {
+        this.sendJson({ type: 'call.settings', video_enabled: true });
+      }
+    }
+  }
+
+  setInputMode(mode: CallInputMode): void {
+    if (this.snap.inputMode === mode) return;
+    this.vad.reset();
+    this.preRoll = [];
+    this.vadSentChunks = 0;
+    this.pttSentChunks = 0;
+    this.patch({ inputMode: mode, pttActive: false, micSpeaking: false });
+    this.sendJson({ type: 'media.clear', audio: true });
+  }
+
+  beginPtt(): void {
+    if (this.ended || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
+    if (this.snap.micMuted) this.setMicMuted(false);
+    if (this.isAssistantBusy()) this.interrupt();
+    this.pttSentChunks = 0;
+    this.patch({ pttActive: true, micSpeaking: true });
+  }
+
+  endPtt(): void {
+    if (!this.snap.pttActive) return;
+    const hadAudio = this.pttSentChunks > 0;
+    this.pttSentChunks = 0;
+    this.patch({ pttActive: false, micSpeaking: false });
+    if (hadAudio && !this.ended) {
+      void this.commitInput();
+    }
+  }
+
+  setMicMuted(muted: boolean): void {
+    this.audio.setMicMuted(muted);
+    if (muted) {
+      this.vad.reset();
+      this.preRoll = [];
+      this.vadSentChunks = 0;
+      this.pttSentChunks = 0;
+      this.sendJson({ type: 'media.clear', audio: true });
+    }
+    this.patch({
+      micMuted: muted,
+      micSpeaking: muted ? false : this.snap.micSpeaking,
+      inputBars: muted ? emptyBars() : this.snap.inputBars,
+    });
+  }
+
+  setSpeakerMuted(muted: boolean): void {
+    this.audio.setSpeakerMuted(muted);
+    this.patch({ speakerMuted: muted });
+  }
+
+  async toggleCamera(on?: boolean): Promise<void> {
+    const want = on ?? !this.snap.cameraOn;
+    if (!want) {
+      this.videoGen += 1;
+      const wasActive = this.snap.cameraOn || this.snap.videoEnabled;
+      this.capture.stopCamera();
+      const hasVideo = Boolean(this.capture.activeStream || this.capture.screenStream);
+      if (!hasVideo) {
+        this.capture.stopSampling();
+        if (this.snap.cameraOn || this.snap.videoEnabled) {
+          this.patch({ cameraOn: false, videoEnabled: false });
+          if (wasActive) this.sendVideoCleared(true);
+        }
+      } else if (this.snap.cameraOn || !this.snap.videoEnabled) {
+        this.patch({ cameraOn: false, videoEnabled: true });
+        this.sendJson({ type: 'media.clear', video: true });
+        this.sendJson({ type: 'call.settings', video_enabled: true });
+      }
+      return;
+    }
+    try {
+      await this.capture.startCamera();
+      if (this.ended) return;
+      this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+      const devices = await this.capture.listDevices().catch(() => ({ cameras: this.snap.cameras, mics: this.snap.mics }));
+      if (this.ended) return;
+      this.patch({
+        cameraOn: true,
+        videoEnabled: true,
+        cameras: devices.cameras,
+        mics: devices.mics,
+        selectedCameraId: this.capture.cameraDeviceId,
+        mediaNotice: null,
+      });
+      this.updateSettings({ video_enabled: true });
+    } catch (err) {
+      this.patch({ mediaNotice: diagnoseMediaError(err, 'camera').message, cameraOn: false });
+    }
+  }
+
+  async switchCamera(deviceId?: string): Promise<void> {
+    this.switchingCamera = true;
+    this.videoGen += 1;
+    this.capture.disableVideo?.();
+    this.sendJson({ type: 'media.clear', video: true });
+    try {
+      if (deviceId) await this.capture.startCamera({ deviceId });
+      else await this.capture.flipCamera();
+      this.switchingCamera = false;
+      if (this.ended) return;
+      const hasVideo = Boolean(this.capture.activeStream || this.capture.cameraStream || this.capture.screenStream);
+      if (hasVideo) {
+        this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+        this.patch({
+          cameraOn: Boolean(this.capture.cameraStream),
+          screenOn: Boolean(this.capture.screenStream),
+          selectedCameraId: this.capture.cameraDeviceId,
+          videoEnabled: true,
+          mediaNotice: null,
+        });
+        this.sendJson({ type: 'media.clear', video: true });
+        this.updateSettings({ video_enabled: true });
+      } else {
+        this.capture.stopSampling();
+        this.patch({
+          cameraOn: false,
+          screenOn: false,
+          selectedCameraId: null,
+          videoEnabled: false,
+        });
+        this.sendVideoCleared(true);
+      }
+    } catch (err) {
+      this.switchingCamera = false;
+      if (this.ended) return;
+      const hasVideo = Boolean(this.capture.activeStream || this.capture.cameraStream || this.capture.screenStream);
+      this.patch({
+        cameraOn: Boolean(this.capture.cameraStream),
+        screenOn: Boolean(this.capture.screenStream),
+        selectedCameraId: this.capture.cameraDeviceId,
+        videoEnabled: hasVideo,
+        mediaNotice: diagnoseMediaError(err, 'camera').message,
+      });
+      if (hasVideo) {
+        this.sendJson({ type: 'media.clear', video: true });
+        this.sendJson({ type: 'call.settings', video_enabled: true });
+      } else {
+        this.capture.stopSampling();
+        this.sendVideoCleared(true);
+      }
+    } finally {
+      this.switchingCamera = false;
+    }
+  }
+
+  async toggleScreen(on?: boolean): Promise<void> {
+    const want = on ?? !this.snap.screenOn;
+    if (!want) {
+      this.videoGen += 1;
+      const wasActive = this.snap.screenOn || this.snap.videoEnabled;
+      this.capture.stopScreen();
+      const hasVideo = Boolean(this.capture.activeStream || this.capture.cameraStream);
+      if (!hasVideo) {
+        this.capture.stopSampling();
+        if (this.snap.screenOn || this.snap.videoEnabled) {
+          this.patch({ screenOn: false, videoEnabled: false });
+          if (wasActive) this.sendVideoCleared(true);
+        }
+      } else if (this.snap.screenOn || !this.snap.videoEnabled) {
+        this.patch({ screenOn: false, videoEnabled: true });
+        this.sendJson({ type: 'media.clear', video: true });
+        this.sendJson({ type: 'call.settings', video_enabled: true });
+      }
+      return;
+    }
+    try {
+      await this.capture.startScreen();
+      if (this.ended) return;
+      this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+      this.patch({ screenOn: true, videoEnabled: true, mediaNotice: null });
+      this.updateSettings({ video_enabled: true });
+    } catch (err) {
+      const diag = diagnoseMediaError(err, 'screen');
+      if (diag.kind !== 'cancelled') {
+        this.patch({ mediaNotice: diag.message });
+      }
+      this.patch({ screenOn: false });
+    }
+  }
+
+  updateSettings(patch: {
+    thinking?: boolean;
+    tools?: boolean;
+    voice?: string | null;
+    model?: string;
+    video_enabled?: boolean;
+    clear_video?: boolean;
+    speak_tool_cues?: boolean;
+  }): void {
+    this.patch({
+      ...(patch.thinking !== undefined ? { thinking: patch.thinking } : {}),
+      ...(patch.tools !== undefined ? { toolsEnabled: patch.tools } : {}),
+      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(patch.video_enabled !== undefined ? { videoEnabled: patch.video_enabled } : {}),
+      ...(patch.speak_tool_cues !== undefined ? { speakToolCues: patch.speak_tool_cues } : {}),
+    });
+    if (patch.video_enabled === false || patch.clear_video) {
+      this.videoGen += 1;
+      this.capture.disableVideo?.();
+    }
+    if (patch.video_enabled === false) {
+      this.sendJson({ type: 'call.settings', ...patch, clear_video: true });
+      this.sendJson({ type: 'media.clear', video: true });
+    } else {
+      this.sendJson({ type: 'call.settings', ...patch });
+    }
+  }
+
+  replyPermission(id: string, decision: 'allow' | 'deny'): void {
+    const perm = this.snap.pendingPermission;
+    const liveTools = this.snap.liveTools.map((t) =>
+      t.callId === id ? { ...t, status: decision === 'allow' ? ('running' as const) : ('denied' as const) } : t,
+    );
+    this.patch({
+      liveTools,
+      pendingPermission: perm?.id === id ? null : perm,
+    });
+    this.sendJson({ type: 'permission.reply', id, decision });
+  }
+}

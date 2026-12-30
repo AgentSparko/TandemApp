@@ -245,6 +245,52 @@ qse-topology {
 .ncard.is-off {
   opacity: 0.72;
 }
+.ncard.is-standby {
+  opacity: 0.88;
+  border-style: dashed;
+}
+.ncard.is-standby::after {
+  background: var(--rule-strong);
+}
+.ncard-hw {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ncard-vram {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ncard-wake {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.standby-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-strong);
+  background: var(--bg-inset);
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.standby-ink,
+.node-st.is-standby {
+  color: var(--ink-2);
+}
+.row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
 .ncard-h,
 .ncard-foot {
   display: flex;
@@ -364,6 +410,18 @@ qse-topology {
 }
 .m-page {
   background: var(--m-page);
+}
+.m-vram {
+  background: var(--teal);
+  border-radius: var(--radius-sm);
+}
+.umem.vram-bar {
+  margin-top: 6px;
+  height: 14px;
+}
+.umem.vram-bar.is-sm {
+  height: 8px;
+  margin-top: 2px;
 }
 .m-free {
   background: var(--m-free);
@@ -787,6 +845,9 @@ qse-topology {
 .topo .t-st.is-off {
   fill: var(--err);
 }
+.topo .t-st.is-standby {
+  fill: var(--ink-2);
+}
 .topo .t-lbl {
   fill: var(--ink-3);
   font: 10px var(--font-mono);
@@ -827,6 +888,13 @@ qse-topology {
 }
 .topo .node-g.is-off {
   opacity: 0.75;
+}
+.topo .node-g.is-standby .node-box {
+  stroke: var(--rule-strong);
+  stroke-dasharray: 2 2;
+}
+.topo .node-g.is-standby {
+  opacity: 0.86;
 }
 .topo .infra-box {
   fill: var(--bg-inset);
@@ -1010,6 +1078,99 @@ qse-topology {
 .hw-cell:focus-visible {
   border-color: var(--cobalt);
   transform: translateY(-1px);
+}
+.hw-cell.is-standby {
+  border-style: dashed;
+  opacity: 0.82;
+}
+.hw-gpu-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+.hw-gpu-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.hw-vram-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  flex-basis: 100%;
+  margin-bottom: 4px;
+}
+.hw-vram-line .umem {
+  flex-basis: 100%;
+}
+.hw-mem-split {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.hw-mem-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gpu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gpu-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+}
+.gpu-card-h {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 10px;
+}
+.gpu-badges {
+  gap: 6px;
+}
+.gpu-meta {
+  margin-top: -4px;
+}
+.gpu-vram {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gpu-msrc {
+  font-size: 10px;
+  padding: 0 5px;
+}
+.gpu-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rule);
+}
+.gpu-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gpu-stats b {
+  font-size: var(--fs-sm);
+}
+.hw-pill-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .hw-cell b {
   font-size: var(--fs-md);
@@ -1232,7 +1393,8 @@ qse-topology {
   .rule-row > span:first-child {
     grid-row: 1 / span 3;
   }
-  .insp-figs {
+  .insp-figs,
+  .gpu-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .hw-host-h {

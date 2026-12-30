@@ -1797,7 +1797,52 @@
                   "enum": [
                     "nvml",
                     "nvidia-smi",
-                    "dcgm"
+                    "dcgm",
+                    "drm-sysfs",
+                    "iokit",
+                    "hal"
+                  ]
+                },
+                "vendor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "vendor_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "device_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pci_bus_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "driver": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "memory_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "memory_pool": {
+                  "type": [
+                    "string",
+                    "null"
                   ]
                 }
               },
@@ -1828,6 +1873,10 @@
               "nvml",
               "nvidia-smi",
               "dcgm",
+              "drm-sysfs",
+              "iokit",
+              "hal",
+              "mixed",
               null
             ]
           },

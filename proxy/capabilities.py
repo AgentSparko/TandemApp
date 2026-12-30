@@ -3,8 +3,34 @@
 from __future__ import annotations
 
 import math
+import re
 
-FEATURES = ("vision", "speculation", "graphs")
+FEATURES = ("vision", "speculation", "graphs", "audio_in", "audio_out", "tts")
+
+
+def _norm_slug(value: str | None) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+
+
+def _match_docs(docs: list[dict], selection: dict) -> list[dict]:
+    valid = [d for d in docs if isinstance(d, dict) and d.get("version") == "1.0"]
+    sel_profile = selection.get("profile")
+    # 1. Exact profile match first
+    exact = [d for d in valid if isinstance(sel_profile, str) and d.get("profile") == sel_profile]
+    if exact:
+        return exact
+    # 2. Canonical case-insensitive / normalized slug match against profile or selection model
+    targets = {s for s in (_norm_slug(sel_profile), _norm_slug(selection.get("model"))) if s}
+    if not targets:
+        return []
+    matched = []
+    for d in valid:
+        cands = {s for s in (_norm_slug(d.get("profile")), _norm_slug(d.get("model"))) if s}
+        if cands & targets:
+            matched.append(d)
+    return matched
 
 
 def resolve(source, selection, required, now, generation=None):
@@ -15,8 +41,7 @@ def resolve(source, selection, required, now, generation=None):
         docs = [probe.capabilities() for probe in probes if hasattr(probe, "capabilities")]
     except (AttributeError, OSError, ValueError, RuntimeError):
         docs = []
-    matches = [d for d in docs if isinstance(d, dict) and d.get("version") == "1.0"
-               and d.get("profile") == selection["profile"]]
+    matches = _match_docs(docs, selection)
     if len(matches) != 1:
         return unknown, "deployment capabilities unknown"
     doc = matches[0]

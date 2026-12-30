@@ -534,7 +534,7 @@ def test_the_schema_step_and_its_rollback():
     s7.run("INSERT INTO conversations (id, title, created, updated, settings, ui) VALUES "
            "('c1', 't', 1, 1, '{}', '{}')")
     s7.db.close()
-    s8 = Store(path)
+    s8 = Store(path, migrations={k: v for k, v in MIGRATIONS.items() if k <= 8})
     assert s8.migrated == [8] and s8.schema_version == 8
     assert s8.one("SELECT kind, parent_id FROM conversations WHERE id = 'c1'")[:] == ("chat", None)
     s8.run("INSERT INTO tasks (id, conversation_id, n, title, brief, expect, task_conversation_id, "

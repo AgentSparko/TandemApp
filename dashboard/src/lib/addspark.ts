@@ -4,11 +4,99 @@
 // permissions the wizard asks for. Pure: views/fleet/wizard.ts draws it. The session itself lives on
 // the controller (proxy/addspark.py), so a reload or another device resumes at its `step`.
 
-import type { AddSession, AddStep, AddTarget, FleetNode, InstallView, LocalNetwork } from '../api/fleet';
+import type { AddEngineKind, AddEngineMode, AddRun, AddRunOption, AddRuntime, AddSession, AddStep, AddTarget, FleetNode, InstallView, LocalNetwork } from '../api/fleet';
 import { ADD_STEPS } from '../api/fleet';
 import { editPatch, parseTags, type EditDraft } from './sparks';
 
 export const STEP_LABEL: Record<AddStep, string> = { find: 'Find', connect: 'Connect', check: 'Check', install: 'Install', link: 'Link', name: 'Name', done: 'Done' };
+
+export const RUNTIME_OPTIONS: { id: AddRuntime; label: string; hint: string }[] = [
+  { id: 'auto', label: 'Auto-detect', hint: 'Probe GPU vendor and drivers automatically' },
+  { id: 'cuda', label: 'CUDA', hint: 'NVIDIA GPUs & DGX Spark' },
+  { id: 'vulkan', label: 'Vulkan', hint: 'Intel Arc, AMD & cross-vendor Vulkan' },
+  { id: 'rocm', label: 'ROCm', hint: 'AMD Radeon / Instinct' },
+  { id: 'metal', label: 'Metal', hint: 'Apple Silicon' },
+  { id: 'cpu', label: 'CPU', hint: 'CPU-only inference host' },
+];
+
+export const ENGINE_MODE_OPTIONS: { id: Exclude<AddEngineMode, 'external_port'>; label: string; hint: string }[] = [
+  { id: 'managed_script', label: 'Install managed runtime', hint: 'Install TandemNode + managed TandemEngine runtime (default for CUDA / DGX Spark)' },
+  { id: 'attach_engine', label: 'Attach existing local engine', hint: 'Register a local engine already running on this host (ideal for Intel Arc / AMD / custom builds)' },
+  { id: 'skip', label: 'Agent only (no engine)', hint: 'Install TandemNode telemetry and node controls without configuring an engine' },
+];
+
+export const ENGINE_KIND_OPTIONS: { id: AddEngineKind; label: string }[] = [
+  { id: 'tandemllm', label: 'TandemEngine / TandemLLM' },
+  { id: 'vllm', label: 'vLLM' },
+  { id: 'sglang', label: 'SGLang' },
+  { id: 'generic', label: 'Generic OpenAI-compatible' },
+];
+
+export interface InstallTargetDraft {
+  runtime: AddRuntime;
+  engine_mode: Exclude<AddEngineMode, 'external_port'>;
+  engine_port: string;
+  engine_id: string;
+  engine_kind: AddEngineKind;
+}
+
+export function defaultEngineModeFor(runtime?: AddRuntime | null): Exclude<AddEngineMode, 'external_port'> {
+  if (runtime === 'vulkan' || runtime === 'rocm' || runtime === 'metal' || runtime === 'cpu') return 'attach_engine';
+  return 'managed_script';
+}
+
+export function defaultInstallDraft(t: Pick<AddTarget, 'runtime' | 'engine_mode' | 'install'>): InstallTargetDraft {
+  const runtime: AddRuntime = t.install?.options?.runtime ?? t.runtime ?? 'auto';
+  const rawMode = t.install?.options?.engine_mode ?? t.engine_mode ?? (t.install?.options?.engine === false ? 'skip' : defaultEngineModeFor(runtime));
+  const engine_mode: Exclude<AddEngineMode, 'external_port'> = rawMode === 'external_port' ? 'attach_engine' : rawMode;
+  return {
+    runtime,
+    engine_mode,
+    engine_port: String(t.install?.options?.engine_port ?? 8124),
+    engine_id: t.install?.options?.engine_id ?? 'omni',
+    engine_kind: t.install?.options?.engine_kind ?? 'tandemllm',
+  };
+}
+
+/** Build the POST /v1/fleet/add/{id}/check payload with optional runtime selection. */
+export function buildCheckBody(opts: {
+  targets?: string[];
+  secrets?: Record<string, { password?: string; key?: string }>;
+  runtime?: AddRuntime;
+}): AddRun {
+  const body: AddRun = {};
+  if (opts.targets?.length) body.targets = opts.targets;
+  if (opts.secrets && Object.keys(opts.secrets).length) body.secrets = opts.secrets;
+  if (opts.runtime) body.runtime = opts.runtime;
+  return body;
+}
+
+/** Serialize per-target install options for POST /v1/fleet/add/{id}/install. */
+export function buildInstallOption(
+  draft: InstallTargetDraft,
+  extra: { upgrade?: boolean } = {},
+): { option: AddRunOption | null; error?: string } {
+  const opt: AddRunOption = {
+    runtime: draft.runtime,
+    engine_mode: draft.engine_mode,
+    engine: draft.engine_mode === 'managed_script',
+  };
+  if (extra.upgrade) opt.upgrade = true;
+  if (draft.engine_mode === 'attach_engine') {
+    const port = Number(draft.engine_port.trim());
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { option: null, error: 'Engine port must be a whole number between 1 and 65535.' };
+    }
+    const id = draft.engine_id.trim();
+    if (!id || id.length > 64 || id.includes('/')) {
+      return { option: null, error: 'Engine ID must be 1 to 64 characters without "/".' };
+    }
+    opt.engine_port = port;
+    opt.engine_id = id;
+    opt.engine_kind = draft.engine_kind;
+  }
+  return { option: opt };
+}
 
 /** The new nodes the session paired so far. */
 export function newNodes(s: Pick<AddSession, 'targets'>): AddTarget[] {

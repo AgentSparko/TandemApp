@@ -7,22 +7,23 @@
 
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { api } from '../../api/client';
-import { fleet, isSpark, memberHref, membersWord, METRICS, NO_FIGURES, type FleetDeployment, type FleetEvent, type FleetLink, type FleetTopology, type MetricKey, type MetricSeries, type NodeMemory } from '../../api/fleet';
+import { api, describeError } from '../../api/client';
+import { fleet, isSpark, memberHref, membersWord, METRICS, NO_FIGURES, wakeNode, type FleetDeployment, type FleetEvent, type FleetLink, type FleetNode, type FleetTopology, type MetricKey, type MetricSeries, type NodeMemory } from '../../api/fleet';
 import type { Summary } from '../../api/types';
 import type { ChartEvent } from '../../charts/fleet-chart';
 import '../../charts/fleet-chart';
 import type { NodeSeries } from '../../charts/modes';
 import { openSelection, refreshContext, type ContextContent } from '../../lib/context';
-import { activeAlerts } from '../../lib/fleet-state';
+import { activeAlerts, refreshFleet } from '../../lib/fleet-state';
 import { aggregateNow, energyKWh, lastValue, liveValues, midnight, shareParts } from '../../lib/monitor';
 import type { View } from '../../lib/router';
 import { scopeSource } from '../../lib/scope';
+import { isOfflineNode, isStandbyNode, resolveNodeMemory, summarizeFleetMemoryTile, summarizeNodeHardware } from '../../lib/sparks';
 import type { Loadable } from '../../ui/base';
-import { nodeChip } from '../../ui/node-chip';
+import { nodeChip, STATUS_GLYPH } from '../../ui/node-chip';
 import '../../ui/model-list';
 import { MonitorPage } from './base';
-import { alertCard, clock, eventRow, fmt, inspector, memBar, members, serves, signInCard, span, sparkline, tile, typeBadge } from './bits';
+import { alertCard, clock, eventRow, fmt, inspector, memBar, members, serves, signInCard, span, sparkline, tile, typeBadge, vramBar } from './bits';
 import { acknowledge, chartEvents, checkSession, fromFleet, needsSignIn, onSession } from './data';
 import './topology';
 import type { TopoNow, TopoPick } from './topology';
@@ -49,6 +50,7 @@ export class QseOverview extends MonitorPage {
   @state() private ackError = '';
   @state() private showAllDeps = false;
   @state() private depFilter = '';
+  @state() private wakeState: Record<string, { state: 'sending' | 'ok' | 'err'; msg?: string }> = {};
   private offSession: (() => void) | null = null;
   private lastDepProbeAt = 0;
   private lastDepScopeKey = '';
@@ -256,9 +258,10 @@ export class QseOverview extends MonitorPage {
   private health(): TemplateResult {
     const f = this.fleetState!;
     const nodes = this.inScope;
-    const up = f.nodes.filter((n) => n.status !== 'off').length;
-    const off = f.nodes.filter((n) => n.status === 'off');
-    const hot = f.nodes.filter((n) => n.status === 'alert');
+    const up = f.nodes.filter((n) => !isOfflineNode(n)).length;
+    const standby = f.nodes.filter((n) => isStandbyNode(n));
+    const off = f.nodes.filter((n) => n.status === 'off' && !n.expected_offline);
+    const hot = f.nodes.filter((n) => n.status === 'alert' && !n.expected_offline);
     const serving = f.deployments.filter((d) => d.status === 'serving').length;
     const weak = f.deployments.filter((d) => d.status === 'degraded' || d.status === 'down');
     const alerts = activeAlerts(f);
@@ -269,6 +272,7 @@ export class QseOverview extends MonitorPage {
     const scopeName = sc.kind === 'node' ? (f.nodes.find((n) => n.id === sc.id)?.alias ?? sc.id) : sc.kind === 'deployment' ? (f.deployments.find((d) => d.id === sc.id)?.name ?? sc.id) : `All ${membersWord(f.nodes, 2)}`;
     return html`<div class="panel health-strip fleet-health" data-fleet-health>
       <span class="ok-ink"><span aria-hidden="true">●</span> ${up} ${membersWord(f.nodes, up)} up</span>
+      ${standby.map((n) => html`<span class="standby-pill small" data-standby=${n.id}><span aria-hidden="true">${STATUS_GLYPH.standby}</span> ${n.alias} standby</span>`)}
       ${off.map((n) => html`<span class="err-ink"><span aria-hidden="true">○</span> ${n.alias} ${n.status_text}</span>`)}
       ${hot.map((n) => html`<span class="warn-ink small"><span aria-hidden="true">⚠</span> ${n.alias}: ${n.status_text}</span>`)}
       <span class="faint" aria-hidden="true">·</span>
@@ -293,10 +297,26 @@ export class QseOverview extends MonitorPage {
     const total = (k: MetricKey) => aggregateNow(parts(k), METRICS[k].agg);
     const tps = this.depScoped?.tps ?? total('tps');
     const req = this.depScoped?.req ?? total('req');
-    const mem = parts('mem');
-    const cap = this.memory.filter((m) => nodes.some((n) => n.id === m.node)).reduce((a, m) => a + m.usable, 0) || null;
-    const used = total('mem');
+    const memTile = summarizeFleetMemoryTile(nodes, this.memory, this.nowOf('mem'));
+    const mem = shareParts(nodes, memTile.byNode);
+    const cap = memTile.cap;
+    const used = memTile.used;
     const tight = [...mem].filter((p) => p.v != null).sort((a, b) => (b.v ?? 0) - (a.v ?? 0))[0];
+    const memSub = (() => {
+      const bits: string[] = [];
+      if (cap != null && used != null) {
+        bits.push(`free ${fmt(Math.max(0, cap - used), 1)} GiB`);
+        if (nodes.length > 1 && tight) bits.push(`tightest ${tight.alias}`);
+      }
+      if (memTile.mode === 'vram') {
+        if (memTile.ramUsed != null || memTile.ramCap != null) {
+          bits.push(`Host RAM ${memTile.ramUsed != null ? fmt(memTile.ramUsed, 1) : '—'}${memTile.ramCap != null ? ` / ${fmt(memTile.ramCap, 1)}` : ''} GiB`);
+        }
+      } else if (memTile.vramTotal != null) {
+        bits.push(`VRAM ${memTile.vramUsed != null ? fmt(memTile.vramUsed, 1) : '—'} / ${fmt(memTile.vramTotal, 1)} GiB`);
+      }
+      return bits.length ? bits.join(' · ') : memTile.hasDiscrete ? 'discrete VRAM' : 'unified memory';
+    })();
     const pw = total('power');
     const kwhParts = shareParts(nodes, this.energy?.kwh ?? {});
     const kwh = aggregateNow(kwhParts, 'sum');
@@ -306,7 +326,7 @@ export class QseOverview extends MonitorPage {
     return html`<div class="mtiles" data-tiles>
       ${tile({ id: 'tps', label: 'Decode', agg: 'sum', value: fmt(tps), unit: 'tok/s', parts: this.depScoped ? [] : parts('tps'), sub: decoding ? `${fmt(decoding)} decoding · ${fmt((tps ?? 0) / decoding)} tok/s each` : 'nothing decoding now' })}
       ${tile({ id: 'req', label: 'Active requests', agg: 'sum', value: fmt(req), parts: this.depScoped ? [] : reqParts, sub: 'in flight on the engines now' })}
-      ${tile({ id: 'mem', label: 'Memory used', agg: 'sum', value: fmt(used, 1), unit: cap ? `/ ${fmt(cap, 1)} GiB` : 'GiB', parts: mem, cap, fmt: (v) => fmt(v, 1), sub: cap && used != null ? `free ${fmt(cap - used, 1)} GiB${nodes.length > 1 && tight ? ` · tightest ${tight.alias}` : ''}` : 'unified memory' })}
+      ${tile({ id: 'mem', label: memTile.label, agg: 'sum', value: fmt(used, 1), unit: cap ? `/ ${fmt(cap, 1)} GiB` : 'GiB', parts: mem, cap, fmt: (v) => fmt(v, 1), sub: memSub })}
       ${tile({ id: 'power', label: 'Power', agg: 'sum', value: fmt(pw), unit: 'W', parts: parts('power'), sub: pw != null ? `≈ ${fmt((pw * 24) / 1000, 1)} kWh a day at this draw` : 'no power reading' })}
       ${tile({
         id: 'kwh',
@@ -366,6 +386,21 @@ export class QseOverview extends MonitorPage {
     </section>`;
   }
 
+  private async onWake(e: Event, n: FleetNode): Promise<void> {
+    e.stopPropagation();
+    if (this.wakeState[n.id]?.state === 'sending') return;
+    this.wakeState = { ...this.wakeState, [n.id]: { state: 'sending' } };
+    try {
+      const r = await wakeNode(n.id);
+      this.wakeState = { ...this.wakeState, [n.id]: { state: 'ok', msg: `Wake sent (${r.mac})` } };
+      refreshFleet();
+    } catch (err) {
+      const d = describeError(err);
+      if (d.status === 401) await checkSession(true);
+      this.wakeState = { ...this.wakeState, [n.id]: { state: 'err', msg: d.status === 401 ? 'Sign in first.' : d.message } };
+    }
+  }
+
   private cards(): TemplateResult {
     const f = this.fleetState!;
     const nodes = this.inScope;
@@ -374,20 +409,49 @@ export class QseOverview extends MonitorPage {
       <div class="ncards ${nodes.length === 1 ? 'is-one' : ''}">
         ${nodes.map((n) => {
           const v = (k: MetricKey) => this.nowOf(k)[n.id] ?? null;
-          const alert = n.status === 'alert';
+          const standby = isStandbyNode(n);
+          const alert = !standby && n.status === 'alert';
+          const off = !standby && n.status === 'off';
           const be = !isSpark(n);
+          const mem = this.memory.find((m) => m.node === n.id);
+          const hw = !be ? summarizeNodeHardware(n, mem) : null;
+          const md = !be ? resolveNodeMemory(mem, v('mem'), n) : null;
+          const ws = this.wakeState[n.id];
+          const canWake = !be && !!n.wol_mac && (standby || off);
           const href = memberHref(n);
           const onCardClick = (e: Event) => {
             if ((e.target as HTMLElement).closest('a,button,input,qse-model-list')) return;
             location.hash = href;
           };
-          return html`<article class="ncard ${alert ? 'is-alert' : ''} ${n.status === 'off' ? 'is-off' : ''}" style=${`--nc:var(--n${((n.colour - 1) % 4) + 1})`} data-node=${n.id} @click=${onCardClick}>
-            <div class="ncard-h">${nodeChip(n, { lg: true, href })}<span class="small ${alert ? 'warn-ink' : n.status === 'off' ? 'err-ink' : 'muted'}">${n.status === 'up' ? 'up' : n.status_text}</span></div>
+          return html`<article class="ncard ${alert ? 'is-alert' : ''} ${off ? 'is-off' : ''} ${standby ? 'is-standby' : ''}" style=${`--nc:var(--n${((n.colour - 1) % 4) + 1})`} data-node=${n.id} @click=${onCardClick}>
+            <div class="ncard-h">
+              ${nodeChip(n, { lg: true, href })}
+              ${standby
+                ? html`<span class="standby-pill" data-status="standby"><span aria-hidden="true">${STATUS_GLYPH.standby}</span> Standby</span>`
+                : html`<span class="small ${alert ? 'warn-ink' : off ? 'err-ink' : 'muted'}">${n.status === 'up' ? 'up' : n.status_text}</span>`}
+            </div>
+            ${hw ? html`<div class="ncard-hw"><span class="hw-pill num" data-hw-pill>${hw.pillText}</span></div>` : nothing}
             <div class="ncard-serves small">${serves(n, f.deployments, this.depRate)}</div>
-            ${be ? html`<p class="xs muted" data-no-figures>${NO_FIGURES}</p>` : memBar(this.memory.find((m) => m.node === n.id), true)}
+            ${be
+              ? html`<p class="xs muted" data-no-figures>${NO_FIGURES}</p>`
+              : md?.discrete && md.vramTotal != null && !standby
+                ? html`<div class="ncard-vram">
+                    <div class="row-between xs muted"><span>VRAM</span><span class="num">${md.vramUsed != null ? fmt(md.vramUsed, 1) : '—'} / ${fmt(md.vramTotal, 1)} GiB</span></div>
+                    ${vramBar(md.vramUsed, md.vramTotal, true)}
+                    ${md.ramUsed != null || md.ramTotal != null
+                      ? html`<div class="row-between xs faint"><span>Host RAM</span><span class="num">${md.ramUsed != null ? fmt(md.ramUsed, 1) : '—'}${md.ramTotal != null ? ` / ${fmt(md.ramTotal, 1)}` : ''} GiB</span></div>`
+                      : nothing}
+                  </div>`
+                : memBar(mem, true)}
             <div class="ncard-nums"><span>tok/s<b class="num" data-num="tps">${fmt(v('tps'))}</b></span><span>GPU °C<b class="num ${(v('temp') ?? 0) >= 85 ? 'warn-ink' : ''}" data-num="temp">${fmt(v('temp'))}</b></span><span>W<b class="num" data-num="power">${fmt(v('power'))}</b></span></div>
             ${sparkline(this.spark[n.id] ?? [], n.colour, 30, `${n.alias} decode, last 3 minutes`)}
-            <div class="ncard-foot xs muted"><span>${be ? `${n.hw} · ${n.address}` : n.owned ? `owned · ${n.address}` : `rented${n.lease_end ? ` · lease ${span(n.lease_end - Date.now() / 1000)}` : ''}`}</span><span class="num">${be ? '' : `v${n.version || '—'}`}</span></div>
+            ${canWake
+              ? html`<div class="ncard-wake">
+                  <button type="button" class="btn btn-sm" data-act="wake" ?disabled=${ws?.state === 'sending'} @click=${(e: Event) => void this.onWake(e, n)}>${ws?.state === 'sending' ? 'Waking…' : 'Wake'}</button>
+                  ${ws?.msg ? html`<span class="xs ${ws.state === 'err' ? 'err-ink' : 'ok-ink'}" data-wake-msg>${ws.msg}</span>` : html`<span class="xs faint num">WoL ${n.wol_mac}</span>`}
+                </div>`
+              : nothing}
+            <div class="ncard-foot xs muted"><span>${be ? `${n.hw} · ${n.address}` : n.owned ? `${n.availability_policy === 'on_demand' ? 'on demand' : 'owned'} · ${n.address}` : `rented${n.lease_end ? ` · lease ${span(n.lease_end - Date.now() / 1000)}` : ''}`}</span><span class="num">${be ? '' : `v${n.version || '—'}`}</span></div>
             ${alert ? html`<div class="alert-line small"><span aria-hidden="true">⚠</span><span>${n.status_text}</span></div>` : nothing}
           </article>`;
         })}

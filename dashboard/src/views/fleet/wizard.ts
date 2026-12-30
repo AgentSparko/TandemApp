@@ -12,8 +12,8 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { describeError } from '../../api/client';
-import { ADD_STEPS, fleet, mergeDiscovery, type AddSession, type AddStep, type AddTarget, type Discovery, type DiscoveryRow, type FleetTopology, type SshTarget } from '../../api/fleet';
-import { gate, installPercent, installWords, loginWords, nameDraft, nameErrors, namesBody, nextStep, permissionRows, prevStep, rentedLine, rentedTerms, resumeStep, skipped, skippedBetween, STEP_LABEL, type NameDraft, type RentedForm } from '../../lib/addspark';
+import { ADD_STEPS, fleet, mergeDiscovery, type AddEngineKind, type AddRunOption, type AddRuntime, type AddSession, type AddStep, type AddTarget, type Discovery, type DiscoveryRow, type FleetTopology, type SshTarget } from '../../api/fleet';
+import { buildCheckBody, buildInstallOption, defaultInstallDraft, ENGINE_KIND_OPTIONS, ENGINE_MODE_OPTIONS, gate, installPercent, installWords, loginWords, nameDraft, nameErrors, namesBody, nextStep, permissionRows, prevStep, rentedLine, rentedTerms, resumeStep, RUNTIME_OPTIONS, skipped, skippedBetween, STEP_LABEL, type InstallTargetDraft, type NameDraft, type RentedForm } from '../../lib/addspark';
 import { permission, setSystemOn, systemOn } from '../../lib/alert-notify';
 import { refreshContext, registerContext, type ContextContent } from '../../lib/context';
 import { onFleet, refreshFleet, type FleetState } from '../../lib/fleet-state';
@@ -74,6 +74,8 @@ export class QseAddSpark extends LightElement {
   @state() private drafts: Record<string, ConnectDraft> = {};
   @state() private secrets: Record<string, string> = {};
   @state() private names: Record<string, NameDraft> = {};
+  @state() private checkRuntime: AddRuntime = 'auto';
+  @state() private installDrafts: Record<string, InstallTargetDraft> = {};
   @state() private showLog: Record<string, boolean> = {};
   @state() private lanAsk = false;
   @state() private notify = permission();
@@ -133,10 +135,23 @@ export class QseAddSpark extends LightElement {
   }
 
   private set(s: AddSession): void {
-    if (this.session?.id !== s.id) this.secrets = {};
+    if (this.session?.id !== s.id) {
+      this.secrets = {};
+      this.installDrafts = {};
+      this.checkRuntime = s.targets.find((t) => t.runtime)?.runtime ?? 'auto';
+    }
     this.session = s;
     this.seedNames();
     refreshContext();
+  }
+
+  private installDraft(t: AddTarget): InstallTargetDraft {
+    return this.installDrafts[t.id] ?? defaultInstallDraft(t);
+  }
+
+  private setInstallDraft(t: AddTarget, p: Partial<InstallTargetDraft>): void {
+    this.installDrafts = { ...this.installDrafts, [t.id]: { ...this.installDraft(t), ...p } };
+    this.err = { ...this.err, install: '' };
   }
 
   /** a write to the session: busy while it runs, its error said beside `key` */
@@ -499,7 +514,8 @@ export class QseAddSpark extends LightElement {
     const ids = tids == null ? undefined : Array.isArray(tids) ? tids : [tids];
     const targets = ids ? s.targets.filter((x) => ids.includes(x.id)) : [];
     const secrets = targets.length ? this.targetSecrets(targets) : undefined;
-    await this.run('check', () => fleet.checkAdd(s.id, { ...(ids ? { targets: ids } : {}), ...(secrets ? { secrets } : {}) }));
+    const body = buildCheckBody({ targets: ids, secrets, runtime: this.checkRuntime });
+    await this.run('check', () => fleet.checkAdd(s.id, body));
     if (secrets) {
       const next = { ...this.secrets };
       for (const id of Object.keys(secrets)) next[id] = '';
@@ -507,7 +523,7 @@ export class QseAddSpark extends LightElement {
     }
   }
 
-  private async install(options?: Record<string, { upgrade?: boolean; engine?: boolean }>, moveToInstall = false): Promise<void> {
+  private async install(options?: Record<string, AddRunOption>, moveToInstall = false): Promise<void> {
     const s = this.session!;
     const need = s.targets.filter((t) => this.needsSecret(t) && (!t.install || t.install.state === 'failed'));
     const secrets = this.targetSecrets(need);
@@ -524,6 +540,20 @@ export class QseAddSpark extends LightElement {
     }
   }
 
+  private runtimePicker(): TemplateResult {
+    const picked = RUNTIME_OPTIONS.find((r) => r.id === this.checkRuntime) ?? RUNTIME_OPTIONS[0];
+    return html`<div class="wz-runtime" data-runtime-picker>
+      <div class="wz-row wz-between">
+        <span class="small"><b>GPU runtime</b> <span class="muted">· ${picked.hint}</span></span>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Target runtime">
+        ${RUNTIME_OPTIONS.map(
+          (r) => html`<button type="button" role="radio" class="seg-btn ${this.checkRuntime === r.id ? 'is-on' : ''}" aria-checked=${this.checkRuntime === r.id} data-runtime=${r.id} @click=${() => (this.checkRuntime = r.id)}>${r.label}</button>`,
+        )}
+      </div>
+    </div>`;
+  }
+
   private checkStep(): TemplateResult {
     const s = this.session!;
     const unchecked = s.targets.filter((t) => !t.preflight);
@@ -533,9 +563,14 @@ export class QseAddSpark extends LightElement {
     const upMissing = upNeedSecrets.some((t) => !this.secrets[t.id]);
     const upOpts = Object.fromEntries(upgradeable.map((t) => [t.id, { upgrade: true }]));
     const checkTargets = unchecked.length < s.targets.length ? unchecked.map((t) => t.id) : undefined;
-    return html`${unchecked.length
-        ? html`<section class="panel wz-intro"><p class="small">${unchecked.length === s.targets.length ? 'Check reads each device: OS, kernel, driver, CUDA, disk, memory, TandemNode’s version, ConnectX-7 and its links, sudo and the clock. A paired Spark is read through its TandemNode agent, a bare box over the same SSH login.' : `Still to check: ${unchecked.map((t) => t.label).join(', ')}.`}</p><div class="wz-row"><button type="button" class="btn btn-primary" data-act="check" ?disabled=${this.busy === 'check'} @click=${() => void this.check(checkTargets)}>${this.busy === 'check' ? 'Checking…' : unchecked.length === s.targets.length ? 'Check' : 'Check remaining'}</button></div>${this.err.check ? html`<p class="small err-ink">${this.err.check}</p>` : nothing}</section>`
-        : nothing}
+    return html`<section class="panel wz-intro">
+        <p class="small">${unchecked.length === s.targets.length ? 'Check reads each device: OS, kernel, GPU driver & runtime (CUDA, Vulkan, ROCm, Metal, CPU), disk, memory, TandemNode’s version, fabric links, sudo and the clock. A paired node is read through its agent, a bare box over SSH.' : unchecked.length ? `Still to check: ${unchecked.map((t) => t.label).join(', ')}.` : 'Pick a different runtime and re-check if you want to override auto-detection.'}</p>
+        ${this.runtimePicker()}
+        <div class="wz-row">
+          <button type="button" class="btn btn-primary" data-act="check" ?disabled=${this.busy === 'check'} @click=${() => void this.check(checkTargets)}>${this.busy === 'check' ? 'Checking…' : unchecked.length === s.targets.length ? 'Check' : unchecked.length ? 'Check remaining' : 'Re-check all'}</button>
+        </div>
+        ${this.err.check ? html`<p class="small err-ink">${this.err.check}</p>` : nothing}
+      </section>
       ${s.targets.filter((t) => t.preflight).map((t) => this.checkCard(t))}
       ${upgradeable.length && !otherBlocked
         ? html`<section class="panel" data-panel="check-upgrade">
@@ -553,8 +588,9 @@ export class QseAddSpark extends LightElement {
     const p = t.preflight!;
     const v = p.verdict;
     const need = p.error?.type === 'secret_needed';
+    const rtLabel = t.runtime ? RUNTIME_OPTIONS.find((r) => r.id === t.runtime)?.label ?? t.runtime : null;
     return html`<section class="panel" data-target=${t.id} data-check=${v ? (v.fails ? 'red' : 'ready') : 'error'}>
-      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">${t.label}</h2><p class="panel-sub">${v ? html`${v.fails ? html`<span class="err-ink">${v.fails} to fix</span>` : html`<span class="ok-ink">ready</span>`}${v.warns ? html` · <span class="warn-ink">${v.warns} warning${v.warns > 1 ? 's' : ''}</span>` : nothing} · ${p.rows.length} checks · ${p.via === 'agent' ? 'through its agent' : 'over SSH'} · ${clock(p.at)}` : nothing}</p></div>
+      <header class="panel-head"><div class="panel-titles"><div class="wz-row"><h2 class="panel-title">${t.label}</h2>${rtLabel ? html`<span class="wz-pill" data-target-runtime=${t.runtime}>${rtLabel}</span>` : nothing}</div><p class="panel-sub">${v ? html`${v.fails ? html`<span class="err-ink">${v.fails} to fix</span>` : html`<span class="ok-ink">ready</span>`}${v.warns ? html` · <span class="warn-ink">${v.warns} warning${v.warns > 1 ? 's' : ''}</span>` : nothing} · ${p.rows.length} checks · ${p.via === 'agent' ? 'through its agent' : 'over SSH'} · ${clock(p.at)}` : nothing}</p></div>
         <button type="button" class="btn btn-ghost btn-sm" data-act="recheck" ?disabled=${this.busy === 'check'} @click=${() => void this.check(t.id)}>${icon('refresh')} Check again</button></header>
       ${need
         ? html`<form class="wz-row wz-form" @submit=${(e: Event) => (e.preventDefault(), void this.check(t.id))}><p class="small warn-ink wz-wide">${p.error!.message}</p>${this.secretField(t)}<button class="btn" type="submit">Check</button></form>`
@@ -575,6 +611,50 @@ export class QseAddSpark extends LightElement {
   }
 
   // ---- Install ---------------------------------------------------------------------------------
+  private installModeCard(t: AddTarget): TemplateResult {
+    const d = this.installDraft(t);
+    const rtLabel = RUNTIME_OPTIONS.find((r) => r.id === d.runtime)?.label ?? d.runtime;
+    return html`<div class="wz-eng-mode" data-engine-setup=${t.id}>
+      <div class="wz-row wz-between">
+        <span class="small"><b>Engine setup</b> for ${t.label}</span>
+        <span class="wz-pill">${rtLabel}</span>
+      </div>
+      <div class="wz-mode-list" role="radiogroup" aria-label=${`Engine setup for ${t.label}`}>
+        ${ENGINE_MODE_OPTIONS.map(
+          (m) => html`<label class="wz-mode-opt ${d.engine_mode === m.id ? 'is-on' : ''}" data-engine-mode=${m.id}>
+            <input type="radio" name=${`eng-mode-${t.id}`} value=${m.id} .checked=${d.engine_mode === m.id} @change=${() => this.setInstallDraft(t, { engine_mode: m.id })} />
+            <div>
+              <b class="small">${m.label}</b>
+              <div class="xs muted">${m.hint}</div>
+            </div>
+          </label>`,
+        )}
+      </div>
+      ${d.engine_mode === 'attach_engine'
+        ? html`<div class="wz-grid wz-attach-fields" data-attach-fields=${t.id}>
+            <label class="field field-block"><span>Engine port</span><input class="num" type="number" min="1" max="65535" data-in="engine-port" placeholder="8124" .value=${d.engine_port} @input=${(e: Event) => this.setInstallDraft(t, { engine_port: (e.target as HTMLInputElement).value })} /></label>
+            <label class="field field-block"><span>Engine ID</span><input class="num" maxlength="64" data-in="engine-id" placeholder="omni" .value=${d.engine_id} @input=${(e: Event) => this.setInstallDraft(t, { engine_id: (e.target as HTMLInputElement).value })} /></label>
+            <label class="field field-block wz-wide"><span>Engine kind</span><select data-in="engine-kind" @change=${(e: Event) => this.setInstallDraft(t, { engine_kind: (e.target as HTMLSelectElement).value as AddEngineKind })}>${ENGINE_KIND_OPTIONS.map((k) => html`<option value=${k.id} ?selected=${d.engine_kind === k.id}>${k.label}</option>`)}</select></label>
+          </div>`
+        : nothing}
+    </div>`;
+  }
+
+  private startInstall(retryable: AddTarget[], mismatchIds: Set<string>, forceSkipEngine = false): void {
+    const out: Record<string, AddRunOption> = {};
+    for (const t of retryable) {
+      const base = this.installDraft(t);
+      const draft: InstallTargetDraft = forceSkipEngine ? { ...base, engine_mode: 'skip' } : base;
+      const built = buildInstallOption(draft, { upgrade: mismatchIds.has(t.id) });
+      if (built.error || !built.option) {
+        this.err = { ...this.err, install: `${t.label}: ${built.error}` };
+        return;
+      }
+      out[t.id] = built.option;
+    }
+    void this.install(Object.keys(out).length ? out : undefined);
+  }
+
   private installStep(): TemplateResult {
     const s = this.session!;
     const retryable = s.targets.filter((t) => t.state === 'bare' && (!t.install || t.install.state === 'failed'));
@@ -583,35 +663,25 @@ export class QseAddSpark extends LightElement {
     const missingSecret = needSecrets.some((t) => !this.secrets[t.id]);
     const mismatchIds = new Set(retryable.filter((t) => t.install?.error?.type === 'version_mismatch' || t.preflight?.verdict?.install === 'refused').map((t) => t.id));
     const noInstallerIds = new Set(retryable.filter((t) => t.install?.error?.type === 'no_installer').map((t) => t.id));
-    const noEngineIds = new Set(retryable.filter((t) => noInstallerIds.has(t.id) || t.install?.options?.engine === false).map((t) => t.id));
-    const buildOpts = (includeNoEngine: boolean) => {
-      const out: Record<string, { upgrade?: boolean; engine?: boolean }> = {};
-      for (const t of retryable) {
-        const o: { upgrade?: boolean; engine?: boolean } = {};
-        if (mismatchIds.has(t.id)) o.upgrade = true;
-        if (includeNoEngine ? noEngineIds.has(t.id) : t.install?.options?.engine === false) o.engine = false;
-        if (Object.keys(o).length) out[t.id] = o;
-      }
-      return Object.keys(out).length ? out : undefined;
-    };
     const primaryLabel = mismatchIds.size ? `Update TandemNode to ${s.fleet_version} & install` : s.targets.some((t) => t.install?.state === 'failed') ? 'Install again' : 'Install';
     return html`<section class="panel" data-panel="install">
-      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Installing at the fleet’s version</h2><p class="panel-sub">Every member runs TandemNode ${s.fleet_version} alongside the engine’s runtime, never the weights (Serve a model brings those). A Spark with it already is skipped.</p></div>
+      <header class="panel-head"><div class="panel-titles"><h2 class="panel-title">Installing at the fleet’s version</h2><p class="panel-sub">Installs TandemNode ${s.fleet_version} and either sets up a managed runtime, attaches an existing local engine, or runs agent-only. Model weights are added later in Serve a model.</p></div>
         ${idle
           ? html`<div class="wz-row">
               ${noInstallerIds.size
-                ? html`<button type="button" class="btn" data-act="install-no-engine" ?disabled=${this.busy === 'install' || missingSecret} @click=${() => void this.install(buildOpts(true))}>Install TandemNode without engine</button>`
+                ? html`<button type="button" class="btn" data-act="install-no-engine" ?disabled=${this.busy === 'install' || missingSecret} @click=${() => this.startInstall(retryable, mismatchIds, true)}>Install agent only (no engine)</button>`
                 : nothing}
-              <button type="button" class="btn btn-primary" data-act=${mismatchIds.size ? 'upgrade-install' : 'install'} ?disabled=${this.busy === 'install' || missingSecret} @click=${() => void this.install(buildOpts(false))}>${this.busy === 'install' ? 'Starting…' : primaryLabel}</button>
+              <button type="button" class="btn btn-primary" data-act=${mismatchIds.size ? 'upgrade-install' : 'install'} ?disabled=${this.busy === 'install' || missingSecret} @click=${() => this.startInstall(retryable, mismatchIds, false)}>${this.busy === 'install' ? 'Starting…' : primaryLabel}</button>
             </div>`
           : nothing}</header>
+      ${idle ? html`<div class="wz-modes-wrap">${retryable.map((t) => this.installModeCard(t))}</div>` : nothing}
       ${needSecrets.length
         ? html`<div class="wz-row wz-form" data-install-secrets>
             <p class="small warn-ink wz-wide">SSH credentials are forgotten once an install starts and never stored. Enter them again to retry.</p>
             ${needSecrets.map((t) => this.secretField(t))}
           </div>`
         : nothing}
-      ${this.err.install ? html`<p class="small err-ink">${this.err.install}</p>` : nothing}
+      ${this.err.install ? html`<p class="small err-ink" data-err="install">${this.err.install}</p>` : nothing}
       <div class="wz-inst">${s.targets.map((t) => this.installRow(t))}</div>
     </section>`;
   }
@@ -780,8 +850,8 @@ export class QseAddSpark extends LightElement {
   }
 
   render() {
-    const head = html`<header class="page-head wz-head" data-page="add-spark"><div><div class="eyebrow">Settings</div><h1>Add Spark</h1><p class="page-sub">Progress is kept on the controller. Leave at any step and resume here or from another device.</p></div>${
-      this.session && this.session.state === 'active' && this.session.targets.length ? html`<button type="button" class="btn btn-ghost btn-sm" data-act="restart" @click=${async () => ((this.names = {}), (this.drafts = {}), (this.secrets = {}), this.set(await fleet.startAdd(true)), await this.find())}>Start over</button>` : nothing
+    const head = html`<header class="page-head wz-head" data-page="add-spark"><div><div class="eyebrow">Settings</div><h1>Add Spark</h1><p class="page-sub">Add a DGX Spark, Linux GPU workstation (CUDA, Vulkan, ROCm), or Apple Silicon node. Progress is kept on the controller.</p></div>${
+      this.session && this.session.state === 'active' && this.session.targets.length ? html`<button type="button" class="btn btn-ghost btn-sm" data-act="restart" @click=${async () => ((this.names = {}), (this.drafts = {}), (this.secrets = {}), (this.installDrafts = {}), (this.checkRuntime = 'auto'), this.set(await fleet.startAdd(true)), await this.find())}>Start over</button>` : nothing
     }</header>`;
     if (this.loadErr === 'sign-in' || (!this.session && needsSignIn())) return html`${head}${signInCard('Adding a Spark')}`;
     if (this.loadErr) return html`${head}<p class="page-soon">${icon('info')} <span>${this.loadErr}</span></p>`;

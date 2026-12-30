@@ -10,17 +10,17 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { describeError } from '../../api/client';
-import { fleet, type FleetLink, type FleetTopology, type MetricKey, type NodeMemory } from '../../api/fleet';
+import { fleet, wakeNode, type FleetLink, type FleetNode, type FleetTopology, type MetricKey, type NodeMemory } from '../../api/fleet';
 import { openSelection, refreshContext, type ContextContent } from '../../lib/context';
 import { refreshFleet } from '../../lib/fleet-state';
 import { lastValue, liveValues } from '../../lib/monitor';
 import type { View } from '../../lib/router';
-import { controllerNode, hwShort } from '../../lib/topology';
-import { filterRows, leaseWords, linkWords, sortRows, sparkRows, type KindFilter, type SortKey, type SparkRow, type StatusFilter } from '../../lib/sparks';
+import { controllerNode } from '../../lib/topology';
+import { filterRows, isStandbyNode, leaseWords, linkWords, resolveNodeMemory, sortRows, sparkRows, summarizeNodeHardware, type KindFilter, type SortKey, type SparkRow, type StatusFilter } from '../../lib/sparks';
 import { icon } from '../../ui/bits';
 import { nodeChip, statusWords, STATUS_GLYPH } from '../../ui/node-chip';
 import { MonitorPage } from '../monitor/base';
-import { clock, fmt, inspector, memBar, serves, since, signInCard } from '../monitor/bits';
+import { clock, fmt, inspector, memBar, serves, since, signInCard, vramBar } from '../monitor/bits';
 import { checkSession, fromFleet, needsSignIn, onSession } from '../monitor/data';
 import { linkDetails } from '../monitor/overview';
 import '../monitor/topology';
@@ -44,6 +44,7 @@ const STATUS_OPTS: [StatusFilter, string][] = [
   ['all', 'All'],
   ['up', '● Up'],
   ['draining', '◐ Draining'],
+  ['standby', '◌ Standby'],
   ['off', '○ Off'],
   ['alert', '⚠ Alert'],
 ];
@@ -71,6 +72,7 @@ export class QseSparks extends MonitorPage {
   @state() private selected = '';
   @state() private testing = '';
   @state() private testErr: Record<string, string> = {};
+  @state() private wakeState: Record<string, { state: 'sending' | 'ok' | 'err'; msg?: string }> = {};
   private offSession: (() => void) | null = null;
 
   connectedCallback(): void {
@@ -143,7 +145,12 @@ export class QseSparks extends MonitorPage {
   // ---- the list -------------------------------------------------------------------------------------
   private rows(): SparkRow[] {
     const f = this.fleetState!;
-    const cap = Object.fromEntries(this.memory.map((m) => [m.node, m.usable]));
+    // Host RAM capacity only (never discrete GPU VRAM), so Host RAM usage is never paired with VRAM.
+    const cap: Record<string, number> = {};
+    for (const m of this.memory) {
+      const md = resolveNodeMemory(m, null, f.nodes.find((x) => x.id === m.node));
+      if (md.ramTotal != null) cap[m.node] = md.ramTotal;
+    }
     const rows = sparkRows({ nodes: f.nodes, deployments: f.deployments, links: this.topo?.links ?? [], now: { mem: this.nowOf('mem'), temp: this.nowOf('temp'), power: this.nowOf('power') }, cap });
     return sortRows(filterRows(rows, { q: this.q, status: this.status, kind: this.kind }), this.sort, this.sortDir);
   }
@@ -167,6 +174,21 @@ export class QseSparks extends MonitorPage {
     </div>`;
   }
 
+  private async onWake(e: Event, n: FleetNode): Promise<void> {
+    e.stopPropagation();
+    if (this.wakeState[n.id]?.state === 'sending') return;
+    this.wakeState = { ...this.wakeState, [n.id]: { state: 'sending' } };
+    try {
+      const r = await wakeNode(n.id);
+      this.wakeState = { ...this.wakeState, [n.id]: { state: 'ok', msg: `Wake sent (${r.mac})` } };
+      refreshFleet();
+    } catch (err) {
+      const d = describeError(err);
+      if (d.status === 401) await checkSession(true);
+      this.wakeState = { ...this.wakeState, [n.id]: { state: 'err', msg: d.status === 401 ? 'Sign in first.' : d.message } };
+    }
+  }
+
   private table(): TemplateResult {
     const rows = this.rows();
     const all = this.fleetState!.nodes.length;
@@ -182,14 +204,45 @@ export class QseSparks extends MonitorPage {
           <tbody>
             ${rows.map((r) => {
               const n = r.node;
+              const mem = this.memory.find((m) => m.node === n.id);
+              const hw = summarizeNodeHardware(n, mem);
+              const md = resolveNodeMemory(mem, r.mem, n);
+              const standby = isStandbyNode(n);
+              const st = standby ? 'standby' : n.status;
               const lw = linkWords(n, this.topo?.links ?? []);
-              const tone = n.status === 'off' ? 'err-ink' : n.status === 'alert' ? 'warn-ink' : n.status === 'draining' ? 'drain-ink' : 'ok-ink';
+              const tone = standby ? 'standby-ink' : n.status === 'off' ? 'err-ink' : n.status === 'alert' ? 'warn-ink' : n.status === 'draining' ? 'drain-ink' : 'ok-ink';
+              const ws = this.wakeState[n.id];
+              const canWake = !!n.wol_mac && (standby || n.status === 'off');
               const go = () => (location.hash = `#/sparks/${encodeURIComponent(n.id)}`);
-              return html`<tr class="sp-row is-${n.status}" data-node=${n.id} @click=${(e: Event) => !(e.target as HTMLElement).closest('a,button') && go()}>
-                <td data-label="Spark">${nodeChip(n, { lg: true, href: `#/sparks/${encodeURIComponent(n.id)}`, status: false })}<div class="xs faint sp-sub" title=${`${n.dmi || n.hw}${n.tags.length ? ` · ${n.tags.join(', ')}` : ''}`}>${hwShort(n)}${n.tags.length ? ` · ${n.tags.join(', ')}` : ''}</div></td>
-                <td data-label="Status"><span class="small nw ${tone}" data-status=${n.status}><span aria-hidden="true">${STATUS_GLYPH[n.status]}</span> ${n.status === 'draining' && n.drain?.state === 'drained' ? 'drained' : n.status}</span>${n.status === 'up' ? nothing : html`<div class="xs muted sp-why" title=${n.status_text}>${n.status_text.replace(/^(draining|drained) · /, '')}</div>`}</td>
+              return html`<tr class="sp-row is-${st}" data-node=${n.id} @click=${(e: Event) => !(e.target as HTMLElement).closest('a,button') && go()}>
+                <td data-label="Spark">
+                  ${nodeChip(n, { lg: true, href: `#/sparks/${encodeURIComponent(n.id)}`, status: false })}
+                  <div class="sp-hw-row" title=${`${n.dmi || n.hw}${n.tags.length ? ` · ${n.tags.join(', ')}` : ''}`}>
+                    <span class="hw-pill num" data-hw-pill>${hw.pillText}</span>
+                    ${n.tags.length ? html`<span class="xs faint sp-sub">${n.tags.join(', ')}</span>` : nothing}
+                  </div>
+                </td>
+                <td data-label="Status">
+                  ${standby
+                    ? html`<span class="standby-pill nw" data-status="standby"><span aria-hidden="true">${STATUS_GLYPH.standby}</span> Standby</span>`
+                    : html`<span class="small nw ${tone}" data-status=${n.status}><span aria-hidden="true">${STATUS_GLYPH[n.status]}</span> ${n.status === 'draining' && n.drain?.state === 'drained' ? 'drained' : n.status}</span>`}
+                  ${n.status === 'up' || standby ? nothing : html`<div class="xs muted sp-why" title=${n.status_text}>${n.status_text.replace(/^(draining|drained) · /, '')}</div>`}
+                  ${canWake
+                    ? html`<div class="sp-wake-row">
+                        <button type="button" class="btn btn-sm" data-act="wake" ?disabled=${ws?.state === 'sending'} @click=${(e: Event) => void this.onWake(e, n)}>${ws?.state === 'sending' ? 'Waking…' : 'Wake'}</button>
+                        ${ws?.msg ? html`<span class="xs ${ws.state === 'err' ? 'err-ink' : 'ok-ink'}" data-wake-msg>${ws.msg}</span>` : nothing}
+                      </div>`
+                    : nothing}
+                </td>
                 <td data-label="Serves" class="small">${serves(n, r.deps)}</td>
-                <td data-label="Memory" class="r num"><span class="nw">${r.mem == null ? html`<span class="muted">—</span>` : html`${fmt(r.mem, 1)}${r.memCap ? html` <span class="faint">/ ${fmt(r.memCap, 1)}</span>` : nothing}`}</span><div class="sp-mem">${memBar(this.memory.find((m) => m.node === n.id), true)}</div></td>
+                <td data-label="Memory" class="r num">
+                  ${md.discrete && md.vramTotal != null && !standby
+                    ? html`<span class="nw"><span class="xs muted">VRAM</span> ${md.vramUsed != null ? fmt(md.vramUsed, 1) : '—'} <span class="faint">/ ${fmt(md.vramTotal, 1)}</span></span>
+                        <div class="sp-mem">${vramBar(md.vramUsed, md.vramTotal, true)}</div>
+                        <div class="xs faint nw">RAM ${md.ramUsed == null ? '—' : `${fmt(md.ramUsed, 1)}${md.ramTotal != null ? ` / ${fmt(md.ramTotal, 1)}` : ' GiB'}`}</div>`
+                    : html`<span class="nw">${md.ramUsed == null ? html`<span class="muted">—</span>` : html`${fmt(md.ramUsed, 1)}${md.ramTotal != null ? html` <span class="faint">/ ${fmt(md.ramTotal, 1)}</span>` : nothing}`}</span>
+                        <div class="sp-mem">${memBar(mem, true)}</div>`}
+                </td>
                 <td data-label="GPU °C" class="r num ${(r.temp ?? 0) >= 85 ? 'warn-ink' : ''}">${fmt(r.temp)}</td>
                 <td data-label="Power W" class="r num">${fmt(r.power)}</td>
                 <td data-label="Version" class="num small">${n.version || html`<span class="muted">—</span>`}</td>
@@ -202,7 +255,7 @@ export class QseSparks extends MonitorPage {
         ${rows.length ? nothing : html`<p class="small muted sp-none" data-sp-none>No Spark matches${all ? ` (${all} in the fleet)` : ''}. <button type="button" class="btn btn-ghost btn-sm" @click=${() => ((this.q = ''), (this.status = 'all'), (this.kind = 'all'))}>Clear the filter</button></p>`}
       </div>
     </section>
-    <p class="xs faint">A Spark is known by its id (its certificate and DMI serial), not by its address: when an address or a tunnel port changes, the row stays and the event log says “moved from … to …”.</p>`;
+    <p class="xs faint">A node is known by its id (its certificate and DMI serial), not by its address: when an address or a tunnel port changes, the row stays and the event log says “moved from … to …”.</p>`;
   }
 
   // ---- the topology ------------------------------------------------------------------------------

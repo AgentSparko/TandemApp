@@ -20,9 +20,11 @@ describe('node chip', () => {
     expect([nodeColour(0), nodeColour(12), isHollow(12)]).toEqual(['var(--n1)', 'var(--n4)', true]);
   });
   it('every status has a glyph and words; an alert says what it is', () => {
-    expect(STATUS_GLYPH).toEqual({ up: '●', draining: '◐', off: '○', alert: '⚠' });
+    expect(STATUS_GLYPH).toEqual({ up: '●', draining: '◐', standby: '◌', off: '○', alert: '⚠' });
     expect(statusWords({ status: 'up', status_text: 'up' })).toBe('up');
     expect(statusWords({ status: 'draining', status_text: 'draining' })).toBe('draining');
+    expect(statusWords({ status: 'standby', status_text: 'standby (on-demand host offline)' })).toBe('standby');
+    expect(statusWords({ status: 'off', status_text: 'not reachable', expected_offline: true })).toBe('standby');
     expect(statusWords({ status: 'off', status_text: 'not reachable' })).toBe('off');
     expect(statusWords({ status: 'alert', status_text: 'thermal throttle, GPU 86 °C' })).toBe('alert: thermal throttle, GPU 86 °C');
     expect(statusWords({ status: 'alert', status_text: '' })).toBe('alert');

@@ -91,7 +91,7 @@ from proxy import http1, passthrough
 from proxy import stash as stash_mod
 from proxy.adapters import ENDPOINTS, Stamps
 from proxy.adapters import anthropic as anthropic_adapter
-from proxy.adapters.base import CHAT, COMPLETIONS
+from proxy.adapters.base import CHAT, COMPLETIONS, SPEECH
 from proxy.measure import RelayRecord
 from proxy.translate.anthropic import TranslateError
 from tandemapp.parallel import _fetch_json
@@ -354,7 +354,7 @@ class Relay:
             return ("retry", (502, "Bad Gateway", [], json.dumps(_error_body(
                 f"backend '{backend['id']}': {exc}", "upstream_error", "key_unreadable"))
                 .encode()), None, "key")
-        hx = getattr(rec, "hx", None)
+        hx = getattr(rec, "hx", None) if path != SPEECH else None
         if hx is not None:
             # the harness (P4): the notes, the thinking switch, the side cap, the compaction
             # section for this backend's kind; the client's bytes when nothing changes
@@ -397,6 +397,10 @@ class Relay:
             headers = passthrough.headers(key, handler.headers, adapter.opts())
         else:
             headers = adapter.headers(key) + adapter.forward(handler.headers, key)
+        if path == SPEECH:
+            headers = [(k, v) for k, v in headers if k.lower() != "accept"] + [
+                ("Accept", "audio/*, application/octet-stream, application/json")
+            ]
         if hx is not None:
             headers = hx.headers(adapter, headers)
         ours = backend.get("kind") == "tandemllm"
@@ -431,6 +435,16 @@ class Relay:
                 continue
             except http1.Aborted:
                 if conn is not None:
+                    raw_sock = getattr(conn, "sock", None)
+                    if raw_sock is not None:
+                        try:
+                            raw_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        try:
+                            raw_sock.close()
+                        except OSError:
+                            pass
                     conn.close()
                 rec.finish_reason, rec.status = "abandoned", 499
                 rec.client_gone_at = time.perf_counter()
@@ -480,6 +494,9 @@ class Relay:
             if ctype:
                 keep.append(("Content-Type", ctype))
             return ("retry", (out_status, reason, keep, data), ra, str(status))
+        if path == SPEECH:
+            self._stream_binary(handler, conn, pool, status, uh, adapter, backend, rec, poll)
+            return ("done",)
         sse = "text/event-stream" in hmap.get("content-type", "")
         if stream and sse and status == 200:
             self._stream(handler, path, conn, pool, uh, adapter, injected, backend, rec, poll,
@@ -514,6 +531,141 @@ class Relay:
         else:
             handler.send_header("Content-Length", str(length or 0))
         handler.end_headers()
+
+    def _stream_binary(self, handler, conn, pool, status: int, uh, adapter, backend: dict,
+                       rec, poll) -> None:
+        """Low-latency binary audio pass-through for `/v1/audio/speech`: skips SSE parsing and
+        harness text transforms, flushes every chunk immediately, relays non-200 error bodies
+        with their original status and Content-Type, and shuts down + closes the underlying
+        upstream socket at once when the client disconnects."""
+        to = backend["timeouts"]
+        rec.status = status
+        raw_sock = getattr(conn, "sock", None)
+
+        def _abort_upstream() -> None:
+            if raw_sock is not None:
+                try:
+                    raw_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+            conn.close()
+
+        if status != 200:
+            try:
+                data = conn.read_all(float(to["idle"]), poll)
+                pool.put(conn)
+            except http1.Aborted:
+                _abort_upstream()
+                handler.close_connection = True
+                rec.finish_reason, rec.status = "abandoned", 499
+                rec.client_gone_at = time.perf_counter()
+                return
+            except http1.Timeout as t:
+                _abort_upstream()
+                handler.close_connection = True
+                rec.finish_reason = "timeout"
+                rec.error_type = f"timeout_{t.which}"
+                self._write_plain(handler, 504, [], json.dumps(_error_body(
+                    f"backend '{backend['id']}' stopped sending for {to['idle']} s",
+                    "upstream_timeout", rec.error_type)).encode(), rec)
+                return
+            except (http1.Closed, http1.UpstreamError):
+                _abort_upstream()
+                handler.close_connection = True
+                rec.finish_reason = "error"
+                rec.error_type = "upstream_closed"
+                self._write_plain(handler, 502, [], json.dumps(_error_body(
+                    f"backend '{backend['id']}' closed the connection early",
+                    "upstream_error", "upstream_closed")).encode(), rec)
+                return
+            ctype = next((v for k, v in uh if k.lower() == "content-type"), "application/json")
+            try:
+                handler._px_written = True
+                handler.send_response(status)
+                handler.send_header("Content-Type", ctype)
+                for k, v in uh:
+                    if adapter.passes(k):
+                        handler.send_header(k, v)
+                handler.send_header("X-Tandem-Backend", backend["id"])
+                if rec is not None and getattr(rec, "node_alias", None):
+                    handler.send_header("X-Tandem-Node", rec.node_alias)
+                if rec is not None and getattr(rec, "deployment", None):
+                    handler.send_header("X-Tandem-Deployment", rec.deployment)
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                handler.close_connection = True
+                rec.finish_reason = "abandoned"
+                rec.client_gone_at = time.perf_counter()
+                return
+            rec.finish_reason = "error"
+            rec.error_type = f"upstream_{status}"
+            return
+
+        ctype = next((v for k, v in uh if k.lower() == "content-type"), "application/octet-stream")
+        fixed_len = conn.length if (conn.length is not None and not conn.chunked) else None
+        try:
+            if client_gone(handler):
+                raise http1.Aborted()
+            handler._px_written = True
+            handler.send_response(status)
+            handler.send_header("Content-Type", ctype)
+            for k, v in uh:
+                if adapter.passes(k):
+                    handler.send_header(k, v)
+            handler.send_header("X-Tandem-Backend", backend["id"])
+            if rec is not None and getattr(rec, "node_alias", None):
+                handler.send_header("X-Tandem-Node", rec.node_alias)
+            if rec is not None and getattr(rec, "deployment", None):
+                handler.send_header("X-Tandem-Deployment", rec.deployment)
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("X-Accel-Buffering", "no")
+            if fixed_len is not None:
+                handler.send_header("Content-Length", str(fixed_len))
+            else:
+                handler.send_header("Connection", "close")
+                handler.close_connection = True
+            handler.end_headers()
+            for chunk in conn.body(float(to["idle"]), poll):
+                if not chunk:
+                    continue
+                if client_gone(handler):
+                    raise http1.Aborted()
+                now = time.perf_counter()
+                if rec.t_first_frame is None:
+                    rec.t_first_frame = now
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+                if rec.t_first_out is None:
+                    rec.t_first_out = time.perf_counter()
+            pool.put(conn)
+            rec.finish_reason = "stop"
+        except http1.Aborted:
+            _abort_upstream()
+            handler.close_connection = True
+            rec.finish_reason = "abandoned"
+            rec.client_gone_at = time.perf_counter()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            _abort_upstream()
+            handler.close_connection = True
+            rec.finish_reason = "abandoned"
+            rec.client_gone_at = time.perf_counter()
+        except http1.Timeout as t:
+            _abort_upstream()
+            handler.close_connection = True
+            rec.finish_reason = "timeout"
+            rec.error_type = f"timeout_{t.which}"
+        except (http1.Closed, http1.UpstreamError):
+            _abort_upstream()
+            handler.close_connection = True
+            rec.finish_reason = "error"
+            rec.error_type = "upstream_closed"
 
     def _stream(self, handler, path, conn, pool, uh, adapter, injected, backend, rec, poll,
                 headers=None):

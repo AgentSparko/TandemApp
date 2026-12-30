@@ -651,7 +651,7 @@ class Handler(BaseHTTPRequestHandler):
                                               "type": "invalid_request_error"}})
         from proxy import deployments
         try:
-            route = svc.resolve(body, self.headers)
+            route = svc.resolve(body, self.headers, path=path)
         except route_mod.NotFound as exc:
             svc.account_refusal(self, path, body, 404, user=user, error_type="model_not_found")
             return self._json(404, exc.body())

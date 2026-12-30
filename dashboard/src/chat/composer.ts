@@ -4,7 +4,7 @@
 // server's capabilities and the saved prompts. Files drop anywhere on the thread. The Agents chip
 // (VIS-219) switches a main agent with workers on or off; in a chat with messages it asks first.
 
-import { html, nothing, type TemplateResult } from 'lit';
+import { html, nothing, svg, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { stripEdge, type Edge } from '../lib/phone';
 import { LightElement } from '../ui/base';
@@ -35,6 +35,7 @@ export class QseChatComposer extends LightElement {
   @property({ attribute: false }) prompts: Prompt[] = [];
   @property({ type: Boolean }) running = false;
   @property({ type: Boolean }) disabled = false;
+  @property({ type: Boolean }) callActive = false;
   @property({ type: String }) draft = '';
   /** uploads a file as soon as it is added, so its chip shows the tokens and whether it goes
    *  as a file (SRV-487, VIS-169); without it the view uploads at the send */
@@ -400,9 +401,14 @@ export class QseChatComposer extends LightElement {
         </span>
         <span class="grow"></span>
         <label class="ch-enter ${this.enterSends ? 'is-on' : ''}" title=${enterTitle}><input type="checkbox" class="sr-only" .checked=${this.enterSends} @change=${(e: Event) => (this.enterSends = (e.target as HTMLInputElement).checked)} /><kbd class="ch-kbd" aria-hidden="true">${this.enterSends ? '↵' : IS_MAC ? '⌘↵' : 'Ctrl↵'}</kbd><span class="sr-only">Enter sends</span></label>
-        ${this.running
-          ? html`<span class="ch-send-group"><button type="submit" class="btn btn-sm ch-queue-btn ${this.text.trim() ? 'is-ready' : ''}" aria-label="Queue" ?disabled=${!this.text.trim()} title="Queue: goes in after the current step">${icon('send')} <span class="ch-btn-word">Queue</span></button><button type="button" class="btn ch-stop" aria-label="Stop" title="Stop the run" @click=${() => this.fire('ch-stop')}>${icon('stop')} <span class="ch-btn-word">Stop</span></button></span>`
-          : html`<button type="submit" class="btn btn-primary ch-send" aria-label="Send" ?disabled=${this.disabled || !hasContent}>${icon('send')} <span class="ch-btn-word">Send</span></button>`}
+        <span class="ch-send-actions">
+          ${caps?.calls?.enabled
+            ? html`<button type="button" class="btn btn-ghost btn-icon ch-call-btn ${this.callActive ? 'is-live' : ''}" aria-label="Live video call" aria-pressed=${this.callActive} title=${this.callActive ? 'Return to live call' : 'Live video call'} ?disabled=${this.disabled} @click=${() => this.fire('ch-start-call')}>${callCamIcon()}</button>`
+            : nothing}
+          ${this.running
+            ? html`<span class="ch-send-group"><button type="submit" class="btn btn-sm ch-queue-btn ${this.text.trim() ? 'is-ready' : ''}" aria-label="Queue" ?disabled=${!this.text.trim()} title="Queue: goes in after the current step">${icon('send')} <span class="ch-btn-word">Queue</span></button><button type="button" class="btn ch-stop" aria-label="Stop" title="Stop the run" @click=${() => this.fire('ch-stop')}>${icon('stop')} <span class="ch-btn-word">Stop</span></button></span>`
+            : html`<button type="submit" class="btn btn-primary ch-send" aria-label="Send" ?disabled=${this.disabled || !hasContent}>${icon('send')} <span class="ch-btn-word">Send</span></button>`}
+        </span>
       </div>
     </form>`;
   }
@@ -559,6 +565,10 @@ export function effortDesc(e: EffortChoice, providerDefault?: string | null): st
   if (e === 'auto') return providerDefault ? `the provider's default (${providerDefault})` : 'the harness decides per turn';
   if (e === 'max') return "the provider's deepest thinking, slowest";
   return e === 'low' ? 'a short think, quick answers' : e === 'medium' ? 'a middle budget' : e === 'high' ? 'long thinking for code and plans' : 'the largest budget, slow';
+}
+
+function callCamIcon(): TemplateResult {
+  return svg`<svg class="icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="10.5" height="10" rx="1.8"/><path d="m13 8.5 4.5-2.5v8L13 11.5z"/></g></svg>`;
 }
 
 function readDataUrl(f: File): Promise<string | null> {

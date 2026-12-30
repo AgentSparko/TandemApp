@@ -39,6 +39,8 @@ import socket
 import threading
 import urllib.parse
 
+from tandemapp import auth as auth_mod
+
 PREFIX = "/v1/chat-app"
 OPEN_GETS = (PREFIX + "/capabilities", PREFIX + "/session")
 CONNECT_TIMEOUT_S = 3.0
@@ -47,7 +49,7 @@ SESSION_BODY_MAX = 4096          # `POST /session {password}`, read here before 
 # never passed on: hop-by-hop headers, and what only this side may say
 _DROP = {"connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "trailer",
          "transfer-encoding", "upgrade", "host", "x-tandem-forward", "x-tandem-principal",
-         "x-tandem-password-set", "x-tandem-signed-in"}
+         "x-tandem-principal-role", "x-tandem-password-set", "x-tandem-signed-in"}
 
 
 # SRV-841: what `configure` set (a controller's own chatd); None reads the environment
@@ -128,6 +130,37 @@ def _json(handler, code: int, kind: str, message: str) -> None:
         handler.close_connection = True
 
 
+def _clean_header_value(val: object) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    return s[:128]
+
+
+def _principal_headers(handler, auth) -> list[tuple[str, str]]:
+    """Extract authenticated principal username and role from `handler._principal` (or `auth`),
+    falling back to `owner` for tests and standalone mode without a principal."""
+    p = getattr(handler, "_principal", None)
+    if p is None and auth is not None and hasattr(auth, "request_principal"):
+        try:
+            p = auth.request_principal()
+        except Exception:                                           # noqa: BLE001
+            p = None
+    name, role = "", ""
+    if isinstance(p, str):
+        name = _clean_header_value(p)
+    elif isinstance(p, dict):
+        name = _clean_header_value(p.get("username") or p.get("name") or p.get("id"))
+        role = _clean_header_value(p.get("role"))
+    elif p is not None:
+        name = _clean_header_value(
+            getattr(p, "username", None) or getattr(p, "name", None) or getattr(p, "id", None)
+        )
+        role = _clean_header_value(getattr(p, "role", None))
+    headers = [("X-Tandem-Principal", name or role or "owner")]
+    if role:
+        headers.append(("X-Tandem-Principal-Role", role))
+    return headers
+
+
 def route(handler, method: str, auth, *, peer: str | None = None) -> bool:
     """Answer `handler`'s request when its path is a chat route; False for any other path.
     `auth`: the controller's sign-in (proxy/accounts.py AccountsAuth; its gate ran before); None
@@ -184,18 +217,25 @@ def route(handler, method: str, auth, *, peer: str | None = None) -> bool:
     if not signed_in and not (method == "GET" and path in OPEN_GETS):
         _json(handler, 401, "unauthorized", "sign in to the dashboard first")
         return True
-    if method not in ("GET", "HEAD") and \
-            (handler.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
-        _json(handler, 403, "forbidden", "a cross-site write is refused")
-        return True
+    is_ws = (handler.headers.get("Upgrade") or "").strip().lower() == "websocket"
+    if method not in ("GET", "HEAD") or is_ws:
+        bad = auth_mod.same_origin(handler.headers)
+        if bad is not None:
+            if method not in ("GET", "HEAD"):
+                handler.close_connection = True
+            _json(handler, 403, "forbidden",
+                  "a cross-site WebSocket upgrade is refused" if is_ws
+                  else "a cross-site write is refused")
+            return True
     key = forward_key()
     if not key:
         _json(handler, 502, "chat_unavailable", "chatd has not started on this box yet (no "
                                                 "forward key)")
         return True
-    forward(handler, method, [("X-Tandem-Forward", key), ("X-Tandem-Principal", "owner"),
-                              ("X-Tandem-Password-Set", "1" if password_set else "0"),
-                              ("X-Tandem-Signed-In", "1" if signed_in else "0")])
+    extra = [("X-Tandem-Forward", key), *_principal_headers(handler, auth),
+             ("X-Tandem-Password-Set", "1" if password_set else "0"),
+             ("X-Tandem-Signed-In", "1" if signed_in else "0")]
+    forward(handler, method, extra)
     return True
 
 

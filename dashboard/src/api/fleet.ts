@@ -11,9 +11,36 @@ import { apiBase, request } from './client';
 
 export const FLEET_CONTRACT = '1.0';
 
-export type NodeStatus = 'up' | 'draining' | 'off' | 'alert';
+export type NodeStatus = 'up' | 'draining' | 'off' | 'standby' | 'alert';
 /** `ssh`: an engine host with no TandemNode, controlled over SSH (SRV-829) */
 export type Transport = 'lan' | 'tunnel' | 'ssh';
+export type AvailabilityPolicy = 'always_on' | 'on_demand';
+export type AddRuntime = 'auto' | 'cuda' | 'vulkan' | 'rocm' | 'metal' | 'cpu';
+export type AddEngineMode = 'managed_script' | 'attach_engine' | 'external_port' | 'skip';
+export type AddEngineKind = 'tandemllm' | 'vllm' | 'sglang' | 'generic';
+
+export interface NodeGpuSummary {
+  index?: number;
+  name?: string | null;
+  vendor?: string | null;
+  driver?: string | null;
+  source?: string | null;
+  pci_bus_id?: string | null;
+  vram_total_gib?: number | null;
+  vram_used_gib?: number | null;
+  vram_free_gib?: number | null;
+  memory_unified?: boolean | null;
+  memory_source?: string | null;
+  util?: number | null;
+  temp_c?: number | null;
+  power_w?: number | null;
+}
+
+export interface WakeNodeResult {
+  ok: boolean;
+  node: string;
+  mac: string;
+}
 
 /** What a node's agent read about the box. A field the probe could not read is null, never guessed. */
 export interface NodeInventory {
@@ -114,6 +141,10 @@ export interface FleetNode {
   cost_per_hour: number | null;
   inventory: NodeInventory;
   inventory_source?: 'agent' | 'process' | 'none';
+  availability_policy?: AvailabilityPolicy;
+  wol_mac?: string | null;
+  expected_offline?: boolean;
+  gpus?: NodeGpuSummary[];
   operational?: NodeOperational;
   capabilities?: Record<string, NodeCapability>;
   pairing: NodePairing;
@@ -298,6 +329,8 @@ export interface NodePatch {
   colour?: number;
   icon?: FleetNode['icon'];
   tags?: string[];
+  availability_policy?: AvailabilityPolicy;
+  wol_mac?: string | null;
 }
 
 export type LinkKind = 'lan' | 'wan' | 'fabric';
@@ -710,7 +743,7 @@ export const METRICS: Record<MetricKey, MetricInfo> = {
   temp: { label: 'GPU temperature', unit: '°C', agg: 'maxmean', decimals: 0 },
   sm: { label: 'SM clock', unit: 'MHz', agg: 'mean', decimals: 0 },
   memclk: { label: 'Memory clock', unit: 'MHz', agg: 'mean', decimals: 0 },
-  mem: { label: 'Unified memory used', unit: 'GiB', agg: 'sum', decimals: 1 },
+  mem: { label: 'Memory used', unit: 'GiB', agg: 'sum', decimals: 1 },
   cpu: { label: 'CPU', unit: '%', agg: 'mean', decimals: 0, max: 100 },
   disk: { label: 'Disk read + write', unit: 'MB/s', agg: 'sum', decimals: 0 },
   lan: { label: 'LAN rx + tx', unit: 'MB/s', agg: 'sum', decimals: 1 },
@@ -775,6 +808,10 @@ export interface NodeMemory {
   ceiling: number;
   peak: number;
   usable: number;
+  /** discrete GPU VRAM totals when the node does not use unified memory */
+  vram_total?: number;
+  vram_used?: number;
+  vram_available?: number;
 }
 
 export interface FleetMemory {
@@ -788,12 +825,21 @@ export interface FleetMemory {
 export interface SampleGpu {
   index?: number;
   name?: string;
+  vendor?: string;
+  pci_bus_id?: string;
+  driver?: string;
+  source?: string;
   util?: number;
   sm_mhz?: number;
   mem_mhz?: number;
   power_w?: number;
   power_cap_w?: number;
   temp_c?: number;
+  vram_total_gib?: number;
+  vram_used_gib?: number;
+  vram_free_gib?: number;
+  memory_unified?: boolean;
+  memory_source?: string;
   /** the driver answered for its clock event reasons; `throttle` names the active ones */
   throttled?: boolean;
   throttle?: string[];
@@ -814,7 +860,7 @@ export interface SampleCore {
 export interface NodeSample {
   node?: Partial<Record<MetricKey, number>>;
   gpus?: SampleGpu[];
-  memory?: Partial<Record<'total' | 'available' | 'used' | 'swap_total' | 'swap_used' | 'weights' | 'kv' | 'cache' | 'other' | 'ceiling' | 'page', number>> & { unified?: boolean };
+  memory?: Partial<Record<'total' | 'available' | 'used' | 'swap_total' | 'swap_used' | 'weights' | 'kv' | 'cache' | 'other' | 'ceiling' | 'page' | 'vram_total' | 'vram_used' | 'vram_available', number>> & { unified?: boolean };
   cpu?: { util?: number; load?: number[]; temp_c?: number; cores?: SampleCore[] };
   disks?: {
     devices?: { name: string; nvme?: boolean; read_mbps?: number; write_mbps?: number; busy?: number }[];
@@ -1087,7 +1133,17 @@ export interface InstallView {
   error?: { type: string; message: string } | null;
   started_at?: number | null;
   ended_at?: number | null;
-  options?: { prefix: string; port: number; unit: string; engine: boolean };
+  options?: {
+    prefix: string;
+    port: number;
+    unit: string;
+    engine: boolean;
+    runtime?: AddRuntime;
+    engine_mode?: AddEngineMode;
+    engine_port?: number;
+    engine_kind?: AddEngineKind;
+    engine_id?: string;
+  };
   steps?: InstallStep[];
   log?: { t: number; step: string; level: 'info' | 'warn'; text: string }[];
 }
@@ -1121,6 +1177,8 @@ export interface AddTarget {
   name: { alias?: string; colour?: number; icon?: FleetNode['icon']; tags?: string[] } | null;
   /** whether this controller's memory holds the password or key (never the secret itself) */
   secret: { held: boolean; until: number | null };
+  runtime?: AddRuntime | null;
+  engine_mode?: AddEngineMode | null;
 }
 
 /** An Add Spark session: kept on the controller, so it resumes after a reload or on another device. */
@@ -1152,10 +1210,27 @@ export interface AddConnect {
   host_key?: string;
 }
 
+export interface AddRunOption {
+  prefix?: string;
+  state_dir?: string;
+  port?: number;
+  unit?: string;
+  virtual?: string;
+  engine?: boolean;
+  upgrade?: boolean;
+  runtime?: AddRuntime;
+  engine_mode?: AddEngineMode;
+  engine_port?: number;
+  engine_kind?: AddEngineKind;
+  engine_id?: string;
+}
+
 export interface AddRun {
   secrets?: Record<string, { password?: string; key?: string }>;
   targets?: string[];
-  options?: Record<string, { prefix?: string; state_dir?: string; port?: number; unit?: string; virtual?: string; engine?: boolean; upgrade?: boolean }>;
+  runtime?: AddRuntime;
+  engine_mode?: AddEngineMode;
+  options?: Record<string, AddRunOption>;
 }
 
 /** A poll answer applied to the list the page holds: a full answer replaces it, a partial one
@@ -1698,6 +1773,11 @@ export async function gatewayHere(): Promise<boolean> {
   }
 }
 
+/** Send a Wake-on-LAN magic packet to a node with a configured `wol_mac`. */
+export function wakeNode(id: string): Promise<WakeNodeResult> {
+  return request<WakeNodeResult>(`/v1/fleet/nodes/${encodeURIComponent(id)}/wake`, { method: 'POST' });
+}
+
 export const fleet = {
   nodes: () => request<{ contract_version: string; nodes: FleetNode[]; backends?: FleetNode[] }>('/v1/fleet/nodes'),
   node: (id: string) => request<FleetNode>(`/v1/fleet/nodes/${encodeURIComponent(id)}`),
@@ -1707,6 +1787,7 @@ export const fleet = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(p),
     }),
+  wakeNode,
   links: () => request<{ contract_version: string; links: FleetLink[] }>('/v1/fleet/links'),
   topology: () => request<FleetTopology>('/v1/fleet/topology'),
   deployments: () => request<{ contract_version: string; deployments: FleetDeployment[] }>('/v1/fleet/deployments'),

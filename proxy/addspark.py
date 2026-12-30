@@ -544,9 +544,23 @@ class Wizard:
 
     # ------------------------------------------------------------------ check
     def check(self, s: dict, body, who: str) -> dict:
-        if body is not None and (not isinstance(body, dict) or set(body) - {"secrets",
-                                                                            "targets"}):
-            raise AddError(400, "bad_request", "the body is {secrets?, targets?}")
+        if body is not None and (not isinstance(body, dict) or set(body) - {"secrets", "targets",
+                                                                            "runtime", "engine_mode",
+                                                                            "options"}):
+            raise AddError(400, "bad_request",
+                           "the body is {secrets?, targets?, runtime?, engine_mode?, options?}")
+        top_rt = (body or {}).get("runtime")
+        if top_rt is not None and (not isinstance(top_rt, str) or top_rt not in nodeinstall.RUNTIMES):
+            raise AddError(400, "bad_request",
+                           f"runtime is one of {', '.join(nodeinstall.RUNTIMES)}")
+        top_mode = (body or {}).get("engine_mode")
+        if top_mode is not None and (not isinstance(top_mode, str)
+                                     or top_mode not in nodeinstall.ENGINE_MODES):
+            raise AddError(400, "bad_request",
+                           f"engine_mode is one of {', '.join(nodeinstall.ENGINE_MODES)}")
+        raw_opts = (body or {}).get("options")
+        if raw_opts is not None and not isinstance(raw_opts, dict):
+            raise AddError(400, "bad_request", "options is {target id: {...}}")
         self._sync_fleet_version(s)
         only = (body or {}).get("targets")
         version = s["fleet_version"]
@@ -556,6 +570,21 @@ class Wizard:
                 continue
             if t["state"] not in ("paired", "bare"):
                 continue
+            topts = (raw_opts or {}).get(t["id"]) or {}
+            if not isinstance(topts, dict) or set(topts) - set(nodeinstall.DEFAULTS):
+                raise AddError(400, "bad_request",
+                               f"options are {', '.join(nodeinstall.DEFAULTS)}")
+            req_rt = topts.get("runtime") if topts.get("runtime") is not None else (
+                top_rt if top_rt is not None else (t.get("runtime") or "auto"))
+            if not isinstance(req_rt, str) or req_rt not in nodeinstall.RUNTIMES:
+                raise AddError(400, "bad_request",
+                               f"options.runtime is one of {', '.join(nodeinstall.RUNTIMES)}")
+            req_mode = topts.get("engine_mode") if topts.get("engine_mode") is not None else top_mode
+            if req_mode is not None:
+                if not isinstance(req_mode, str) or req_mode not in nodeinstall.ENGINE_MODES:
+                    raise AddError(400, "bad_request",
+                                   f"options.engine_mode is one of {', '.join(nodeinstall.ENGINE_MODES)}")
+                t["engine_mode"] = req_mode
             try:
                 facts, via = self._facts(s, t, self._given(body, t["id"]))
             except AddError as exc:
@@ -565,8 +594,10 @@ class Wizard:
                     self._save(s)
                     raise
                 continue
+            resolved_rt = preflight.detect_runtime(facts) if req_rt == "auto" else req_rt
+            t["runtime"] = resolved_rt
             rows = preflight.checks(facts, version, self.clock(), install=t["state"] == "bare",
-                                    engine_ref=ref)
+                                    engine_ref=ref, runtime=resolved_rt)
             t["preflight"] = {"at": round(self.clock(), 3), "via": via, "rows": rows,
                               "verdict": preflight.verdict(rows, t["state"] == "paired"),
                               "error": None}
@@ -623,9 +654,20 @@ class Wizard:
 
     # ------------------------------------------------------------------ install
     def install(self, s: dict, body, who: str) -> dict:
-        if body is not None and (not isinstance(body, dict) or set(body) - {"secrets",
-                                                                            "options"}):
-            raise AddError(400, "bad_request", "the body is {secrets?, options?}")
+        if body is not None and (not isinstance(body, dict) or set(body) - {"secrets", "options",
+                                                                            "runtime",
+                                                                            "engine_mode"}):
+            raise AddError(400, "bad_request",
+                           "the body is {secrets?, options?, runtime?, engine_mode?}")
+        top_rt = (body or {}).get("runtime")
+        if top_rt is not None and (not isinstance(top_rt, str) or top_rt not in nodeinstall.RUNTIMES):
+            raise AddError(400, "bad_request",
+                           f"runtime is one of {', '.join(nodeinstall.RUNTIMES)}")
+        top_mode = (body or {}).get("engine_mode")
+        if top_mode is not None and (not isinstance(top_mode, str)
+                                     or top_mode not in nodeinstall.ENGINE_MODES):
+            raise AddError(400, "bad_request",
+                           f"engine_mode is one of {', '.join(nodeinstall.ENGINE_MODES)}")
         raw_opts = (body or {}).get("options")
         if raw_opts is not None and not isinstance(raw_opts, dict):
             raise AddError(400, "bad_request", "options is {target id: {...}}")
@@ -634,14 +676,53 @@ class Wizard:
         pkg_version = self.package().target() or _version.release()
         start = []
         for t in s["targets"]:
-            opts = (raw_opts or {}).get(t["id"]) or {}
-            if not isinstance(opts, dict) or set(opts) - set(nodeinstall.DEFAULTS):
+            opts = dict((raw_opts or {}).get(t["id"]) or {})
+            if not isinstance((raw_opts or {}).get(t["id"], {}), dict) or \
+                    set(opts) - set(nodeinstall.DEFAULTS):
                 raise AddError(400, "bad_request", f"options are {', '.join(nodeinstall.DEFAULTS)}")
             if "upgrade" in opts and not isinstance(opts["upgrade"], bool):
                 raise AddError(400, "bad_request", "options.upgrade is true or false")
             if "unit" in opts and opts["unit"] is not None and (
                     not isinstance(opts["unit"], str) or not nodeinstall.unit_ok(opts["unit"])):
                 raise AddError(400, "bad_request", "options.unit is a systemd unit name")
+            if "runtime" not in opts or opts["runtime"] is None:
+                if top_rt is not None:
+                    opts["runtime"] = top_rt
+                elif t.get("runtime"):
+                    opts["runtime"] = t["runtime"]
+            if opts.get("runtime") is not None and (
+                    not isinstance(opts["runtime"], str)
+                    or opts["runtime"] not in nodeinstall.RUNTIMES):
+                raise AddError(400, "bad_request",
+                               f"options.runtime is one of {', '.join(nodeinstall.RUNTIMES)}")
+            if "engine_mode" not in opts or opts["engine_mode"] is None:
+                if top_mode is not None:
+                    opts["engine_mode"] = top_mode
+                elif t.get("engine_mode"):
+                    opts["engine_mode"] = t["engine_mode"]
+            if opts.get("engine_mode") is not None and (
+                    not isinstance(opts["engine_mode"], str)
+                    or opts["engine_mode"] not in nodeinstall.ENGINE_MODES):
+                raise AddError(400, "bad_request",
+                               f"options.engine_mode is one of {', '.join(nodeinstall.ENGINE_MODES)}")
+            if opts.get("engine_port") is not None and (
+                    not isinstance(opts["engine_port"], int)
+                    or isinstance(opts["engine_port"], bool)
+                    or not 1 <= opts["engine_port"] <= 65535):
+                raise AddError(400, "bad_request", "options.engine_port is a port from 1 to 65535")
+            if opts.get("engine_kind") is not None and (
+                    not isinstance(opts["engine_kind"], str)
+                    or opts["engine_kind"] not in nodeinstall.ENGINE_KINDS):
+                raise AddError(400, "bad_request",
+                               f"options.engine_kind is one of {', '.join(nodeinstall.ENGINE_KINDS)}")
+            if opts.get("engine_id") is not None and (
+                    not isinstance(opts["engine_id"], str) or not opts["engine_id"].strip()
+                    or "/" in opts["engine_id"] or len(opts["engine_id"]) > 64):
+                raise AddError(400, "bad_request", "options.engine_id is 1 to 64 chars without '/'")
+            if opts.get("runtime") and opts["runtime"] != "auto":
+                t["runtime"] = opts["runtime"]
+            if opts.get("engine_mode"):
+                t["engine_mode"] = opts["engine_mode"]
             upgrade = bool(opts.get("upgrade"))
             pf = t.get("preflight") or {}
             v = pf.get("verdict")

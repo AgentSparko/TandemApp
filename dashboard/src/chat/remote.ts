@@ -5,6 +5,7 @@
 import { apiBase } from '../api/client';
 import { ResumableStream } from '../lib/sse';
 import { VersionConflict, type Artifact, type ChatBackend, type ListeningPort, type PreviewReport, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
+import type { CallCancelView, CallSessionView, CallStartOptions } from './call-wire';
 import type { Attachment, Capabilities, ChatEvent, ChatSettings, Conversation, ConversationSummary, ConversationUi, Folder, McpServer, McpServerDraft, PackageInfo, Preset, Prompt, SandboxFile, SandboxFileView, SandboxStatus, Task, ToolInfo, ToolPolicy, UserToolkit, WebSearchPatch, WebSearchTest, WebSearchView } from './types';
 
 const PREFIX = '/v1/chat-app';
@@ -303,6 +304,29 @@ export class RemoteChatBackend implements ChatBackend {
       resize: (cols, rows) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: 'resize', cols, rows })),
       close: () => ws.close(),
     };
+  }
+
+  startCall(id: string, opts: CallStartOptions = {}) {
+    return post<CallSessionView>(`/conversations/${enc(id)}/calls`, opts);
+  }
+  getCall(id: string, callId: string) {
+    return call<CallSessionView>(`/conversations/${enc(id)}/calls/${enc(callId)}`);
+  }
+  cancelCall(id: string, callId: string) {
+    return post<CallCancelView>(`/conversations/${enc(id)}/calls/${enc(callId)}/cancel`, {});
+  }
+  endCall(id: string, callId: string) {
+    return call<CallSessionView>(`/conversations/${enc(id)}/calls/${enc(callId)}`, { method: 'DELETE' });
+  }
+  callWsUrl(wsPath: string): string {
+    if (/^wss?:\/\//i.test(wsPath)) return wsPath;
+    const path = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
+    const base = apiBase();
+    if (base) {
+      return `${base.replace(/^http/i, 'ws').replace(/\/$/, '')}${path}`;
+    }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}${path}`;
   }
 }
 

@@ -391,10 +391,18 @@ def fleet_summary(fleet, now: float) -> dict:
                            if m.get("routable"))
     drained_nodes = [n for n in real_nodes if n.get("drain") is not None]
 
-    # Identify primary blocker & target
+    # Identify primary blocker & target (ignore on-demand nodes that are intentionally in standby)
+    standby_backends: set[str] = set()
+    for n in real_nodes:
+        if n.get("expected_offline"):
+            for eng in (n.get("operational") or {}).get("engines") or []:
+                if eng.get("backend"):
+                    standby_backends.add(eng["backend"])
     primary_reason: str | None = None
     primary_target: str | None = None
     for n in real_nodes:
+        if n.get("expected_offline"):
+            continue
         op = n.get("operational") or {}
         for eng in op.get("engines") or []:
             if eng.get("http") == "down":
@@ -412,6 +420,8 @@ def fleet_summary(fleet, now: float) -> dict:
         primary_target = f"node:{fleet._local_id}" if fleet._local_id else None
     if primary_reason is None:
         for n in real_nodes:
+            if n.get("expected_offline"):
+                continue
             op = n.get("operational") or {}
             ag = (op.get("agent") or {}).get("state")
             if op.get("location") == "controller" and ag in ("unreachable", "unauthorized", "identity_mismatch"):
@@ -421,15 +431,18 @@ def fleet_summary(fleet, now: float) -> dict:
 
     # 9-level status hierarchy
     enabled_backends = [b for b in fleet.svc.backends_view() if b.get("enabled", True)]
-    down_backends = [b for b in enabled_backends if b.get("state") == "down"]
-    unknown_backends = [b for b in enabled_backends if b.get("state") in (None, "unknown")]
+    down_backends = [b for b in enabled_backends
+                     if b.get("state") == "down" and b.get("id") not in standby_backends]
+    unknown_backends = [b for b in enabled_backends
+                        if b.get("state") in (None, "unknown") and b.get("id") not in standby_backends]
     has_configured = bool(deps) or any(b.get("enabled") for b in fleet.cfg.backends())
     active_err_alerts = [a for a in alerts if a.get("severity") == "err" and not a.get("acked_at")]
+    active_nodes = [n for n in real_nodes if not n.get("expected_offline")]
     all_engines_up = all(
         eng.get("http") == "up"
-        for n in real_nodes
+        for n in active_nodes
         for eng in ((n.get("operational") or {}).get("engines") or [])
-    ) if any((n.get("operational") or {}).get("engines") for n in real_nodes) else (not down_backends)
+    ) if any((n.get("operational") or {}).get("engines") for n in active_nodes) else (not down_backends)
 
     if not has_configured and not real_nodes:
         readiness = "setup_required"

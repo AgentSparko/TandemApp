@@ -35,16 +35,37 @@ from proxy.adapters import KINDS, Generic
 
 
 def capabilities(cls, m: dict) -> dict | None:
-    """What a client may ask of a backend's model, from its provider's model list (0.11.3):
-    images when its input kinds name `image`, the provider's effort levels, its default and the
-    word that turns thinking off. None when the list said neither (vLLM, an older discovery)."""
-    mods, eff = m.get("input_modalities"), m.get("effort")
-    if mods is None and eff is None:
+    """What a client may ask of a backend's model, from its provider's model list:
+    images/audio modalities, TTS, effort levels, default and the word that turns thinking off.
+    None when the list said none of these (vLLM, an older discovery)."""
+    mods, out_mods = m.get("input_modalities"), m.get("output_modalities")
+    eff, raw_caps = m.get("effort"), m.get("capabilities")
+    if mods is None and out_mods is None and eff is None and not isinstance(raw_caps, dict):
         return None
-    return {"thinking": eff is not None, "effort_levels": list((eff or {}).get("levels") or []),
-            "effort_default": (eff or {}).get("default"),
-            "effort_off": getattr(cls, "effort_off", None) if eff else None,
-            "tools": True, "vision": "image" in (mods or []), "structured": False}
+    rc = raw_caps if isinstance(raw_caps, dict) else {}
+    in_set = set(mods or ())
+    out_set = set(out_mods or ())
+    caps = {
+        "thinking": bool(rc.get("thinking")) if "thinking" in rc else (eff is not None),
+        "effort_levels": list((eff or {}).get("levels") or rc.get("effort_levels") or []),
+        "effort_default": (eff or {}).get("default") if eff else rc.get("effort_default"),
+        "effort_off": getattr(cls, "effort_off", None) if eff else rc.get("effort_off"),
+        "tools": bool(rc.get("tools", True)),
+        "vision": bool(rc.get("vision")) if "vision" in rc else ("image" in in_set),
+        "structured": bool(rc.get("structured", False)),
+        "audio_in": bool(rc.get("audio_in")) if "audio_in" in rc else ("audio" in in_set),
+        "audio_out": bool(rc.get("audio_out")) if "audio_out" in rc else ("audio" in out_set),
+        "tts": bool(rc.get("tts")) if "tts" in rc else (bool(rc.get("audio_out")) or "audio" in out_set),
+    }
+    for k, v in rc.items():
+        if k not in caps:
+            caps[k] = v
+    return caps
+
+
+def _is_catchall_pattern(pattern: str) -> bool:
+    """True for catch-all wildcard globs (e.g. `*`, `**`, `?*`) matching arbitrary model ids."""
+    return isinstance(pattern, str) and "*" in pattern and all(ch in "*?" for ch in pattern)
 
 
 def default_max_output(cls, m: dict) -> int | None:
@@ -144,15 +165,35 @@ class Table:
                 caps = capabilities(cls, m)
                 if caps is not None:
                     card["capabilities"] = caps
+                in_mods = list(m["input_modalities"]) if isinstance(m.get("input_modalities"), list) else None
+                out_mods = list(m["output_modalities"]) if isinstance(m.get("output_modalities"), list) else None
+                if in_mods is None and caps is not None:
+                    in_mods = ["text"]
+                    if caps.get("vision"):
+                        in_mods.append("image")
+                    if caps.get("audio_in"):
+                        in_mods.append("audio")
+                if out_mods is None and caps is not None and (caps.get("audio_out") or caps.get("tts")):
+                    out_mods = ["audio"] if (caps.get("tts") and not caps.get("audio_out")
+                                             and not caps.get("tools")) else ["text", "audio"]
                 lid = pub if bare else f"{b['id']}/{pub}"
                 own = self.upstream_card(b["id"], m["model"]) \
                     if self.upstream_card is not None and getattr(cls, "cards", False) else None
                 if own is not None:
-                    out.append((b["id"], m["model"], dict(own, id=lid)))
+                    merged = dict(own, id=lid)
+                    if in_mods is not None and "input_modalities" not in merged:
+                        merged["input_modalities"] = in_mods
+                    if out_mods is not None and "output_modalities" not in merged:
+                        merged["output_modalities"] = out_mods
+                    out.append((b["id"], m["model"], merged))
                     continue
-                out.append((b["id"], m["model"], {"id": lid, "object": "model",
-                                                  "created": created, "owned_by": b["id"],
-                                                  "tandem": card}))
+                entry = {"id": lid, "object": "model", "created": created, "owned_by": b["id"],
+                         "tandem": card}
+                if in_mods is not None:
+                    entry["input_modalities"] = in_mods
+                if out_mods is not None:
+                    entry["output_modalities"] = out_mods
+                out.append((b["id"], m["model"], entry))
         return out
 
     def card(self, name: str, created: int) -> dict | None:
@@ -191,7 +232,8 @@ class Table:
             fbs.append((fb_bid, fb_model))
         return Route(bid, upstream, asked, fbs, m["price"] if m is not None else None, rule)
 
-    def resolve(self, model: str, default: bool = True) -> Route:
+    def resolve(self, model: str, default: bool = True, *, speech: bool = False,
+                speech_placeholder: bool = False) -> Route:
         if not isinstance(model, str) or not model:
             raise NotFound("", "the request names no model")
         s = self.snapshot()
@@ -200,9 +242,22 @@ class Table:
             m = self._row(s, bid, rest)
             if m is not None:
                 return self._route(s, bid, m, model)
+        has_tts = None
         for r in s["rules"]:
             if config_mod.glob(r["pattern"], model):
                 m = self._row(s, r["backend"], model)
+                if speech:
+                    upstream = m["model"] if m is not None else model
+                    sup = self.route_speech_support(r["backend"], upstream)
+                    if sup is False:
+                        continue
+                    if _is_catchall_pattern(r["pattern"]) and m is None and sup is not True:
+                        if speech_placeholder:
+                            continue
+                        if has_tts is None:
+                            has_tts = bool(self.tts_candidates())
+                        if has_tts:
+                            continue
                 return self._route(s, r["backend"], m, model, rule=r["id"])
         rows = s["served"].get(model) or []
         if model in self.reserved:
@@ -210,12 +265,18 @@ class Table:
         if len(rows) == 1:
             return self._route(s, rows[0]["backend"], rows[0], model)
         if len(rows) > 1:
+            if speech:
+                speech_rows = [m for m in rows
+                               if self.route_speech_support(m["backend"], m["model"]) is not False]
+                if len(speech_rows) == 1:
+                    return self._route(s, speech_rows[0]["backend"], speech_rows[0], model)
             names = ", ".join(sorted(f"{m['backend']}/{model}" for m in rows))
             raise NotFound(model, f"the model '{model}' is served by {len(rows)} backends; "
                                   f"ask for one of {names}, or add a routing rule")
         dflt = getattr(self.cfg, "default_backend", None) if default else None
         if dflt in s["backends"]:
-            return self._route(s, dflt, None, model)
+            if not speech or self.backend_speech_support(dflt) is True:
+                return self._route(s, dflt, None, model)
         raise NotFound(model, f"The model '{model}' does not exist or no backend serves it"
                        + self._now_serves(s, model))
 
@@ -239,3 +300,127 @@ class Table:
 
     def backend_for(self, bid: str) -> dict | None:
         return self.snapshot()["backends"].get(bid)
+
+    def model_capabilities(self, bid: str, upstream: str) -> tuple[dict | None, list[str] | None,
+                                                                   list[str] | None]:
+        """Return `(capabilities_dict, input_modalities, output_modalities)` for `(bid, upstream)`
+        from the live upstream engine card (when available) merged with the config DB row."""
+        s = self.snapshot()
+        b = s["backends"].get(bid)
+        m = self._row(s, bid, upstream) if b is not None else None
+        cls = KINDS.get(b["kind"], Generic) if b is not None else Generic
+        own = self.upstream_card(bid, upstream) if self.upstream_card is not None else None
+        caps = None
+        in_mods = None
+        out_mods = None
+        if isinstance(own, dict):
+            t = own.get("tandem") if isinstance(own.get("tandem"), dict) else {}
+            if isinstance(t.get("capabilities"), dict):
+                caps = dict(t["capabilities"])
+            elif isinstance(own.get("capabilities"), dict):
+                caps = dict(own["capabilities"])
+            if isinstance(own.get("input_modalities"), list):
+                in_mods = [x for x in own["input_modalities"] if isinstance(x, str)]
+            elif isinstance(t.get("input_modalities"), list):
+                in_mods = [x for x in t["input_modalities"] if isinstance(x, str)]
+            if isinstance(own.get("output_modalities"), list):
+                out_mods = [x for x in own["output_modalities"] if isinstance(x, str)]
+            elif isinstance(t.get("output_modalities"), list):
+                out_mods = [x for x in t["output_modalities"] if isinstance(x, str)]
+        if m is not None:
+            mcaps = capabilities(cls, m)
+            if caps is None:
+                caps = mcaps
+            elif mcaps:
+                for k, v in mcaps.items():
+                    caps.setdefault(k, v)
+            if in_mods is None and isinstance(m.get("input_modalities"), list):
+                in_mods = list(m["input_modalities"])
+            if out_mods is None and isinstance(m.get("output_modalities"), list):
+                out_mods = list(m["output_modalities"])
+        return caps, in_mods, out_mods
+
+    def supports_audio_in(self, bid: str, upstream: str) -> bool | None:
+        """True if model explicitly supports audio input, False if capabilities/modalities are
+        known and exclude audio input, None if unknown."""
+        caps, in_mods, _ = self.model_capabilities(bid, upstream)
+        if isinstance(caps, dict) and isinstance(caps.get("audio_in"), bool):
+            return caps["audio_in"]
+        if in_mods is not None:
+            return "audio" in in_mods
+        if isinstance(caps, dict):
+            return False
+        return None
+
+    def speech_support(self, bid: str, upstream: str) -> bool | None:
+        """True if `(bid, upstream)` explicitly advertises TTS or audio output, False if its
+        capabilities or output modalities are known and exclude both, None if unknown."""
+        caps, _, out_mods = self.model_capabilities(bid, upstream)
+        if isinstance(caps, dict) and (caps.get("tts") is True or caps.get("audio_out") is True):
+            return True
+        if out_mods is not None and "audio" in out_mods:
+            return True
+        if isinstance(caps, dict) and ("tts" in caps or "audio_out" in caps or caps):
+            return False
+        if out_mods is not None:
+            return False
+        return None
+
+    def backend_speech_support(self, bid: str) -> bool | None:
+        """True if any enabled present model on `bid` advertises TTS / audio output, False if
+        every discovered model on `bid` explicitly lacks speech support, None if unknown."""
+        s = self.snapshot()
+        b = s["backends"].get(bid)
+        if b is None:
+            return False
+        bcaps = b.get("capabilities") if isinstance(b.get("capabilities"), dict) else None
+        if bcaps and (bcaps.get("tts") is True or bcaps.get("audio_out") is True):
+            return True
+        mids = list((s["by_backend"].get(bid) or {}).keys())
+        if not mids:
+            if bcaps and (bcaps.get("tts") is False and bcaps.get("audio_out") is False):
+                return False
+            return None
+        states = [self.speech_support(bid, mid) for mid in mids]
+        if any(st is True for st in states):
+            return True
+        if all(st is False for st in states):
+            return False
+        return None
+
+    def route_speech_support(self, bid: str, upstream: str) -> bool | None:
+        """Effective speech/TTS support for routing `(bid, upstream)`: uses model-level
+        capabilities when known, otherwise falls back to `backend_speech_support(bid)`."""
+        st = self.speech_support(bid, upstream)
+        if st is not None:
+            return st
+        return self.backend_speech_support(bid)
+
+    def supports_tts(self, bid: str, upstream: str) -> bool:
+        """True if `(bid, upstream)` advertises TTS or audio output capability."""
+        return self.speech_support(bid, upstream) is True
+
+    def tts_candidates(self) -> list[tuple[str, str]]:
+        """Enabled `(backend_id, upstream_model)` pairs that advertise TTS / audio output."""
+        s = self.snapshot()
+        out = []
+        for bid in sorted(s["backends"]):
+            for mid in sorted(s["by_backend"].get(bid) or {}):
+                if self.supports_tts(bid, mid):
+                    out.append((bid, mid))
+        return out
+
+    def audio_in_candidates(self, preferred_model: str | None = None) -> list[tuple[str, str]]:
+        """Enabled `(backend_id, upstream_model)` pairs that support `audio_in`, matching
+        `preferred_model` (by upstream or public id) first."""
+        s = self.snapshot()
+        exact, other = [], []
+        for bid in sorted(s["backends"]):
+            for mid, row in sorted((s["by_backend"].get(bid) or {}).items()):
+                if self.supports_audio_in(bid, mid) is not True:
+                    continue
+                if preferred_model and (mid == preferred_model or row.get("public_id") == preferred_model):
+                    exact.append((bid, mid))
+                else:
+                    other.append((bid, mid))
+        return exact + other
