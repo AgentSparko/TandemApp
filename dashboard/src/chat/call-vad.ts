@@ -8,9 +8,9 @@ export interface VadOptions {
   speechMinMs?: number;
   /** Sustained silence duration (ms) after speech before firing onSpeechEnd. Default 700 ms. */
   silenceEndMs?: number;
-  /** Higher RMS threshold (0..1) required to trigger barge-in while assistant speaks. Default 0.048. */
+  /** Higher RMS threshold (0..1) required to trigger barge-in while assistant speaks. Default 0.085. */
   bargeInThreshold?: number;
-  /** Sustained speech duration (ms) above bargeInThreshold to fire onBargeIn. Default 200 ms. */
+  /** Sustained speech duration (ms) above bargeInThreshold to fire onBargeIn. Default 320 ms. */
   bargeInMinMs?: number;
   /** Number of normalized meter bars (0..1). Default 12. */
   bars?: number;
@@ -25,6 +25,10 @@ export interface VadProcessOptions {
   assistantSpeaking?: boolean;
   /** When false, levels are still computed but speech start/end callbacks do not fire. */
   enabled?: boolean;
+  /** Whether automatic voice barge-in may fire while assistantSpeaking is true. Default true when omitted. */
+  allowBargeIn?: boolean;
+  /** Current assistant TTS playback RMS (0..1) for relative echo-rejection during voice barge-in. */
+  outputRms?: number;
 }
 
 export interface VadFrameResult {
@@ -122,8 +126,8 @@ export class VoiceActivityDetector {
     this.speechThreshold = opts.speechThreshold ?? 0.022;
     this.speechMinMs = opts.speechMinMs ?? 160;
     this.silenceEndMs = opts.silenceEndMs ?? 700;
-    this.bargeInThreshold = opts.bargeInThreshold ?? 0.048;
-    this.bargeInMinMs = opts.bargeInMinMs ?? 200;
+    this.bargeInThreshold = opts.bargeInThreshold ?? 0.085;
+    this.bargeInMinMs = opts.bargeInMinMs ?? 320;
     this.barCount = opts.bars ?? 12;
     this.smoothedBars = new Array<number>(this.barCount).fill(0);
   }
@@ -185,10 +189,20 @@ export class VoiceActivityDetector {
     const enabled = proc.enabled !== false;
 
     if (assistantSpeaking) {
-      // While assistant is speaking, only sustained energy above the higher barge-in threshold interrupts
+      // While assistant is busy/speaking, never run normal speech start/end detection.
       this.speechAccumMs = 0;
       this.silenceAccumMs = 0;
-      if (rms >= this.bargeInThreshold) {
+      if (proc.allowBargeIn === false) {
+        this.bargeInAccumMs = 0;
+        this.bargeInFired = false;
+        this.inSpeech = false;
+        this.utteranceMs = 0;
+        return { rms, bars: barsOut, speaking: false, speechStarted, speechEnded, bargedIn };
+      }
+      // Voice barge-in mode (e.g. headphones): require sustained energy well above both the
+      // absolute barge-in threshold and the assistant's current playback output RMS.
+      const effectiveThreshold = Math.max(this.bargeInThreshold, (proc.outputRms ?? 0) * 1.4);
+      if (rms >= effectiveThreshold) {
         this.bargeInAccumMs += frameMs;
         if (!this.bargeInFired && this.bargeInAccumMs >= this.bargeInMinMs) {
           this.bargeInFired = true;
@@ -198,7 +212,7 @@ export class VoiceActivityDetector {
           bargedIn = true;
           this.opts.onBargeIn?.();
         }
-      } else if (rms < this.bargeInThreshold * 0.7) {
+      } else if (rms < effectiveThreshold * 0.7) {
         this.bargeInAccumMs = Math.max(0, this.bargeInAccumMs - frameMs);
         if (this.bargeInAccumMs === 0) this.bargeInFired = false;
       }

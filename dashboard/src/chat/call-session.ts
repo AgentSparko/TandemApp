@@ -85,6 +85,8 @@ export interface CallSnapshot {
   ttsAvailable: boolean;
   audioIn: boolean;
   inputMode: CallInputMode;
+  /** Echo-safe default false (tap Interrupt on speakers); enable for hands-free voice barge-in on headphones. */
+  autoBargeIn: boolean;
   pttActive: boolean;
   micMuted: boolean;
   micReady: boolean;
@@ -122,10 +124,15 @@ export interface CallSessionDeps {
   pingIntervalMs?: number;
   /** Interval between JPEG keyframes while video is active (ms). Default 1000. */
   videoSampleMs?: number;
+  /** Post-playback echo-tail cooldown (ms) before re-arming mic VAD. Default 650. */
+  echoTailMs?: number;
+  /** Clock provider for deterministic tests. Default Date.now. */
+  now?: () => number;
 }
 
 const WS_OPEN = 1;
 const PRE_ROLL_CHUNKS = 3; // ~300 ms pre-roll so initial speech syllables are never clipped
+const DEFAULT_ECHO_TAIL_MS = 650; // Acoustic + hardware buffer tail after TTS ends on speakers
 
 function emptyBars(): number[] {
   return new Array<number>(12).fill(0);
@@ -149,6 +156,7 @@ function initialSnapshot(): CallSnapshot {
     ttsAvailable: true,
     audioIn: true,
     inputMode: 'vad',
+    autoBargeIn: false,
     pttActive: false,
     micMuted: false,
     micReady: false,
@@ -185,6 +193,8 @@ export class CallSessionController {
   private readonly vad: VoiceActivityDetector;
   private readonly pingIntervalMs: number;
   private readonly videoSampleMs: number;
+  private readonly echoTailMs: number;
+  private readonly nowFn: () => number;
 
   private snap: CallSnapshot = initialSnapshot();
   private listeners = new Set<(snap: CallSnapshot) => void>();
@@ -201,6 +211,9 @@ export class CallSessionController {
   private vadSentChunks = 0;
   private pttSentChunks = 0;
   private pendingUserText: string | null = null;
+  private awaitingTurnStart = false;
+  private lastOutputRms = 0;
+  private playbackCooldownUntilMs = 0;
   private recordedAssistantTurns = new Set<string>();
   private unloadBound = false;
 
@@ -208,6 +221,8 @@ export class CallSessionController {
     this.backend = deps.backend;
     this.pingIntervalMs = deps.pingIntervalMs ?? 20_000;
     this.videoSampleMs = deps.videoSampleMs ?? 1000;
+    this.echoTailMs = deps.echoTailMs ?? DEFAULT_ECHO_TAIL_MS;
+    this.nowFn = deps.now ?? (() => Date.now());
     this.createSocket =
       deps.createSocket ??
       ((url: string) => {
@@ -239,8 +254,28 @@ export class CallSessionController {
     const audioFactory = deps.createAudio ?? ((cbs) => new CallAudioEngine(cbs));
     this.audio = audioFactory({
       onMicChunk: (pcm16) => this.handleMicChunk(pcm16),
-      onOutputLevel: (_rms, bars) => this.patch({ outputBars: bars }),
-      onPlaybackChange: (playing) => this.patch({ assistantAudioActive: playing }),
+      onOutputLevel: (rms, bars) => {
+        this.lastOutputRms = rms;
+        this.patch({ outputBars: bars });
+      },
+      onPlaybackChange: (playing) => {
+        if (!playing) {
+          this.lastOutputRms = 0;
+          if (!this.ended && this.echoTailMs > 0) {
+            // Absorb speaker reverb / iOS hardware buffer tail so echo never triggers a phantom turn
+            this.playbackCooldownUntilMs = Math.max(
+              this.playbackCooldownUntilMs,
+              this.nowFn() + (this.snap.autoBargeIn ? Math.min(300, this.echoTailMs) : this.echoTailMs),
+            );
+          }
+          if (!this.snap.autoBargeIn) {
+            this.vad.reset();
+            this.preRoll = [];
+            this.vadSentChunks = 0;
+          }
+        }
+        this.patch({ assistantAudioActive: playing });
+      },
     });
 
     const captureFactory = deps.createCapture ?? ((opts) => new CallMediaCapture(opts));
@@ -277,6 +312,8 @@ export class CallSessionController {
     if (this.snap.phase !== 'idle' && this.snap.phase !== 'ended' && this.snap.phase !== 'error') {
       await this.end();
     }
+    // Unlock playback AudioContext synchronously within the user gesture before any awaits (iOS Safari)
+    this.audio.unlockPlayback?.();
     this.ended = false;
     this.endRestSent = false;
     this.minValidEpoch = 0;
@@ -286,6 +323,9 @@ export class CallSessionController {
     this.vadSentChunks = 0;
     this.pttSentChunks = 0;
     this.pendingUserText = null;
+    this.awaitingTurnStart = false;
+    this.lastOutputRms = 0;
+    this.playbackCooldownUntilMs = 0;
     this.recordedAssistantTurns.clear();
     this.vad.reset();
 
@@ -383,6 +423,8 @@ export class CallSessionController {
     }
 
     if (!this.ended) {
+      // Re-ensure playback AudioContext stays unlocked after iOS Safari getUserMedia AudioSession transition
+      this.audio.unlockPlayback?.();
       const devices = await this.capture.listDevices().catch(() => ({ cameras: [], mics: [] }));
       if (this.ended) {
         this.disposeMediaAndSocket();
@@ -524,6 +566,9 @@ export class CallSessionController {
     this.preRoll = [];
     this.vadSentChunks = 0;
     this.pttSentChunks = 0;
+    this.awaitingTurnStart = false;
+    this.lastOutputRms = 0;
+    this.playbackCooldownUntilMs = 0;
 
     const ws = this.ws;
     this.ws = null;
@@ -666,6 +711,7 @@ export class CallSessionController {
 
       case 'turn.start': {
         if (msg.epoch < this.minValidEpoch) return;
+        this.awaitingTurnStart = false;
         this.advanceEpoch(msg.epoch);
         const typed = this.pendingUserText;
         this.pendingUserText = null;
@@ -809,6 +855,7 @@ export class CallSessionController {
           if (transcript !== this.snap.transcript) this.patch({ transcript });
           return;
         }
+        this.awaitingTurnStart = false;
         this.advanceEpoch(msg.epoch);
         this.patch({
           epoch: Math.max(this.snap.epoch, msg.epoch),
@@ -824,6 +871,7 @@ export class CallSessionController {
 
       case 'turn.error':
         if (msg.epoch < this.minValidEpoch) return;
+        this.awaitingTurnStart = false;
         this.advanceEpoch(msg.epoch);
         if (msg.code === 'empty_input') {
           this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), detail: msg.message });
@@ -841,7 +889,13 @@ export class CallSessionController {
 
   private isAssistantBusy(): boolean {
     const p = this.snap.phase;
-    return p === 'thinking' || p === 'tool_running' || p === 'speaking' || this.snap.assistantAudioActive;
+    return (
+      this.awaitingTurnStart ||
+      p === 'thinking' ||
+      p === 'tool_running' ||
+      p === 'speaking' ||
+      this.snap.assistantAudioActive
+    );
   }
 
   /** Feed an incoming 16 kHz PCM16 mic frame (also callable directly in unit tests). */
@@ -856,16 +910,47 @@ export class CallSessionController {
       return;
     }
 
-    // VAD hands-free mode
+    // VAD hands-free mode with speaker-echo protection
     const busy = this.isAssistantBusy();
-    // Maintain short pre-roll before speech starts so leading phonemes are preserved
+    const inEchoTail = this.playbackCooldownUntilMs > 0 && this.nowFn() < this.playbackCooldownUntilMs;
+
+    if (busy || inEchoTail) {
+      const allowBargeIn = busy && !inEchoTail && this.snap.autoBargeIn;
+      if (!allowBargeIn) {
+        // Echo-safe speaker guard: discard speaker echo rather than buffering into preRoll or interrupting
+        this.preRoll = [];
+        this.vad.process(pcm16, MIC_SAMPLE_RATE, {
+          assistantSpeaking: true,
+          allowBargeIn: false,
+          enabled: false,
+        });
+        return;
+      }
+      // Auto barge-in mode (headphones): keep short pre-roll and require strong voice above playback level
+      if (!this.vad.speaking) {
+        this.preRoll.push(pcm16);
+        if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
+      }
+      const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
+        assistantSpeaking: true,
+        allowBargeIn: true,
+        outputRms: this.lastOutputRms,
+        enabled: false,
+      });
+      if (res.speaking && !res.speechStarted && !res.bargedIn) {
+        if (this.sendMicChunk(pcm16)) this.vadSentChunks++;
+      }
+      return;
+    }
+
+    // Idle listening state: maintain short pre-roll so leading phonemes are preserved
     if (!this.vad.speaking) {
       this.preRoll.push(pcm16);
       if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
     }
 
     const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
-      assistantSpeaking: busy,
+      assistantSpeaking: false,
       enabled: this.snap.phase === 'listening' || this.snap.phase === 'error',
     });
 
@@ -885,7 +970,7 @@ export class CallSessionController {
   }
 
   private handleVadBargeIn(): void {
-    this.interrupt();
+    this.interrupt({ keepVadSpeech: true });
     this.vadSentChunks = 0;
     for (const chunk of this.preRoll) {
       if (this.sendMicChunk(chunk)) this.vadSentChunks++;
@@ -904,8 +989,17 @@ export class CallSessionController {
   }
 
   /** Instant local + server barge-in: flushes playback (< 10 ms), bumps local epoch filter, sends turn.cancel. */
-  interrupt(): void {
+  interrupt(opts?: { keepVadSpeech?: boolean }): void {
+    this.audio.unlockPlayback?.();
     this.audio.flush();
+    this.awaitingTurnStart = false;
+    this.lastOutputRms = 0;
+    this.playbackCooldownUntilMs = 0;
+    if (!opts?.keepVadSpeech) {
+      this.vad.reset();
+      this.preRoll = [];
+      this.vadSentChunks = 0;
+    }
     const nextEpoch = Math.max(this.minValidEpoch, this.snap.epoch) + 1;
     this.minValidEpoch = nextEpoch;
     this.patch({
@@ -914,6 +1008,7 @@ export class CallSessionController {
       detail: null,
       pendingPermission: null,
       assistantAudioActive: false,
+      micSpeaking: opts?.keepVadSpeech ? this.snap.micSpeaking : false,
       outputBars: emptyBars(),
     });
     const sent = this.sendJson({ type: 'turn.cancel' });
@@ -927,9 +1022,11 @@ export class CallSessionController {
     if (this.ended) return;
     const trimmed = text?.trim() ?? '';
     if (trimmed) {
+      this.audio.unlockPlayback?.();
       if (this.isAssistantBusy()) this.interrupt();
       this.pendingUserText = trimmed;
     }
+    this.awaitingTurnStart = true;
 
     // Grab one fresh keyframe right at turn commit when video is active
     if (this.snap.videoEnabled && this.capture.activeStream) {
@@ -939,7 +1036,10 @@ export class CallSessionController {
         this.sendVideoFrame(frame);
       }
     }
-    if (this.ended) return;
+    if (this.ended) {
+      this.awaitingTurnStart = false;
+      return;
+    }
 
     const msg: CallClientMsg = {
       type: 'input.commit',
@@ -948,7 +1048,9 @@ export class CallSessionController {
       thinking: this.snap.thinking,
       tools: this.snap.toolsEnabled,
     };
-    this.sendJson(msg);
+    if (!this.sendJson(msg)) {
+      this.awaitingTurnStart = false;
+    }
   }
 
   async sendText(text: string): Promise<void> {
@@ -1001,6 +1103,13 @@ export class CallSessionController {
     }
   }
 
+  setAutoBargeIn(enabled: boolean): void {
+    if (this.snap.autoBargeIn === enabled) return;
+    this.vad.reset();
+    this.preRoll = [];
+    this.patch({ autoBargeIn: enabled });
+  }
+
   setInputMode(mode: CallInputMode): void {
     if (this.snap.inputMode === mode) return;
     this.vad.reset();
@@ -1013,6 +1122,7 @@ export class CallSessionController {
 
   beginPtt(): void {
     if (this.ended || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
+    this.audio.unlockPlayback?.();
     if (this.snap.micMuted) this.setMicMuted(false);
     if (this.isAssistantBusy()) this.interrupt();
     this.pttSentChunks = 0;
@@ -1046,6 +1156,7 @@ export class CallSessionController {
   }
 
   setSpeakerMuted(muted: boolean): void {
+    if (!muted) this.audio.unlockPlayback?.();
     this.audio.setSpeakerMuted(muted);
     this.patch({ speakerMuted: muted });
   }

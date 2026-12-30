@@ -428,6 +428,19 @@ export class TandemCallStage extends LightElement {
                 ${I.tools()}
                 <span>Tools</span>
               </button>
+              ${s.inputMode === 'vad'
+                ? html`<button
+                    type="button"
+                    class="cs-pill-ctl ${s.autoBargeIn ? 'is-on' : ''}"
+                    ?disabled=${ended}
+                    aria-pressed=${s.autoBargeIn}
+                    title=${s.autoBargeIn ? 'Voice barge-in on (best with headphones)' : 'Speaker-safe mode: tap Interrupt to cut in, or enable for headphones'}
+                    @click=${() => ctrl.setAutoBargeIn(!s.autoBargeIn)}
+                  >
+                    ${I.ptt()}
+                    <span>Barge-in</span>
+                  </button>`
+                : nothing}
             </div>
 
             <div class="cs-dock-group cs-dock-end">

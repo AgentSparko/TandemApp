@@ -50,7 +50,7 @@ from chatd.tools import PathError, Result, ToolError
 
 MAX_CALL_TOOL_STEPS = 6
 MAX_CALL_IMAGES = 6          # Strict ceiling well below engine SRV_MAX_IMGS = 16
-MAX_ACTIVE_TURN_FRAMES = 2   # Latest keyframes attached on the active turn
+MAX_ACTIVE_TURN_FRAMES = 1   # Single freshest keyframe on active turn for low-latency ViT prefill
 MAX_PRIOR_TURN_FRAMES = 4    # Prior visual keyframes retained in sliding window
 MAX_CALL_AUDIOS = 1          # Current turn only; never resend historical audio blobs
 MAX_HISTORY_MESSAGES = 24    # Recent branch text history carried into live calls

@@ -1184,11 +1184,13 @@ describe('Astra 6.3 regressions: teardown, async media races, media.clear, and r
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
-      expect(resumeCalled2).toHaveBeenCalledTimes(1);
+      expect(resumeCalled2.mock.calls.length).toBeGreaterThanOrEqual(1);
 
       await ctrl.end();
       expect(fakeMic2.track.stop).toHaveBeenCalledTimes(1);
-      expect(closeSpy2).toHaveBeenCalledTimes(1);
+      // Every created AudioContext (both playback and mic) must be closed on teardown
+      expect(closeSpy2.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(closeSpy2.mock.calls.length).toBe(resumeCalled2.mock.calls.length);
     } finally {
       Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
       Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
@@ -1615,5 +1617,189 @@ describe('Astra 6.3 regressions: teardown, async media races, media.clear, and r
     expect(afterMsgUpdated.messages).toHaveLength(2);
     expect(afterMsgUpdated.messages[1].status).toBe('stopped');
     expect(afterMsgUpdated.messages[1].parts).toEqual([{ type: 'text', text: 'Updated via message.updated.' }]);
+  });
+});
+
+describe('Speaker-safe echo guard, post-playback echo-tail cooldown, and iOS Safari audio unlock', () => {
+  it('prevents speaker echo from self-interrupting TTS or committing phantom turns in default speaker-safe mode', async () => {
+    let fakeNow = 10_000;
+    const socket = new FakeSocket();
+    let audioCbs: {
+      onMicChunk?: (pcm: Int16Array) => void;
+      onOutputLevel?: (rms: number, bars: number[]) => void;
+      onPlaybackChange?: (playing: boolean) => void;
+    } = {};
+    const unlockPlayback = vi.fn();
+    const audio: CallAudioController & { flushed: number } = {
+      flushed: 0,
+      unlockPlayback,
+      startMic: vi.fn(async () => undefined),
+      stopMic: vi.fn(),
+      setMicMuted: vi.fn(),
+      enqueuePcm: vi.fn(() => {
+        audioCbs.onOutputLevel?.(0.18, new Array<number>(12).fill(0.5));
+        audioCbs.onPlaybackChange?.(true);
+      }),
+      flush: vi.fn(() => {
+        audio.flushed += 1;
+        audioCbs.onPlaybackChange?.(false);
+      }),
+      setSpeakerMuted: vi.fn(),
+      setVolume: vi.fn(),
+      isPlaying: () => false,
+      dispose: vi.fn(),
+    };
+    const capture: CallCaptureController = {
+      cameraStream: null,
+      screenStream: null,
+      activeStream: null,
+      pipStream: null,
+      facingMode: 'user',
+      cameraDeviceId: null,
+      listDevices: vi.fn(async () => ({ cameras: [], mics: [] })),
+      startCamera: vi.fn(async () => ({} as MediaStream)),
+      stopCamera: vi.fn(),
+      flipCamera: vi.fn(async () => null),
+      startScreen: vi.fn(async () => ({} as MediaStream)),
+      stopScreen: vi.fn(),
+      startSampling: vi.fn(),
+      stopSampling: vi.fn(),
+      captureNow: vi.fn(async () => null),
+      dispose: vi.fn(),
+    };
+    const sessionView: CallSessionView = {
+      call_id: 'call_ios_01',
+      conversation_id: 'conv_ios_01',
+      ws_path: '/v1/chat-app/conversations/conv_ios_01/calls/call_ios_01/ws',
+      model: 'minicpm-o-5_5',
+      node: 'omni',
+      status: 'active',
+      state: 'listening',
+      epoch: 0,
+      mode: 'video',
+      voice: null,
+      thinking: true,
+      tools_enabled: true,
+      video_enabled: true,
+      speak_tool_cues: true,
+      tts_available: true,
+      audio_in: true,
+      protocol_version: CALL_PROTOCOL_VERSION,
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      turns: [],
+    };
+    const backend = {
+      kind: 'remote' as const,
+      startCall: vi.fn(async () => sessionView),
+      getCall: vi.fn(async () => sessionView),
+      cancelCall: vi.fn(async () => ({ call_id: 'call_ios_01', epoch: 1, state: 'listening' })),
+      endCall: vi.fn(async () => ({ ...sessionView, status: 'ended', state: 'ended' as const })),
+      callWsUrl: vi.fn((p: string) => `wss://example.test${p}`),
+    } as unknown as ChatBackend;
+
+    const ctrl = new CallSessionController({
+      backend,
+      createSocket: () => socket,
+      createAudio: (cbs) => {
+        audioCbs = cbs;
+        return audio;
+      },
+      createCapture: () => capture,
+      pingIntervalMs: 0,
+      echoTailMs: 650,
+      now: () => fakeNow,
+    });
+
+    await ctrl.start('conv_ios_01', { mode: 'audio', video_enabled: false });
+    // Synchronous iOS Safari user-gesture audio unlock ran during start()
+    expect(unlockPlayback).toHaveBeenCalled();
+    expect(ctrl.snapshot.autoBargeIn).toBe(false);
+
+    socket.onopen?.();
+    // Server starts speaking turn on epoch 1 and streams 24 kHz TTS audio
+    socket.emitServerJson({ type: 'turn.start', turn_id: 't1', epoch: 1, user_message_id: 'u1', has_audio: true, frames_attached: 0 });
+    socket.emitServerJson({ type: 'state', state: 'speaking', epoch: 1 });
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(960, 0.2, 440, TTS_SAMPLE_RATE)));
+    expect(ctrl.snapshot.assistantAudioActive).toBe(true);
+    const flushesBeforeEcho = audio.flushed;
+
+    // Simulate loud speaker echo hitting iPhone mic for 800 ms (8 x 100ms frames at ~0.25 RMS)
+    const loudEcho = sineInt16(1600, 0.35);
+    for (let i = 0; i < 8; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(loudEcho);
+    }
+
+    // Must NOT self-interrupt (no turn.cancel, no flush, no mic audio uploaded)
+    expect((socket.sentText as { type?: string }[]).some((m) => m.type === 'turn.cancel')).toBe(false);
+    expect(audio.flushed).toBe(flushesBeforeEcho);
+    expect(socket.sentBinary).toHaveLength(0);
+
+    // Server finishes turn cleanly, then final TTS audio buffer ends on iPhone
+    socket.emitServerJson({
+      type: 'turn.done',
+      turn_id: 't1',
+      epoch: 1,
+      assistant_message_id: 'a1',
+      text: 'Full sentence completed.',
+      reasoning: '',
+      tool_calls: [],
+      interrupted: false,
+      ttfa_ms: 400,
+      tts_rtf: 0.49,
+    });
+    socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
+    audioCbs.onPlaybackChange?.(false);
+
+    // Trailing room reverb / iOS hardware buffer echo during 650 ms cooldown must NOT start a phantom turn
+    for (let i = 0; i < 5; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(loudEcho);
+    }
+    for (let i = 0; i < 8; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(silenceInt16(1600));
+    }
+    expect((socket.sentText as { type?: string }[]).some((m) => m.type === 'input.commit')).toBe(false);
+    expect(socket.sentBinary).toHaveLength(0);
+
+    // After echo-tail cooldown passes, real user speech commits cleanly!
+    fakeNow += 200;
+    for (let i = 0; i < 3; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(sineInt16(1600, 0.2));
+    }
+    for (let i = 0; i < 8; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(silenceInt16(1600));
+    }
+    await Promise.resolve();
+    expect(socket.sentBinary.length).toBeGreaterThan(0);
+    expect((socket.sentText as { type?: string }[]).some((m) => m.type === 'input.commit')).toBe(true);
+
+    // Now test headphone autoBargeIn mode with relative outputRms echo rejection
+    ctrl.setAutoBargeIn(true);
+    socket.sentText.length = 0;
+    socket.emitServerJson({ type: 'turn.start', turn_id: 't2', epoch: 2, user_message_id: 'u2', has_audio: true, frames_attached: 0 });
+    socket.emitServerJson({ type: 'state', state: 'speaking', epoch: 2 });
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(960, 0.2, 440, TTS_SAMPLE_RATE))); // outputRms = 0.18 -> threshold = 0.252
+
+    // Echo below 1.4 * outputRms (~0.14 RMS) must NOT barge in even with autoBargeIn enabled
+    for (let i = 0; i < 6; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(sineInt16(1600, 0.2));
+    }
+    expect((socket.sentText as { type?: string }[]).some((m) => m.type === 'turn.cancel')).toBe(false);
+
+    // Strong close-mic human speech (~0.42 RMS > 0.252) sustained >= 320 ms barges in cleanly
+    for (let i = 0; i < 4; i++) {
+      fakeNow += 100;
+      ctrl.handleMicChunk(sineInt16(1600, 0.6));
+    }
+    expect((socket.sentText as { type?: string }[]).some((m) => m.type === 'turn.cancel')).toBe(true);
+    expect(ctrl.snapshot.micSpeaking).toBe(true);
+
+    await ctrl.end();
   });
 });

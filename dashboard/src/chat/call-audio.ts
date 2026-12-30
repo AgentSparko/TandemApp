@@ -141,6 +141,7 @@ export interface CallAudioCallbacks {
 }
 
 export interface CallAudioController {
+  unlockPlayback?(): void;
   startMic(deviceId?: string): Promise<void>;
   stopMic(): void;
   setMicMuted(muted: boolean): void;
@@ -402,19 +403,42 @@ export class CallAudioEngine implements CallAudioController {
 
   // ---- 24 kHz Gapless TTS Playback ------------------------------------------------------------
 
+  /** Synchronously create and unlock the playback AudioContext inside a user gesture (critical for iOS Safari). */
+  unlockPlayback(): void {
+    const ctx = this.ensurePlaybackContext();
+    if (!ctx) return;
+    try {
+      // Prime iOS Safari WebKit audio output synchronously within the user tap
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate || TTS_SAMPLE_RATE);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(this.playGain ?? ctx.destination);
+      src.start(0);
+    } catch {
+      /* ignore */
+    }
+  }
+
   private ensurePlaybackContext(): AudioContext | null {
     if (this.playCtx) {
-      if (this.playCtx.state === 'suspended') void this.playCtx.resume().catch(() => undefined);
+      if (this.playCtx.state !== 'running') void this.playCtx.resume().catch(() => undefined);
       return this.playCtx;
     }
     try {
-      const ctx = createAudioContext(TTS_SAMPLE_RATE);
+      // Use the device's native hardware sample rate (e.g. 48 kHz on iOS) instead of forcing 24 kHz
+      // so playback does not conflict with the 48 kHz microphone AudioSession on iOS Safari.
+      const ctx = createAudioContext();
       const gain = ctx.createGain();
       gain.gain.value = this.speakerMuted ? 0 : this.volume;
       gain.connect(ctx.destination);
+      ctx.onstatechange = () => {
+        if (this.playCtx === ctx && this.playing && ctx.state !== 'running') {
+          void ctx.resume().catch(() => undefined);
+        }
+      };
       this.playCtx = ctx;
       this.playGain = gain;
-      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+      if (ctx.state !== 'running') void ctx.resume().catch(() => undefined);
       return ctx;
     } catch {
       return null;
@@ -430,15 +454,15 @@ export class CallAudioEngine implements CallAudioController {
     if (!floats.length) return;
 
     const buffer = ctx.createBuffer(1, floats.length, sr);
-    buffer.copyToChannel(floats as Float32Array<ArrayBuffer>, 0);
+    buffer.getChannelData(0).set(floats);
 
     const node = ctx.createBufferSource();
     node.buffer = buffer;
     node.connect(this.playGain);
 
     const now = ctx.currentTime;
-    // Small 15 ms cushion on first chunk of a burst, then exact gapless back-to-back scheduling
-    const startAt = this.nextStartTime > now ? this.nextStartTime : now + 0.015;
+    // 45 ms cushion on the first chunk of a burst prevents iOS Safari underruns, then exact gapless scheduling
+    const startAt = this.nextStartTime > now + 0.005 ? this.nextStartTime : now + 0.045;
     this.nextStartTime = startAt + buffer.duration;
 
     this.activeNodes.add(node);
