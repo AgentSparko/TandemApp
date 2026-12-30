@@ -210,12 +210,18 @@ class Engine:
         return h
 
     def request(self, method: str, path: str, body: bytes | None = None,
-                headers: dict | None = None, timeout: float = 10.0) -> tuple[int, object]:
+                headers: dict | None = None, timeout: float = 10.0, *, on_connect=None) -> tuple[int, object]:
         conn = self._conn(timeout)
         try:
             h = self._headers(headers)
             if body is not None:
                 h["Content-Type"] = "application/json"
+            if on_connect is not None:
+                # Let background work yield before sending, or interrupt a blocked
+                # read via the raw socket even if getresponse() detaches it.
+                conn.connect()
+                if not on_connect(conn.sock):
+                    return 0, None
             conn.request(method, self.prefix + path, body=body, headers=h)
             r = conn.getresponse()
             raw = r.read()
@@ -233,9 +239,12 @@ class Engine:
             return 0, None
 
     def post_json(self, path: str, obj, headers: dict | None = None,
-                  timeout: float = 30.0) -> tuple[int, object]:
+                  timeout: float = 30.0, *, on_connect=None) -> tuple[int, object]:
         try:
-            return self.request("POST", path, json.dumps(obj).encode(), headers, timeout)
+            body = json.dumps(obj).encode()
+            if on_connect is None:
+                return self.request("POST", path, body, headers, timeout)
+            return self.request("POST", path, body, headers, timeout, on_connect=on_connect)
         except (OSError, http.client.HTTPException):
             return 0, None
 

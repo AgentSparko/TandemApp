@@ -3002,6 +3002,48 @@ describe('Safari Continuity Camera acquisition and refresh', () => {
     await ctrl.end();
   });
 
+  it.each(['OverconstrainedError', 'NotFoundError'])('diagnoses zero inputs on %s and recovers mic then camera on devicechange', async name => {
+    const { getUserMedia } = audioBrowser();
+    vi.stubGlobal('document', undefined);
+    const devices: { kind: string; deviceId: string }[] = [];
+    const enumerateDevices = vi.fn(async () => devices);
+    const media = Object.assign(new EventTarget(), { getUserMedia, enumerateDevices });
+    vi.stubGlobal('navigator', { mediaDevices: media });
+    getUserMedia.mockRejectedValue(new DOMException('Unavailable', name));
+    const { backend, socket } = makeSessionRig();
+    const ctrl = new CallSessionController({ backend, createSocket: () => socket, pingIntervalMs: 0 });
+    const start = ctrl.start('conv_01');
+    await vi.advanceTimersByTimeAsync(600);
+    await start;
+    socket.onopen?.();
+    const hint = 'If using iPhone Continuity Camera, keep your iPhone locked nearby or connected by USB, then tap Retry.';
+    expect(ctrl.snapshot).toMatchObject({
+      micNotice: `No microphone detected. ${hint}`, mediaNotice: `No camera detected. ${hint}`,
+      micReady: false, cameraOn: false, canRetryCamera: true,
+    });
+
+    devices.push({ kind: 'audioinput', deviceId: 'mic' }, { kind: 'videoinput', deviceId: 'cam' });
+    let finishMic!: (stream: MediaStream) => void;
+    getUserMedia.mockClear().mockImplementationOnce(() => new Promise(resolve => { finishMic = resolve; }))
+      .mockResolvedValueOnce(makeFakeStream('video').stream);
+    media.dispatchEvent(new Event('devicechange'));
+    media.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getUserMedia.mock.calls).toEqual([[{ audio: processing }]]);
+    finishMic(makeFakeStream('audio').stream);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(ctrl.snapshot).toMatchObject({
+      mics: [{ deviceId: 'mic' }], cameras: [{ deviceId: 'cam' }],
+      micNotice: null, mediaNotice: null, micReady: true, cameraOn: true, canRetryCamera: false,
+    });
+    await ctrl.end();
+    enumerateDevices.mockClear();
+    media.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(enumerateDevices).not.toHaveBeenCalled();
+  });
+
   it('retries bare video once after 300 ms, then offers Retry camera and clears the notice on recovery', async () => {
     const { TandemCallStage } = await import('../src/chat/call-stage');
     const { backend, socket, audio } = makeSessionRig();

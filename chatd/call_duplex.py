@@ -71,6 +71,8 @@ def configure(call, settings=None):
         if failed:
             failed.close()
         prefs.update(call_mode="turn_based", mode_notice=_FALLBACK)
+    with call.lock:
+        call.manager.memory.notify_activity(call)
     if call.ended:
         if call.duplex:
             call.duplex.close()

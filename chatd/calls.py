@@ -968,7 +968,10 @@ class CallSession:
                     self.progress.last_input = time.monotonic()
                     if getattr(self._inflight_turns.get(self.epoch), "notification", False):
                         self.cancel_turn(origin="barge_in")
+                    first_chunk = not self._mic_buf
                     self._mic_buf.extend(pcm)
+                    if first_chunk:
+                        self.manager.memory.notify_activity(self)
                     if len(self._mic_buf) > MAX_TURN_AUDIO_BYTES:
                         excess = (len(self._mic_buf) - MAX_TURN_AUDIO_BYTES + 1) & ~1
                         del self._mic_buf[:excess]
@@ -1093,6 +1096,7 @@ class CallSession:
         with self.lock:
             if clear_audio:
                 self._mic_buf.clear()
+                self.manager.memory.notify_activity(self)
             if clear_video:
                 self._media_clear_gen += 1
                 self._video_ring.clear()
@@ -1113,6 +1117,7 @@ class CallSession:
             failure = {"code": result["state"], "message": message, "availability": result}
         with self.lock:
             self._mic_buf.clear()
+            self.manager.memory.notify_activity(self)
             self._video_ring.clear()
             epoch = self.epoch
         if commit_id is not None:
@@ -1285,6 +1290,7 @@ class CallSession:
             else:
                 skip = False
                 self.ended = True
+                self.manager.memory.notify_activity(self)
                 bridge, self.duplex = self.duplex, None
                 self._clear_location()
                 # Kept workers may outlive this session. Release uncommitted media now.
@@ -1347,6 +1353,16 @@ class CallSession:
 
     # ------------------------------------------------------------------ turn initiation
     def _commit_input(self, obj: dict) -> None:
+        # Cover model admission as well as inference, including text-only turns.
+        with self.lock:
+            self.manager.memory.notify_activity(self, committing=True)
+        try:
+            self._start_turn(obj)
+        finally:
+            with self.lock:
+                self.manager.memory.notify_activity(self)
+
+    def _start_turn(self, obj: dict) -> None:
         commit_received = time.monotonic()
         self.progress.last_input = commit_received
         commit_id = obj.get("commit_id") if isinstance(obj.get("commit_id"), str) else None
@@ -1698,6 +1714,7 @@ class CallSession:
                     self._inflight_turns.pop(turn.epoch, None)
                 if self._active_turn is turn:
                     self._active_turn = None
+                self.manager.memory.notify_activity(self)
 
     def _run_turn_inner(self, turn: _TurnContext) -> None:
         conv = self.svc.conv(self.conversation_id)
@@ -3196,6 +3213,7 @@ class CallManager:
         self.tasks.stop(cid)
 
     def shutdown(self) -> None:
+        self.memory.shutdown()
         with self.lock:
             sessions = list(self.by_id.values())
         for sess in sessions:

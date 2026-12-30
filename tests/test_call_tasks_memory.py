@@ -11,6 +11,7 @@ import pytest
 
 from test_chatd_calls import _call_stream, _in_process_call
 from chatd.call_tasks import Progress
+from chatd.call_wire import encode_mic_audio
 from chatd.service import ApiError
 from chatd.tools import BY_NAME, ToolError
 
@@ -203,6 +204,7 @@ def test_progress_budget_and_speech_suppression():
 
 def test_transcription_is_async_linked_and_prefix_stable(live):
     svc, call, tasks, events = live
+    svc.calls.memory.idle_delay_s = 0
     requests, audio = [], []
     hold = threading.Event()
 
@@ -250,6 +252,90 @@ def test_transcription_is_async_linked_and_prefix_stable(live):
     assert "copper" in str(requests[1]["messages"][1:])
     svc.purge(cid)
     assert not svc.store.all("SELECT * FROM call_memory_events")
+
+
+def test_asr_waits_through_back_to_back_turns_and_flushes_on_end(live):
+    svc, call, _, events = live
+    memory = svc.calls.memory
+    assert memory.idle_delay_s == 4
+    memory.idle_delay_s = .12
+    started = threading.Event()
+    held = Held()
+    call._enqueue_tts = lambda *a: None
+    streams = iter([_call_stream(["First"]), held])
+    svc.engine.stream = lambda *a, **k: next(streams)
+
+    def transcribe(*args, **kwargs):
+        started.set()
+        return 200, {"choices": [{"message": {"content": "Transcribed"}}]}
+
+    svc.engine.post_json = transcribe
+    call._handle_binary(encode_mic_audio(1, bytes(6400)))
+    call._commit_input({})
+    call._turn_thread.join(2)
+    assert memory.pending and not started.is_set()
+    call._handle_binary(encode_mic_audio(2, bytes(6400)))
+    assert not started.wait(.18)  # grace expired while still recording
+    call._commit_input({})
+    assert held.open.wait(2)
+    assert not started.wait(.18)  # live turn, mic buffer already consumed
+    memory.idle_delay_s = 60
+    held.release.set()
+    call._turn_thread.join(2)
+    assert len(memory.pending) == 2 and not started.is_set()
+    call.end()
+    assert started.wait(1)
+    wait_for(lambda: memory.thread is None)
+    assert len([e for e in events if e["type"] == "turn.transcript"]) == 2
+
+
+def test_shutdown_wakes_deferred_asr_without_transcribing(live):
+    svc, call, _, _ = live
+    memory = svc.calls.memory
+    memory.idle_delay_s = 60
+    requests = []
+    svc.engine.post_json = lambda *a, **k: requests.append(True)
+    svc.engine.stream = lambda *a, **k: _call_stream(["First"])
+    call._enqueue_tts = lambda *a: None
+    call._handle_binary(encode_mic_audio(1, bytes(6400)))
+    call._commit_input({})
+    call._turn_thread.join(2)
+    worker = memory.thread
+    assert worker and memory.pending
+    svc.shutdown()
+    worker.join(1)
+    assert not worker.is_alive() and not memory.pending and not requests
+
+
+def test_speech_interrupts_asr_socket_then_retries_after_idle(live):
+    import http.client
+    import socket
+
+    svc, call, _, events = live
+    memory = svc.calls.memory
+    memory.idle_delay_s = .05
+    call._enqueue_tts = lambda *a: None
+    svc.engine.stream = lambda *a, **k: _call_stream(["First"])
+    # Exercise the actual JSON client while it waits for response headers.
+    del svc.engine.post_json
+    client, server = socket.socketpair()
+    server.settimeout(2)
+    conn = http.client.HTTPConnection(svc.engine.host)
+    conn.connect = lambda: setattr(conn, "sock", client)
+    svc.engine._conn = lambda timeout: conn
+    with server, client:
+        call._handle_binary(encode_mic_audio(1, bytes(6400)))
+        call._commit_input({})
+        call._turn_thread.join(2)
+        assert server.recv(65536).startswith(b"POST /chat-engine/v1/chat/completions")
+        svc.engine.post_json = lambda *a, **kw: (200, {"choices": [{"message": {"content": "Idle"}}]})
+        call._handle_binary(encode_mic_audio(2, bytes(6400)))
+        while server.recv(65536):
+            pass
+        assert memory.pending
+        call._handle_media_clear({"audio": True})
+        wait_for(lambda: memory.thread is None)
+        assert [e["text"] for e in events if e["type"] == "turn.transcript"] == ["Idle"]
 
 
 def test_foreground_returns_while_worker_is_busy(live):
@@ -334,6 +420,7 @@ def test_proactive_summary_uses_call_speech_without_chat_turn(live):
 
 def test_memory_windows_recency_and_unavailable_asr(live):
     svc, call, _, events = live
+    svc.calls.memory.idle_delay_s = 0
     call._enqueue_tts = lambda *a: None
     svc.engine.stream = lambda *a, **k: _call_stream(["Confirmed"])
     cid = call.conversation_id

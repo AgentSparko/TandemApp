@@ -186,8 +186,26 @@ function emptyBars(): number[] {
   return new Array<number>(12).fill(0);
 }
 
-function cameraWarning(err: unknown) {
-  const diagnostic = checkMediaSupport() ?? diagnoseMediaError(err, 'camera');
+async function inputDiagnostic(err: unknown, what: 'camera' | 'microphone') {
+  const name = (err as DOMException | null)?.name;
+  if (name === 'OverconstrainedError' || name === 'NotFoundError') {
+    // Safari can reject even bare constraints when Continuity Camera disappears.
+    const kind = what === 'camera' ? 'videoinput' : 'audioinput';
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (!devices.some(d => d.kind === kind)) {
+        return {
+          kind: 'device_not_found',
+          message: `No ${what} detected. If using iPhone Continuity Camera, keep your iPhone locked nearby or connected by USB, then tap Retry.`,
+        };
+      }
+    } catch { /* Enumeration unavailable. Keep the original capture diagnostic. */ }
+  }
+  return diagnoseMediaError(err, what);
+}
+
+async function cameraWarning(err: unknown) {
+  const diagnostic = checkMediaSupport() ?? await inputDiagnostic(err, 'camera');
   return {
     mediaNotice: diagnostic.message,
     canRetryCamera: !['permission_denied', 'unsupported', 'insecure_context'].includes(diagnostic.kind),
@@ -263,6 +281,7 @@ export class CallSessionController {
   private readonly createAudio: () => CallAudioController;
   private micState: MicState | null = null;
   private startingMic = false;
+  private mediaWork = Promise.resolve();
   private preferredMic?: string;
   private approximate = false;
   private locationGeneration = 0;
@@ -648,7 +667,8 @@ export class CallSessionController {
     }
 
     // Best-effort media initialization: failures show an actionable banner without blocking text-in + audio-out
-    await this.initLocalMedia(view.video_enabled && this.snap.vision);
+    this.mediaWork = this.initLocalMedia(view.video_enabled && this.snap.vision);
+    await this.mediaWork;
     return view;
   }
 
@@ -660,6 +680,7 @@ export class CallSessionController {
       return;
     }
     // Both tracks may share one Continuity Camera session. Open them in sequence.
+    navigator.mediaDevices.addEventListener?.('devicechange', this.onDeviceChange);
     const generation = this.admissionGeneration;
     if (this.snap.audioIn) await this.startMicrophone();
     if (this.ended || generation !== this.admissionGeneration) return;
@@ -677,15 +698,37 @@ export class CallSessionController {
     }
   }
 
+  private onDeviceChange = () => {
+    // Serialize bursts of device notifications behind initial acquisition.
+    const generation = this.admissionGeneration;
+    const active = () => !this.ended && generation === this.admissionGeneration;
+    this.mediaWork = this.mediaWork.then(async () => {
+      if (!active()) return;
+      const devices = await this.capture.listDevices().catch(() => null);
+      if (!devices || !active()) return;
+      this.patch(devices);
+      if (devices.mics.length && this.snap.audioIn && this.snap.micNotice) {
+        await this.startMicrophone();
+      }
+      const s = this.snap;
+      if (active() && devices.cameras.length && s.videoEnabled && s.vision && !s.cameraOn &&
+          s.mediaNotice && s.canRetryCamera && !this.switchingCamera) {
+        await this.startCamera();
+      }
+    });
+  };
+
   private async startCamera(): Promise<void> {
     const generation = this.videoGen;
     try {
       await this.capture.startCamera();
       if (!this.ended && generation === this.videoGen && (this.capture.activeStream || this.capture.cameraStream)) {
         this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+        if (this.capture.cameraStream && this.snap.canRetryCamera) this.patch({ mediaNotice: null, cameraOn: true });
       }
     } catch (err) {
-      if (!this.ended && generation === this.videoGen) this.patch(cameraWarning(err));
+      const warning = await cameraWarning(err);
+      if (!this.ended && generation === this.videoGen) this.patch(warning);
     }
   }
 
@@ -701,9 +744,10 @@ export class CallSessionController {
       this.micState ??= 'ready';
       this.patch({});
     } catch (err) {
+      const diagnostic = await inputDiagnostic(err, 'microphone');
       if (this.ended || audio !== this.audio) return;
       this.micState = 'ended';
-      this.patch({ micNotice: diagnoseMediaError(err, 'microphone').message });
+      this.patch({ micNotice: diagnostic.message });
     } finally {
       if (audio === this.audio) this.startingMic = false;
     }
@@ -837,6 +881,7 @@ export class CallSessionController {
 
   /** Idempotent terminal cleanup of mic, camera/screen, timers, VAD buffers, and WebSocket. */
   private disposeMediaAndSocket(): void {
+    if (typeof navigator !== 'undefined') navigator.mediaDevices?.removeEventListener?.('devicechange', this.onDeviceChange);
     this.duplex = undefined;
     this.locationGeneration++;
     clearTimeout(this.locationTimer);
@@ -1655,8 +1700,9 @@ export class CallSessionController {
       });
       this.updateSettings({ video_enabled: true });
     } catch (err) {
+      const warning = await cameraWarning(err);
       if (this.ended || generation !== this.videoGen) return;
-      this.patch({ ...cameraWarning(err), cameraOn: false });
+      this.patch({ ...warning, cameraOn: false });
     }
   }
 
@@ -1694,6 +1740,7 @@ export class CallSessionController {
         this.sendVideoCleared(true);
       }
     } catch (err) {
+      const warning = await cameraWarning(err);
       this.switchingCamera = false;
       if (this.ended) return;
       const hasVideo = Boolean(this.capture.activeStream || this.capture.cameraStream || this.capture.screenStream);
@@ -1702,7 +1749,7 @@ export class CallSessionController {
         screenOn: Boolean(this.capture.screenStream),
         selectedCameraId: this.capture.cameraDeviceId,
         videoEnabled: hasVideo,
-        ...cameraWarning(err),
+        ...warning,
       });
       if (hasVideo) {
         this.sendJson({ type: 'media.clear', video: true });
