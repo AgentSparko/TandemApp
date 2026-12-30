@@ -225,9 +225,11 @@ def external_start(port: int, proc: Path = Path("/proc")) -> tuple[int, float] |
         try:
             if os.path.basename(os.readlink(entry / "exe")) != "tengine_serve":
                 continue
-            args = (entry / "cmdline").read_bytes().split(b"\0")[1:]
+            args = [a for a in (entry / "cmdline").read_bytes().split(b"\0")[1:] if a]
             ports = [args[i + 1] if arg == b"--port" else arg[7:]
                      for i, arg in enumerate(args) if arg == b"--port" or arg.startswith(b"--port=")]
+            if not ports and len(args) >= 2 and not args[0].startswith(b"-") and args[1].isdigit():
+                ports = [args[1]]
             if ports != [str(port).encode()]:
                 continue
             fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()

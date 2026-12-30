@@ -411,7 +411,10 @@ def test_external_engine_process_requires_matching_executable_port_and_live_stat
     monkeypatch.setattr(engines, "health", lambda e: None)
     assert engines.view_one(engine)["state"] == "starting"
     assert engines.view_one(engine)["startup_age_s"] == 164
-    for args in (b"tengine_serve\0--port=81230\0", b"tengine_serve\0--other-port=8123\0"):
+    (pid / "cmdline").write_bytes(b"tengine_serve\0/models/omni\x008123\0--host\x000.0.0.0\0")
+    assert engines.view_one(engine)["state"] == "starting"
+    for args in (b"tengine_serve\0--port=81230\0", b"tengine_serve\0--other-port=8123\0",
+                 b"tengine_serve\0/models/omni\x0081230\0", b"tengine_serve\0--host\x008123\0"):
         (pid / "cmdline").write_bytes(args)
         assert engines.view_one(engine)["state"] == "down"
     (pid / "cmdline").write_bytes(b"tengine_serve\0--port=8123\0")

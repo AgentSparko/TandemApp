@@ -52,7 +52,7 @@ from chatd.tools import PathError, Result, ToolError
 MAX_CALL_TOOL_STEPS = 6
 MAX_CALL_IMAGES = 6          # Strict ceiling well below engine SRV_MAX_IMGS = 16
 MAX_ACTIVE_TURN_FRAMES = 1   # Single freshest keyframe on active turn for low-latency ViT prefill
-MAX_PRIOR_TURN_FRAMES = 4    # Prior visual keyframes retained in sliding window
+MAX_PRIOR_TURN_FRAMES = 0    # Keep text history, send only the current frame
 MAX_CALL_AUDIOS = 1          # Current turn only; never resend historical audio blobs
 MAX_HISTORY_MESSAGES = 24    # Recent branch text history carried into live calls
 VIDEO_RING_MAX = 4
@@ -337,6 +337,31 @@ def enforce_multimodal_limits(
     return cleaned
 
 
+def _compact_call_schema(schema: dict) -> dict:
+    """Shorten documentation only, leaving shared tool definitions and literal values intact."""
+    def compact(node):
+        if isinstance(node, list):
+            return [compact(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        result = node.copy()
+        for key, value in node.items():
+            if key == "description" and isinstance(value, str):
+                line = re.split(r"\n|(?<=[.!?])\s+", value.strip(), maxsplit=1)[0]
+                line = " ".join(line.split())
+                if len(line) > 120:
+                    line = line[:121].rsplit(" ", 1)[0][:120]
+                result[key] = line
+            elif key in ("properties", "patternProperties", "definitions", "$defs", "dependentSchemas"):
+                result[key] = {name: compact(item) for name, item in value.items()}
+            elif key in ("function", "parameters", "items", "prefixItems", "additionalProperties",
+                         "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contains"):
+                result[key] = compact(value)
+        return result
+
+    return compact(schema)
+
+
 def _voice_system_prompt(*, has_video: bool, has_audio: bool, tools_enabled: bool,
                          tool_names: list[str], base_prompt: str | None = None) -> str:
     parts: list[str] = []
@@ -351,20 +376,15 @@ def _voice_system_prompt(*, has_video: bool, has_audio: bool, tools_enabled: boo
         f"You can {' and '.join(sense_bits)}. " if sense_bits else ""
     )
     voice_block = (
-        "You are in a live real-time voice call. "
+        "You are in a live voice call. "
         + sense_line
-        + "Respond naturally, directly, and concisely for spoken conversation. "
-        "Keep answers clear and conversational; avoid verbose markdown formatting, tables, "
-        "raw URLs, or long code blocks unless explicitly requested."
+        + "Answer greetings and simple questions immediately in one or two short sentences. "
+        "Speak naturally in the user's language. Skip lengthy deliberation for simple requests. "
+        "For complex tasks, reason through the steps and explain the result clearly. "
+        "Avoid markdown, URLs and code unless requested."
     )
     if tools_enabled and tool_names:
-        voice_block += (
-            " You have full access to your tools ("
-            + ", ".join(tool_names[:20])
-            + ") and may think and invoke tools whenever live information, workspace files, "
-            "or actions help answer accurately. Before calling a tool, you may briefly say one "
-            "short natural sentence letting the user know."
-        )
+        voice_block += " Use the available tools as needed, including multiple steps for complex tasks."
     parts.append(voice_block)
     return "\n\n".join(parts)
 
@@ -1515,6 +1535,7 @@ class CallSession:
         full_text_chunks: list[str] = []
         full_reasoning_chunks: list[str] = []
         tool_call_summaries: list[dict] = []
+        active_b64_frames: list[str] = []
         error_code: str | None = None
         error_message: str | None = None
 
@@ -1536,10 +1557,12 @@ class CallSession:
                 else []
             )
             tools_by_name = {t.name: t for t in active_tools}
-            tool_schemas = [t.openai() for t in active_tools] if active_tools else None
+            original_schemas = [t.openai() for t in active_tools]
+            tool_schemas = [_compact_call_schema(schema) for schema in original_schemas] or None
             turn.mark("tools_resolved_ms")
             if tool_schemas:
                 turn.telemetry.update(tool_schema_count=len(tool_schemas),
+                                      tool_schema_original_bytes=len(dumps(original_schemas).encode()),
                                       tool_schema_bytes=len(dumps(tool_schemas).encode()))
 
             messages, active_b64_frames = self._build_messages(
@@ -1549,17 +1572,6 @@ class CallSession:
                 model_info=model_info,
                 tool_names=[t.name for t in active_tools],
             )
-
-            # Track the newest frame from this turn for visual continuity on subsequent turns,
-            # unless media.clear(video=True) or video disable occurred after capture.
-            if active_b64_frames:
-                with self.lock:
-                    if (
-                        self._media_clear_gen == turn.video_gen
-                        and not turn.cancel_event.is_set()
-                        and not self.ended
-                    ):
-                        self._recent_turn_frames.append((user_mid, active_b64_frames[-1]))
 
             # 3. Multi-step LLM streaming + tool-calling loop
             for step in range(1, MAX_CALL_TOOL_STEPS + 1):
@@ -2007,6 +2019,10 @@ class CallSession:
         with self.lock:
             still_current = (self._active_turn is turn)
             if still_current:
+                if (MAX_PRIOR_TURN_FRAMES and turn_status == "completed" and active_b64_frames
+                        and self._media_clear_gen == turn.video_gen and not self.ended
+                        and not turn.cancel_event.is_set()):
+                    self._recent_turn_frames.append((user_mid, active_b64_frames[-1]))
                 self._active_turn = None
             cur_epoch = self.epoch
 
@@ -2192,13 +2208,11 @@ class CallSession:
             body["tools"] = tool_schemas
             body["parallel_tool_calls"] = True
 
-        effort = settings.get("effort") or "auto"
         effort_off = model_info.get("effort_off")
         levels = model_info.get("effort_levels") or []
         if turn.thinking:
             body["chat_template_kwargs"] = {"enable_thinking": True}
-            if effort != "auto":
-                body["reasoning_effort"] = render.nearest_effort(effort, levels)
+            body["reasoning_effort"] = render.nearest_effort("low", levels)
         else:
             if effort_off:
                 body["reasoning_effort"] = effort_off

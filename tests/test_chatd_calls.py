@@ -455,9 +455,20 @@ def test_clause_chunker_hard_flush_without_punctuation():
     text = " ".join(f"word{i}" for i in range(22)) + " "
     out = ch.feed(text)
     assert len(out) == 1
-    assert len(out[0].split()) == 18
-    rest = ch.flush()
-    assert rest == ["word18 word19 word20 word21"]
+    assert len(out[0].split()) == 10
+    assert ch.flush() == [" ".join(text.split()[10:])]
+    ch = ClauseChunker()
+    clauses = ch.feed("word " * 34 + "last. ")
+    assert [len(c.split()) for c in clauses] == [10, 22]
+    assert ch.flush() == ["word word last."]
+
+
+def test_short_greeting_streams_without_trailing_space():
+    ch = ClauseChunker()
+    assert ch.feed("Hallo! Wie geht es") == []
+    assert ch.feed(" dir?") == ["Hallo! Wie geht es dir?"]
+    assert ch.flush() == []
+    assert ClauseChunker().feed("Hallo! Wie geht es dir?") == ["Hallo! Wie geht es dir?"]
 
 
 def test_clause_chunker_strips_tool_call_tags_and_cues():
@@ -652,7 +663,11 @@ def test_live_call_thinking_content_and_streaming_tts():
             assert len(turn_bins) >= 1
             assert all(k == BIN_TTS_AUDIO for k, _ in turn_bins)
             assert all(p["epoch"] == tstart["epoch"] and p["sample_rate"] == 24000 for _, p in turn_bins)
-            assert sum(len(p["pcm"]) for _, p in turn_bins) == 2880 * 2
+            # Each clause gets a separate 2,880-sample mock WAV.
+            assert [r["input"] for r in eng.speech_requests] == [
+                "Hello there, I can hear you and see your desk", "clearly today.",
+            ]
+            assert sum(len(p["pcm"]) for _, p in turn_bins) == 2 * 2880 * 2
 
             # Verify outgoing LLM payload carried valid input_audio WAV + JPEG image_url
             req = eng.chat_requests[-1]
@@ -973,11 +988,12 @@ def test_20_turn_sliding_multimodal_window_never_exceeds_limits():
                         continue
                     for p in content:
                         if p.get("type") == "image_url":
+                            assert i == last_user_i
                             total_images += 1
                         elif p.get("type") == "input_audio":
                             assert i == last_user_i, f"turn {idx}: historical input_audio leaked at msg {i}"
                             total_audios += 1
-                assert total_images <= 6, f"turn {idx}: {total_images} images exceeded cap 6"
+                assert total_images == 1, f"turn {idx}: expected only the current frame"
                 assert total_audios == 1, f"turn {idx}: expected exactly 1 audio part, got {total_audios}"
         finally:
             ws.close()
@@ -2841,6 +2857,83 @@ def _call_stream(chunks):
     return SimpleNamespace(events=events, close=lambda: None)
 
 
+def test_call_compact_tools_preserve_schema_and_permissions(tmp_path):
+    from chatd.store import dumps
+
+    svc, cid, _ = _in_process_call(tmp_path)
+    events, requests = [], []
+    params = {"type": "object", "required": ["description"], "properties": {
+        "description": {"type": "string", "enum": ["One. Two.", "Three"]},
+        "region": {"type": "array", "items": {"type": "string", "description": "Region. More detail."}},
+    }, "additionalProperties": False, "default": {"description": "Keep. Exactly."}}
+    schemas = [{"type": "function", "function": {
+        "name": f"lookup_{i}", "description": "Look up a record. Extra details.\nMore examples.",
+        "parameters": params,
+    }} for i in range(41)]
+    original = dumps(schemas)
+    tools = [SimpleNamespace(name=s["function"]["name"], description="", risk="ask", source={},
+                             openai=lambda s=s: s) for s in schemas]
+    svc.tools_for = lambda *a: tools
+
+    def stream(body, *args, **kwargs):
+        requests.append(json.loads(body))
+        return _call_stream([])
+
+    svc.engine.stream = stream
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": True, "thinking": False})["call_id"]]
+        session._send_json = events.append
+        session._commit_input({"text": "test"})
+        session._turn_thread.join(timeout=3)
+        done, = [e for e in events if e["type"] == "turn.done"]
+        req, = requests
+        assert req["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "reasoning_effort" not in req and "lookup_0" not in req["messages"][0]["content"]
+        assert done["telemetry"]["tool_schema_count"] == len(req["tools"]) == 41
+        assert done["telemetry"]["tool_schema_original_bytes"] == len(original.encode())
+        assert done["telemetry"]["tool_schema_bytes"] == len(dumps(req["tools"]).encode()) < len(original.encode())
+        assert dumps(schemas) == original and all(t.risk == "ask" for t in tools)
+        expected = json.loads(original)
+        for s in expected:
+            s["function"]["description"] = "Look up a record."
+            s["function"]["parameters"]["properties"]["region"]["items"]["description"] = "Region."
+        assert req["tools"] == expected
+    finally:
+        svc.close()
+
+
+def test_failed_and_interrupted_video_turns_never_store_frames(tmp_path, monkeypatch):
+    from chatd import calls
+
+    assert calls.MAX_PRIOR_TURN_FRAMES == 0 and calls.MAX_ACTIVE_TURN_FRAMES == 1
+    # Exercise the completion guard even with capacity to retain a frame.
+    monkeypatch.setattr(calls, "MAX_PRIOR_TURN_FRAMES", 2)
+    svc, cid, _ = _in_process_call(tmp_path)
+    events = []
+
+    def fail(body, *args, **kwargs):
+        raise RuntimeError("stream failed")
+
+    def interrupt(body, *args, **kwargs):
+        session.cancel_turn()
+        return _call_stream([])
+
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
+        session._send_json = events.append
+        for seq, handler in enumerate((fail, interrupt), 1):
+            svc.engine.stream = handler
+            session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
+            session._commit_input({"text": "test", "include_video": True})
+            session._turn_thread.join(timeout=3)
+            assert not session._recent_turn_frames
+        done = [e for e in events if e["type"] == "turn.done"]
+        assert [e["status"] for e in done] == ["error", "interrupted"]
+        assert all(e["telemetry"]["current_images"] == 1 for e in done)
+    finally:
+        svc.close()
+
+
 def test_call_turn_telemetry_on_wire_and_in_stats(tmp_path, monkeypatch):
     svc, cid, _ = _in_process_call(tmp_path)
     events, requests, spoken = [], [], []
@@ -2916,7 +3009,9 @@ def test_call_turn_telemetry_on_wire_and_in_stats(tmp_path, monkeypatch):
         assert requests[-1]["stream_options"] == {"include_usage": True}
         assert requests[-1]["tools"] == [schema] and t["tool_schema_count"] == 1
         assert t["tool_schema_bytes"] == len(json.dumps([schema], ensure_ascii=False, separators=(",", ":")).encode())
-        assert (t["current_images"], t["prior_images"], t["audio_bytes"]) == (1, 1, 256)
+        assert (t["current_images"], t["prior_images"], t["audio_bytes"]) == (1, 0, 256)
+        assert requests[-1]["reasoning_effort"] == "low"
+        assert any(m["role"] == "assistant" and m["content"] == answer for m in requests[-1]["messages"])
         assert spoken == [answer, answer] and t["clauses_synthesized"] == 1
         assert (t["first_clause_words"], t["first_clause_chars"]) == (3, len(answer))
         assert (t["prompt_tokens"], t["cached_tokens"], t["completion_tokens"], t["reasoning_tokens"]) == (123, 75, 10, 0)

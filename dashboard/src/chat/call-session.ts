@@ -160,6 +160,7 @@ export interface CallSessionDeps {
 }
 
 const WS_OPEN = 1;
+const TTS_NOTICE = 'Speech is unavailable. Read the reply in the transcript.';
 const PRE_ROLL_CHUNKS = 4; // 400 ms covers the 320 ms headphone barge-in detector.
 const COMMIT_ACK_MS = 10_000;
 const CAPTURE_BUDGET_MS = 250;
@@ -977,6 +978,7 @@ export class CallSessionController {
         this.patch({
           epoch: msg.epoch,
           activeTurnId: msg.turn_id,
+          ...(this.snap.mediaNotice === TTS_NOTICE ? { mediaNotice: null } : {}),
           telemetry: { outputUnderruns: 0, ...telemetry, turnId: msg.turn_id },
           phase: 'thinking',
           detail: null,
@@ -1147,7 +1149,7 @@ export class CallSessionController {
         }
         this.advanceEpoch(msg.epoch);
         if (msg.code === 'tts_error' || msg.code === 'tts_invalid_audio') {
-          this.patch({ epoch: msg.epoch, mediaNotice: 'Speech is unavailable. Read the reply in the transcript.' });
+          this.patch({ epoch: msg.epoch, mediaNotice: TTS_NOTICE });
           return;
         }
         this.patch({

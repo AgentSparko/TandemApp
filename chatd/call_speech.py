@@ -120,20 +120,18 @@ def _has_incomplete_tail(text: str) -> int:
 class ClauseChunker:
     """Incrementally consumes streamed assistant `content` deltas and emits clean spoken clauses.
 
-    - First clause target: 6-14 words (flush on `. ! ? ; : \\n` or `,` once >= 6 words, or
-      hard-flush at 18 words) for minimal time-to-first-audio.
-    - Subsequent clauses: 15-28 words on sentence boundaries (comma fallback >= 24 words,
-      hard-flush at 36 words).
+    - Start speaking after 3 words at a natural break, or after 10 complete words.
+    - Later clauses prefer sentence boundaries from 10 words and stop at 22 words.
     - Suppresses fenced code blocks (```...``` / ~~~...~~~), XML/tool/thinking blocks
       (`<think>...</think>`, `<tool_call>...</tool_call>`, etc.), raw HTML/XML tags, markdown
       formatting markers, and raw URLs (replaced with clean hostnames).
     """
 
-    FIRST_MIN_WORDS = 6
-    FIRST_HARD_WORDS = 18
-    NEXT_MIN_WORDS = 15
-    NEXT_COMMA_WORDS = 24
-    NEXT_HARD_WORDS = 36
+    FIRST_MIN_WORDS = 3
+    FIRST_HARD_WORDS = 10
+    NEXT_MIN_WORDS = 10
+    NEXT_COMMA_WORDS = 16
+    NEXT_HARD_WORDS = 22
 
     def __init__(self) -> None:
         self.reset()
@@ -291,7 +289,7 @@ class ClauseChunker:
 
         # 1. Scan for natural punctuation / newline boundaries in `view`
         cut_pos = self._find_boundary(view, min_w=min_w, first=not self.first_emitted, final=final)
-        if cut_pos is not None:
+        if cut_pos is not None and _word_count(clean_speakable_text(view[:cut_pos])) <= hard_w:
             raw = self._buf[:cut_pos]
             self._buf = self._buf[cut_pos:].lstrip(" \t\n")
             cleaned = clean_speakable_text(raw)
@@ -351,18 +349,18 @@ class ClauseChunker:
                 continue
             if ch in ".!?;:":
                 nxt = view[idx + 1] if idx + 1 < n else ""
-                # Require trailing whitespace/closing-quote+whitespace (or end on final)
+                # A first question or exclamation can finish on the last streamed character.
                 if nxt and nxt in "\"')]}":
                     after = view[idx + 2] if idx + 2 < n else ""
                     if after and not after.isspace():
                         continue
-                    if not after and not final:
+                    if not after and not final and not (first and ch in "!?"):
                         continue
                     end_pos = idx + 2
                 else:
                     if nxt and not nxt.isspace():
                         continue
-                    if not nxt and not final:
+                    if not nxt and not final and not (first and ch in "!?"):
                         continue
                     end_pos = idx + 1
                 if ch == ".":
@@ -393,6 +391,8 @@ class ClauseChunker:
                 continue
             prefix = clean_speakable_text(view[:idx + 1])
             wc = _word_count(prefix)
+            if wc > self.NEXT_HARD_WORDS:
+                break
             if wc >= min_w and _HAS_WORD_RE.search(prefix):
                 best = idx + 1
                 if wc >= self.NEXT_COMMA_WORDS:

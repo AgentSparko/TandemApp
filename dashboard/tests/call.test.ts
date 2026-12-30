@@ -2147,6 +2147,17 @@ describe('Turn ownership, acknowledgement, and local playback', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('clears a stale speech notice when the next turn starts', async () => {
+    const { ctrl, socket } = await connected();
+    start(socket, 'first', 1);
+    socket.emitServerJson({ type: 'turn.error', turn_id: 'first', epoch: 1, code: 'tts_error', message: 'failed' });
+    expect(ctrl.snapshot.mediaNotice).toContain('Speech');
+    done(socket, 'first', 1, false);
+    start(socket, 'second', 2);
+    expect(ctrl.snapshot.mediaNotice).toBeNull();
+    await ctrl.end();
+  });
+
   it('keeps new ownership and live UI when an interrupted turn finishes at the same or higher epoch', async () => {
     const { ctrl, socket } = await connected();
     start(socket, 'old', 1);
