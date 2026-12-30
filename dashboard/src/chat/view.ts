@@ -1083,7 +1083,6 @@ export class QseChat extends LightElement {
       .conversationId=${cid}
       .audioRuntime=${this.callAudio}
       .defaultModel=${c?.settings.model ?? this.caps?.defaults.model ?? ''}
-      .defaultThinking=${c?.settings.thinking ?? this.caps?.defaults.thinking ?? true}
       .minimized=${this.callMinimized}
       @call-minimize=${(e: CustomEvent<{ minimized: boolean }>) => (this.callMinimized = Boolean(e.detail.minimized))}
       @call-closed=${() => this.closeCall()}

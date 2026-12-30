@@ -6,8 +6,10 @@ export interface VadOptions {
   speechThreshold?: number;
   /** Sustained speech duration (ms) before firing onSpeechStart. Default 160 ms. */
   speechMinMs?: number;
-  /** Sustained silence duration (ms) after speech before firing onSpeechEnd. Default 700 ms. */
+  /** Sustained silence duration (ms) after speech before firing onSpeechEnd. Default 1250 ms. */
   silenceEndMs?: number;
+  /** Shorter utterances are cleared instead of committed by the session. Default 320 ms. */
+  minUtteranceMs?: number;
   /** Higher RMS threshold (0..1) required to trigger barge-in while assistant speaks. Default 0.085. */
   bargeInThreshold?: number;
   /** Sustained speech duration (ms) above bargeInThreshold to fire onBargeIn. Default 320 ms. */
@@ -35,6 +37,7 @@ export interface VadFrameResult {
   rms: number;
   bars: number[];
   speaking: boolean;
+  finishing: boolean;
   speechStarted: boolean;
   speechEnded: boolean;
   bargedIn: boolean;
@@ -68,11 +71,12 @@ export function computeMeterBars(pcm: Int16Array | Float32Array, sampleRate = 16
   const len = pcm.length;
   if (!len || sampleRate <= 0) return bars;
   const win = Math.min(len, 256);
-  const step = Math.max(1, Math.floor(len / win));
+  // Keep the original sample rate. Striding across a long frame shifts the probe frequencies.
+  const offset = Math.floor((len - win) / 2);
   const inv = pcm instanceof Int16Array ? 1 / 32768 : 1;
   // Quick energy gate so pure silence stays exact 0
   let peak = 0;
-  for (let i = 0; i < len; i += step) {
+  for (let i = offset; i < offset + win; i++) {
     const a = Math.abs(pcm[i] * inv);
     if (a > peak) peak = a;
   }
@@ -85,17 +89,16 @@ export function computeMeterBars(pcm: Int16Array | Float32Array, sampleRate = 16
     const coeff = 2 * Math.cos(omega);
     let s1 = 0;
     let s2 = 0;
-    let used = 0;
-    for (let i = 0; i < len && used < win; i += step, used++) {
+    for (let i = 0; i < win; i++) {
       // Hann taper reduces spectral leakage across adjacent bars
-      const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * used) / Math.max(1, win - 1));
-      const x = pcm[i] * inv * w;
+      const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, win - 1));
+      const x = pcm[offset + i] * inv * w;
       const s0 = x + coeff * s1 - s2;
       s2 = s1;
       s1 = s0;
     }
     const power = Math.max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
-    const mag = Math.sqrt(power) / Math.max(1, used * 0.5);
+    const mag = Math.sqrt(power) / Math.max(1, win * 0.5);
     // Log-compressed perceptual scaling onto [0, 1]
     const norm = Math.log1p(mag * 38) / Math.log1p(12);
     bars[b] = Math.max(0, Math.min(1, norm));
@@ -106,7 +109,9 @@ export function computeMeterBars(pcm: Int16Array | Float32Array, sampleRate = 16
 export class VoiceActivityDetector {
   private readonly speechThreshold: number;
   private readonly speechMinMs: number;
-  private readonly silenceEndMs: number;
+  private silenceEndMs: number;
+  readonly minUtteranceMs: number;
+  private noiseFloor = 0.008;
   private readonly bargeInThreshold: number;
   private readonly bargeInMinMs: number;
   private readonly barCount: number;
@@ -125,7 +130,8 @@ export class VoiceActivityDetector {
     this.opts = opts;
     this.speechThreshold = opts.speechThreshold ?? 0.022;
     this.speechMinMs = opts.speechMinMs ?? 160;
-    this.silenceEndMs = opts.silenceEndMs ?? 700;
+    this.silenceEndMs = opts.silenceEndMs ?? 1250;
+    this.minUtteranceMs = opts.minUtteranceMs ?? 320;
     this.bargeInThreshold = opts.bargeInThreshold ?? 0.085;
     this.bargeInMinMs = opts.bargeInMinMs ?? 320;
     this.barCount = opts.bars ?? 12;
@@ -134,6 +140,14 @@ export class VoiceActivityDetector {
 
   get speaking(): boolean {
     return this.inSpeech;
+  }
+
+  get finishing(): boolean {
+    return this.inSpeech && this.silenceAccumMs >= 250;
+  }
+
+  setSilenceEndMs(ms: number): void {
+    this.silenceEndMs = ms;
   }
 
   get rms(): number {
@@ -145,6 +159,7 @@ export class VoiceActivityDetector {
   }
 
   reset(): void {
+    this.noiseFloor = 0.008;
     this.inSpeech = false;
     this.speechAccumMs = 0;
     this.silenceAccumMs = 0;
@@ -169,7 +184,7 @@ export class VoiceActivityDetector {
   process(pcm: Int16Array | Float32Array, sampleRate = 16000, proc: VadProcessOptions = {}): VadFrameResult {
     const rms = computeRms(pcm);
     const frameMs = sampleRate > 0 ? (pcm.length / sampleRate) * 1000 : 0;
-    const rawBars = computeMeterBars(pcm, sampleRate, this.barCount);
+    const rawBars = computeMeterBars(pcm, sampleRate, Math.max(12, this.barCount));
     for (let i = 0; i < this.barCount; i++) {
       const target = rawBars[i];
       // Fast attack, smooth release
@@ -179,11 +194,13 @@ export class VoiceActivityDetector {
     }
     this.lastRms = rms;
     const barsOut = this.bars;
-    this.opts.onLevel?.(rms, barsOut);
-
     let speechStarted = false;
     let speechEnded = false;
     let bargedIn = false;
+    const result = () => {
+      this.opts.onLevel?.(rms, barsOut);
+      return { rms, bars: barsOut, speaking: this.inSpeech, finishing: this.finishing, speechStarted, speechEnded, bargedIn };
+    };
 
     const assistantSpeaking = Boolean(proc.assistantSpeaking);
     const enabled = proc.enabled !== false;
@@ -197,7 +214,7 @@ export class VoiceActivityDetector {
         this.bargeInFired = false;
         this.inSpeech = false;
         this.utteranceMs = 0;
-        return { rms, bars: barsOut, speaking: false, speechStarted, speechEnded, bargedIn };
+        return result();
       }
       // Voice barge-in mode (e.g. headphones): require sustained energy well above both the
       // absolute barge-in threshold and the assistant's current playback output RMS.
@@ -216,21 +233,24 @@ export class VoiceActivityDetector {
         this.bargeInAccumMs = Math.max(0, this.bargeInAccumMs - frameMs);
         if (this.bargeInAccumMs === 0) this.bargeInFired = false;
       }
-      return { rms, bars: barsOut, speaking: this.inSpeech, speechStarted, speechEnded, bargedIn };
+      return result();
     }
 
     // Not in assistant-speaking state: clear barge-in latch
     this.bargeInAccumMs = 0;
     this.bargeInFired = false;
 
-    if (!enabled) {
-      return { rms, bars: barsOut, speaking: this.inSpeech, speechStarted, speechEnded, bargedIn };
-    }
+    if (!enabled) return result();
 
-    const releaseThreshold = this.speechThreshold * 0.85;
+    const effectiveStart = Math.max(this.speechThreshold, this.noiseFloor * 2.8);
+    // Use this frame's raw bands, so meter decay cannot prolong a speech segment.
+    const voice = Math.max(...rawBars.slice(1, 10)) >= 0.14;
 
     if (!this.inSpeech) {
-      if (rms >= this.speechThreshold) {
+      if (rms < effectiveStart) {
+        this.noiseFloor = Math.min(0.035, Math.max(0.002, this.noiseFloor + 0.06 * (rms - this.noiseFloor)));
+      }
+      if (rms >= effectiveStart && voice) {
         this.speechAccumMs += frameMs;
         if (this.speechAccumMs >= this.speechMinMs) {
           this.inSpeech = true;
@@ -245,7 +265,7 @@ export class VoiceActivityDetector {
       }
     } else {
       this.utteranceMs += frameMs;
-      if (rms >= releaseThreshold) {
+      if (rms >= effectiveStart * 0.72 && voice) {
         this.silenceAccumMs = 0;
       } else {
         this.silenceAccumMs += frameMs;
@@ -261,6 +281,6 @@ export class VoiceActivityDetector {
       }
     }
 
-    return { rms, bars: barsOut, speaking: this.inSpeech, speechStarted, speechEnded, bargedIn };
+    return result();
   }
 }

@@ -28,6 +28,14 @@ const TTS_HDR_BYTES = 9; // 1 + 4 + 4
 // ---- REST & capabilities types ----------------------------------------------------------------
 
 export type CallLiveState = 'listening' | 'thinking' | 'tool_running' | 'speaking' | 'error' | 'ended';
+export type TurnPace = 'fast' | 'balanced' | 'patient';
+export type DuplexSensitivity = 'responsive' | 'balanced' | 'patient';
+export interface TurnSettings {
+  turn_pace?: TurnPace;
+  duplex_sensitivity?: DuplexSensitivity;
+}
+
+type CallConfig = { type: 'call.config' } & TurnSettings;
 
 export interface CallCapabilities {
   enabled: boolean;
@@ -64,7 +72,7 @@ interface DelegationOptions {
   delegation_enabled?: boolean;
   progress_mode?: 'quiet' | 'important' | 'conversational';
 }
-export interface CallStartOptions extends DelegationOptions {
+export interface CallStartOptions extends DelegationOptions, TurnSettings {
   preferred_mic_id?: string | null;
   preferred_speaker_id?: string | null;
   approximate?: boolean;
@@ -114,7 +122,7 @@ export interface CallWaiting {
   availability: CallAvailability;
 }
 
-export interface CallSessionView extends DelegationOptions {
+export interface CallSessionView extends DelegationOptions, TurnSettings {
   preferred_mic_id?: string | null;
   preferred_speaker_id?: string | null;
   approximate?: boolean;
@@ -174,6 +182,7 @@ export interface CallTask {
 }
 
 export type CallClientMsg =
+  | CallConfig
   | { type: 'task.cancel'; task_id: string }
   | { type: 'call.playback'; active: boolean }
   | ({ type: 'location.reply'; id?: string } & LocationResult)
@@ -235,11 +244,13 @@ export interface CallServerTelemetry {
 }
 
 export type CallServerMsg =
+  | CallConfig
+  | { type: 'turn.ignored'; reason: 'silence'; commit_id?: string; epoch?: number }
   | { type: 'call.tasks'; tasks: CallTask[] }
   | { type: 'task.update' | 'task.done'; task: CallTask }
   | { type: 'turn.transcript'; user_message_id: string; text: string; speech_ts: number; transcribed_at: number }
   | { type: 'location.request'; id: string; mode: LocationMode }
-  | {
+  | (TurnSettings & {
       type: 'session.ready';
       call_mode?: CallMode;
       aec_mode?: AecMode;
@@ -262,7 +273,7 @@ export type CallServerMsg =
       tts_available: boolean;
       available_tools?: CallAvailableTool[];
       protocol_version: number;
-    }
+    })
   | DuplexEvent
   | { type: 'state'; state: CallLiveState; epoch: number; detail?: string }
   | { type: 'turn.start'; commit_id?: string; turn_id: string; epoch: number; user_message_id: string; has_audio: boolean; frames_attached: number }

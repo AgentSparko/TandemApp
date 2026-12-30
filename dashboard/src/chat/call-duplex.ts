@@ -4,6 +4,8 @@ import { int16ToLeBytes, MAX_VIDEO_FRAME_BYTES, MIC_SAMPLE_RATE } from './call-w
 export type CallMode = 'turn_based' | 'full_duplex';
 export const callModes = [['turn_based', 'Turn-based'], ['full_duplex', 'Full-duplex (Realtime)']];
 export const aecModes = [['auto', 'Auto'], ['on', 'Always on'], ['off', 'Off']];
+export const turnPaces = [['fast', 'Snappy (0.8s)'], ['balanced', 'Balanced (1.25s)'], ['patient', 'Patient (1.8s)']];
+export const duplexSensitivities = [['responsive', 'Responsive'], ['balanced', 'Balanced'], ['patient', 'Patient']];
 
 export type DuplexEvent =
   | { type: 'duplex.state' | 'duplex.unit_done'; state?: 'listening' | 'speaking' | 'tool_call' | 'paused';

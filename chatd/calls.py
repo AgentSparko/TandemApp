@@ -4,6 +4,7 @@ mid-call tool calling with spoken continuity cues, and instant barge-in cancella
 REST routes (mounted in `chatd/http.py`):
   POST   /conversations/{id}/calls                  Start a live call session
   GET    /conversations/{id}/calls/{call_id}        Inspect session state & turns
+  PATCH  /conversations/{id}/calls/{call_id}        Update live call preferences
   DELETE /conversations/{id}/calls/{call_id}        End a live call cleanly
   POST   /conversations/{id}/calls/{call_id}/cancel Trigger immediate barge-in cancel
   GET    /conversations/{id}/calls/{call_id}/ws     Upgrade to binary + JSON WS (protocol v2)
@@ -33,6 +34,8 @@ from chatd.call_speech import (
     _CJK,
     _CJK_SOFT,
     _spoken_units,
+    analyze_pcm16,
+    normalize_quiet_pcm16,
     pcm16_to_wav,
     raw_pcm16_chunks,
     spoken_tool_cue,
@@ -66,6 +69,7 @@ VIDEO_RING_MAX = 4
 READ_PARALLEL = 4
 PERMISSION_TIMEOUT_S = 120.0
 _CALL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_LIVE_MODES = ("input_mode", "interruption_mode", "location_mode", "turn_pace", "duplex_sensitivity")
 
 
 def _turn_totals(turns):
@@ -385,25 +389,23 @@ def _voice_system_prompt(*, has_video: bool, has_audio: bool, tools_enabled: boo
     parts: list[str] = []
     if base_prompt and base_prompt.strip():
         parts.append(base_prompt.strip())
-    sense_bits = []
-    if has_video:
-        sense_bits.append("see the user's live camera or screen frames")
+    rules = ["You're in a live call. Speak naturally in the user's language. "
+             "Answer simple questions immediately and briefly. Avoid markdown, URLs and code unless asked."]
     if has_audio:
-        sense_bits.append("hear the user's voice")
-    sense_line = (
-        f"You can {' and '.join(sense_bits)}. " if sense_bits else ""
-    )
-    voice_block = (
-        "You are in a live voice call. "
-        + sense_line
-        + "Answer greetings and simple questions immediately in one or two short sentences. "
-        "Speak naturally in the user's language. Skip lengthy deliberation for simple requests. "
-        "For complex tasks, reason through the steps and explain the result clearly. "
-        "Avoid markdown, URLs and code unless requested."
-    )
-    if tools_enabled and tool_names:
-        voice_block += " Use the available tools as needed, including multiple steps for complex tasks."
-    parts.append(voice_block)
+        rules.append("Always answer what the user actually asks in their voice. If audio is unclear, "
+                     "silent or just background noise, briefly ask them to repeat instead of guessing "
+                     "or describing the camera.")
+    if has_video:
+        rules.append("Use camera or screen frames only as passive context when the user refers to "
+                     "something visible ('this', 'look', 'what am I holding?', 'what do you see?'). "
+                     "Never narrate their chair, clothes, room, background or people unprompted.")
+    if tools_enabled and "get_client_location" in tool_names:
+        rules.append("For 'near me', nearby restaurants, local weather, or directions, "
+                     "call get_client_location first before searching the web.")
+    if tools_enabled and "delegate_task" in tool_names:
+        rules.append("For coding, file edits, bash, or heavy research, call delegate_task to run "
+                     "a background worker while we keep talking.")
+    parts.append(" ".join(rules))
     return "\n\n".join(parts)
 
 
@@ -588,6 +590,7 @@ class _TurnContext:
         self.tools_enabled = tools_enabled
         self.text = text
         self.pcm = pcm
+        self.audio_stats = None
         self.frames = frames
         self.include_video = include_video
         self.video_gen = video_gen
@@ -898,6 +901,11 @@ class CallSession:
         if ws is not None and not ws.closed:
             ws.send_json(obj)
 
+    def _announce_ready(self, **fields) -> None:
+        payload = dict(self._session_ready_payload(), **fields)
+        self._send_json(payload)
+        self._send_json(dict(payload, type="call.ready"))
+
     def _emit_state(self, state: str, epoch: int, detail: str | None = None) -> None:
         with self.lock:
             if self.ended or epoch != self.epoch:
@@ -926,7 +934,7 @@ class CallSession:
                 old_ws.close()
 
             call_duplex.configure(self)
-            self._send_json(self._session_ready_payload())
+            self._announce_ready()
             if self.preferences.get("delegation_enabled"):
                 self._send_json({"type": "call.tasks", "tasks": self.manager.tasks.status(self, full=True)})
             self._emit_state("listening", self.epoch)
@@ -1012,7 +1020,7 @@ class CallSession:
         elif mtype == "turn.cancel":
             origin = obj.get("origin")
             self.cancel_turn(origin=origin if origin in ("barge_in", "new_turn") else "user_interrupt")
-        elif mtype == "call.settings":
+        elif mtype in ("call.settings", "call.config"):
             self._update_settings(obj)
         elif mtype == "media.clear":
             self._handle_media_clear(obj)
@@ -1127,6 +1135,8 @@ class CallSession:
         return None
 
     def _update_settings(self, obj: dict) -> None:
+        from chatd.service import OMNI_MODES
+
         req = obj["model"].strip() if isinstance(obj.get("model"), str) else ""
         selection = self._check_model(req) if req else None
         if req and not selection:
@@ -1134,9 +1144,11 @@ class CallSession:
         if selection:
             self.manager.catalog(selection[0], selection[1])
         with self.lock:
-            if obj.get("location_mode") in ("off", "ask", "call"):
-                self._clear_location()
-                self.preferences["location_mode"] = obj["location_mode"]
+            for key in _LIVE_MODES:
+                if obj.get(key) in OMNI_MODES[key]:
+                    if key == "location_mode":
+                        self._clear_location()
+                    self.preferences[key] = obj[key]
             if "thinking" in obj and obj["thinking"] is not None:
                 self.thinking = bool(obj["thinking"])
             if "tools" in obj and obj["tools"] is not None:
@@ -1172,6 +1184,9 @@ class CallSession:
             "WHERE id = ?",
             (model_s, voice_s, thinking_i, tools_i, self.id),
         )
+        if self.ws is None and self.duplex is None and self.preferences.get("call_mode") == "full_duplex":
+            # A REST patch before WS attachment must not open a realtime engine connection.
+            return
         call_duplex.configure(self, obj)
 
     def _handle_permission_reply(self, obj: dict) -> None:
@@ -1309,6 +1324,8 @@ class CallSession:
                     "reason": reason,
                     "node": self.node,
                     "epoch": self.epoch,
+                    "turn_pace": self.preferences.get("turn_pace", "balanced"),
+                    "duplex_sensitivity": self.preferences.get("duplex_sensitivity", "balanced"),
                     "video_enabled": self.video_enabled,
                     "speak_tool_cues": self.speak_tool_cues,
                     "tts_available": self.tts_available,
@@ -1384,6 +1401,25 @@ class CallSession:
         if busy:
             self.cancel_turn(emit_listening=False, origin="new_turn" if text else "barge_in")
 
+        # Gate the committed clip before model admission, epoch allocation or persistence.
+        with self.lock:
+            if self.ended:
+                return
+            pcm = bytes(self._mic_buf)
+            self._mic_buf.clear()
+            epoch = self.epoch
+        stats = None
+        if pcm and not text:
+            stats = analyze_pcm16(pcm)
+            if ((stats["voiced_ms"] < 200 and stats["peak"] < 0.04)
+                    or (stats["rms"] < 0.0035 and stats["peak"] < 0.03)):
+                with self.lock:
+                    self._video_ring.clear()
+                self._send_json({"type": "turn.ignored", "reason": "silence", "epoch": epoch,
+                                 **({"commit_id": commit_id} if commit_id else {})})
+                self._emit_state("listening", epoch)
+                return
+
         selection = self._check_model(self.model, commit_id)
         if not selection:
             return
@@ -1399,8 +1435,6 @@ class CallSession:
             else:
                 self.voice = selection[0].get("default_voice") or "default"
             self.model_meta, self.tts_model, self.tts_available = selection
-            pcm = bytes(self._mic_buf)
-            self._mic_buf.clear()
             include_video = (
                 bool(obj["include_video"])
                 if "include_video" in obj and obj["include_video"] is not None
@@ -1454,6 +1488,11 @@ class CallSession:
                 video_gen=video_gen,
                 commit_received=commit_received,
             )
+            if stats is not None:
+                turn.telemetry.update(audio_rms=round(stats["rms"], 4),
+                                      audio_peak=round(stats["peak"], 4),
+                                      audio_voiced_ms=stats["voiced_ms"])
+            turn.audio_stats = stats
             turn.speech_backend = self.model_meta.get("speech_backend", (self.node, turn.tts_model))
             turn.stream_pcm = self.model_meta.get("speech_streaming") is not False
             self._active_turn = turn
@@ -2381,35 +2420,36 @@ class CallSession:
                 if combined:
                     messages.append({"role": "assistant", "content": combined})
 
-        # Active user turn message (audio ONLY here + latest 1-2 keyframes)
+        # Put speech before visual context. Keep the original PCM for memory's own gate.
         attach_audio = bool(audio_in_ok and turn.pcm)
         user_parts: list[dict] = []
         if turn.text:
             user_parts.append({"type": "text", "text": turn.text})
-        elif attach_audio and active_b64_frames:
-            user_parts.append({
-                "type": "text",
-                "text": "Respond naturally to the user's spoken audio and the attached live video frame(s).",
-            })
         elif attach_audio:
-            user_parts.append({"type": "text", "text": "Respond naturally to the user's spoken audio."})
+            cue = "Answer the user's spoken message directly."
+            if active_b64_frames:
+                cue += " Use the attached camera frame only if relevant to what they asked."
+            user_parts.append({"type": "text", "text": cue})
+        elif turn.pcm:
+            user_parts.append({"type": "text", "text": "Audio unavailable. Ask the user to repeat in text."})
         elif active_b64_frames:
             user_parts.append({"type": "text", "text": "Describe or respond to the attached live video frame(s)."})
         else:
             user_parts.append({"type": "text", "text": "[Media input omitted: unsupported by selected model]"})
 
-        for b64 in active_b64_frames:
-            user_parts.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-            })
-
         if attach_audio:
-            wav_bytes = pcm16_to_wav(turn.pcm, sample_rate=MIC_SAMPLE_RATE, channels=1)
+            pcm = normalize_quiet_pcm16(turn.pcm, stats=turn.audio_stats) if not turn.text else turn.pcm
+            wav_bytes = pcm16_to_wav(pcm, sample_rate=MIC_SAMPLE_RATE, channels=1)
             wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
             user_parts.append({
                 "type": "input_audio",
                 "input_audio": {"data": wav_b64, "format": "wav"},
+            })
+
+        for b64 in active_b64_frames:
+            user_parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
             })
 
         if len(user_parts) == 1 and user_parts[0]["type"] == "text":
@@ -3136,6 +3176,8 @@ class CallManager:
             "state": "ended" if row["status"] in ("ended", "interrupted") else "listening",
             "epoch": epoch,
             "mode": row["mode"],
+            "turn_pace": stats_d.get("turn_pace", "balanced"),
+            "duplex_sensitivity": stats_d.get("duplex_sensitivity", "balanced"),
             "voice": row["voice"],
             "thinking": bool(row["thinking"]),
             "tools_enabled": bool(row["tools_enabled"]),
@@ -3151,6 +3193,20 @@ class CallManager:
             "stats": {**stats_d, **_turn_totals(turns)},
             "turns": [_turn_row_view(r) for r in turns],
         }
+
+    def patch(self, cid: str, call_id: str, body: dict) -> dict:
+        from chatd.service import ApiError, OMNI_MODES
+
+        self.svc.conv(cid)
+        with self.lock:
+            session = self.by_id.get(call_id)
+        if session is None or session.conversation_id != cid or session.ended:
+            raise ApiError(404, "not_found", "no active call session")
+        for key, value in body.items():
+            if key not in _LIVE_MODES or value not in OMNI_MODES[key]:
+                raise ApiError(400, "bad_request", f"Invalid {key}")
+        session._update_settings(body)
+        return session.view()
 
     def end(self, cid: str, call_id: str, *, keep_tasks=False) -> dict:
         from chatd.service import ApiError

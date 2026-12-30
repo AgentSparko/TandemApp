@@ -9,6 +9,7 @@ import base64
 import datetime as _dt
 import http.client
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,39 @@ READ_PARALLEL = 4
 RESULT_SLACK = 512                  # over a result's cap: a read's marker, a sandbox note
 #: SRV-583: the main agent's reads in Agents mode answered from its context when nothing changed
 READ_CACHED = ("read_file", "grep", "glob")
+_CALL_TOOL_LIMIT = 12
+_CALL_BUILTINS = {"get_client_location", "web_search", "web_fetch"}
+_CALL_FILE_SELECTION = _CALL_BUILTINS | {"read_file", "write_file"}
+_CALL_MCP_TOPICS = {"search", "searx", "searxng", "web", "fetch", "weather", "forecast",
+                    "calendar", "location", "maps", "directions"}
+_CALL_MCP_READS = {"get", "list", "read", "find", "lookup", "query", "search", "fetch",
+                   "searx", "searxng", "forecast", "weather", "directions", "geocode"}
+_CALL_MCP_EXCLUDE = {"bash", "shell", "terminal", "sandbox", "exec", "execute", "run", "code",
+                     "git", "github", "gitlab", "filesystem", "file", "files", "patch", "edit",
+                     "write", "render", "preview", "todo", "skill", "package", "create", "add",
+                     "update", "delete", "remove", "send", "cancel", "move", "set", "post", "book"}
+
+
+def _call_mcp_tools(tools, settings, limit):
+    """Prefer explicitly selected tools and servers over globally enabled lookups."""
+    chosen = set(settings.get("mcp") or ())
+    names = set(settings.get("tools") or ())
+    disabled = set(settings.get("tools_off") or ())
+    selected, servers, lookups = [], [], []
+    for tool in tools:
+        name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tool.name).lower()
+        words = set(re.findall(r"[a-z0-9]+", name))
+        if tool.name in disabled or words & _CALL_MCP_EXCLUDE or getattr(tool, "risk", None) in ("exec", "write"):
+            continue
+        if tool.name in names:
+            selected.append(tool)
+        elif (getattr(tool, "source", None) or {}).get("id") in chosen:
+            servers.append(tool)
+        elif words & _CALL_MCP_TOPICS:
+            action = set(re.findall(r"[a-z0-9]+", name.rsplit("__", 1)[-1]))
+            if action & _CALL_MCP_READS or getattr(tool, "side_effects", None) is False:
+                lookups.append(tool)
+    return (selected + servers + lookups)[:limit]
 
 
 def estimated_split(body: dict, ratio: float | None, skills: str | None) -> dict:
@@ -388,7 +422,13 @@ class AgentMixin:
             return [*tools_mod.CALL_TASK_TOOLS, tools_mod.BY_NAME["retrieve_memory"],
                     *(tools_mod.BY_NAME[name] for name in light if name in enabled and
                       (prefs.get(name) or {}).get("enabled") != 0)]
-        if cid and (settings.get("plan_mode") or agents or self.todos(cid)):
+        if settings.get("_call"):
+            # New chats inherit every available built-in. Keep file permissions usable
+            # for a focused per-chat selection without inheriting the coding toolset.
+            if enabled.intersection(tools_mod.BY_NAME) - _CALL_FILE_SELECTION:
+                enabled &= _CALL_BUILTINS
+            enabled.difference_update(settings.get("tools_off") or ())
+        elif cid and (settings.get("plan_mode") or agents or self.todos(cid)):
             enabled.add("todo_write")
         out = [t for t in self.available_builtins() if t.name in enabled and
                (prefs.get(t.name) is None or prefs[t.name]["enabled"] in (None, 1))]
@@ -415,6 +455,11 @@ class AgentMixin:
             # SRV-583: no bash, write_file or edit_file; the todo list and task
             out = [t for t in out if t.name in tools_mod.AGENTS_TOOLS] + [tools_mod.BY_NAME["task"]]
         mcp = getattr(self, "mcp", None)
+        if settings.get("_call"):
+            if mcp is not None:
+                out += _call_mcp_tools(mcp.tools_for(settings, cid if listing else None),
+                                       settings, _CALL_TOOL_LIMIT - len(out))
+            return out
         if mcp is not None:
             out += mcp.tools_for(settings, cid if listing else None)
         owui = getattr(self, "owui", None)

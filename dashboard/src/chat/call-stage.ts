@@ -9,7 +9,7 @@ import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
 import type { CallTask } from './call-wire';
 import type { CallAudioRuntime } from './call-audio-runtime';
-import { callModes, aecModes } from './call-duplex';
+import { callModes, aecModes, turnPaces, duplexSensitivities } from './call-duplex';
 import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
 
@@ -50,6 +50,7 @@ function stateLabel(s: CallSnapshot): string {
       return 'Finishing audio';
     case 'listening':
       if (s.micMuted) return 'Muted';
+      if (s.vadFinishing) return 'Finishing…';
       return s.canListen && (s.inputMode === 'vad' || s.pttActive) ? 'Listening' : 'Ready';
     case 'thinking':
       return 'Thinking';
@@ -97,7 +98,7 @@ export class TandemCallStage extends LightElement {
   @property({ attribute: false }) caps: Capabilities | null = null;
   @property({ type: String }) conversationId = '';
   @property({ type: String }) defaultModel = '';
-  @property({ type: Boolean }) defaultThinking = true;
+  @property({ type: Boolean }) defaultThinking = false;
   @property({ type: Boolean }) minimized = false;
 
   @state() private snap: CallSnapshot | null = null;
@@ -339,6 +340,12 @@ export class TandemCallStage extends LightElement {
     const failed = s.phase === 'error';
     const waiting = s.phase === 'waiting';
     const disabled = ended || failed || waiting || s.phase === 'connecting';
+    const select = <T extends string>(label: string, value: T, options: string[][], change: (v: T) => void) => html`
+      <label class="field cs-setting">${label}
+        <select aria-label=${label} ?disabled=${disabled} @change=${(e: Event) => change((e.target as HTMLSelectElement).value as T)}>
+          ${options.map(([id, title]) => html`<option value=${id} ?selected=${value === id}>${title}</option>`)}
+        </select>
+      </label>`;
     const canShareScreen = typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
     const a = s.availability;
     const preparing = a?.state === 'standby' ? 'The workstation is asleep.'
@@ -594,24 +601,22 @@ export class TandemCallStage extends LightElement {
             </select>
             <small>Applies to next reply</small>
           </label>
-          <label class="field field-block">Location · ${s.locationStatus || s.locationMode}
-            <select aria-label="Location" ?disabled=${disabled} @change=${(e: Event) => ctrl.setLocation((e.target as HTMLSelectElement).value as CallSnapshot['locationMode'])}>
-              <option value="off" ?selected=${s.locationMode === 'off'}>Off</option>
-              <option value="ask" ?selected=${s.locationMode === 'ask'}>Ask every time</option>
-              <option value="call" ?selected=${s.locationMode === 'call'}>Allow for this call</option>
-            </select>
+          <div class="field field-block cs-location">
+            <span>Location: ${{ off: 'Off', ask: 'Ask', call: 'On' }[s.locationMode]}${s.locationStatus ? ' · ' + s.locationStatus : ''}</span>
+            <div class="cs-seg" role="group" aria-label="Location">
+              ${(['off', 'ask', 'call'] as const).map(mode => html`
+                <button type="button" class="cs-seg-btn ${s.locationMode === mode ? 'is-on' : ''}"
+                  aria-pressed=${s.locationMode === mode} ?disabled=${disabled} @click=${() => ctrl.setLocation(mode)}>
+                  ${{ off: 'Off', ask: 'Ask each time', call: 'Allow this call' }[mode]}
+                </button>`)}
+            </div>
             <small>Model + rounded area for OpenStreetMap.</small>
-          </label>
-          <label class="field field-block">Conversation Mode
-            <select ?disabled=${disabled} @change=${(e: Event) => ctrl.updateSettings({ call_mode: (e.target as HTMLSelectElement).value as CallSnapshot['callMode'] })}>
-              ${callModes.map(([id, title]) => html`<option value=${id} ?selected=${s.callMode === id}>${title}</option>`)}
-            </select>
-          </label>
-          <label class="field field-block">Software Echo Cancellation
-            <select ?disabled=${disabled} @change=${(e: Event) => ctrl.updateSettings({ aec_mode: (e.target as HTMLSelectElement).value as CallSnapshot['aecMode'] })}>
-              ${aecModes.map(([id, title]) => html`<option value=${id} ?selected=${s.aecMode === id}>${title}</option>`)}
-            </select>
-          </label>
+          </div>
+          ${select('Turn-end pace', s.turnPace, turnPaces, v => ctrl.setTurnPace(v))}
+          ${s.callMode === 'full_duplex'
+            ? select('Duplex sensitivity', s.duplexSensitivity, duplexSensitivities, v => ctrl.setDuplexSensitivity(v)) : nothing}
+          ${select('Conversation Mode', s.callMode, callModes, call_mode => ctrl.updateSettings({ call_mode }))}
+          ${select('Software Echo Cancellation', s.aecMode, aecModes, aec_mode => ctrl.updateSettings({ aec_mode }))}
           ${secondary}
           ${share}
           ${s.cameraOn ? html`${fit}<label>Camera device ${picker === nothing ? cameraLabel : picker}</label>` : nothing}

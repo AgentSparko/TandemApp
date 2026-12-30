@@ -64,12 +64,15 @@ from chatd.store import Store, dumps
 OMNI_DEFAULTS = {
     "call_mode": "turn_based", "aec_mode": "auto",
     "default_model": "", "default_voice": "default", "input_mode": "vad",
-    "interruption_mode": "speaker_safe", "thinking_default": True, "tools_default": True,
+    "interruption_mode": "speaker_safe", "thinking_default": False, "tools_default": True,
+    "turn_pace": "balanced", "duplex_sensitivity": "balanced",
     "camera_default": True, "location_mode": "off", "preferred_mic_id": None,
     "preferred_speaker_id": None, "background_model": None, "approximate": False,
     "share_chat_location": False, "delegation_enabled": False, "progress_mode": "important",
 }
 OMNI_MODES = {"progress_mode": ("quiet", "important", "conversational"),
+              "turn_pace": ("fast", "balanced", "patient"),
+              "duplex_sensitivity": ("responsive", "balanced", "patient"),
               "input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),
               "location_mode": ("off", "ask", "call")}
 OMNI_MODES.update(call_mode=("turn_based", "full_duplex"), aec_mode=("auto", "on", "off"))

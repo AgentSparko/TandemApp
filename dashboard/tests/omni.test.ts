@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { TemplateResult } from 'lit';
 import { locate } from '../src/chat/call-location';
 import { Omni } from '../src/views/omni';
 import { RemoteChatBackend } from '../src/chat/remote';
@@ -48,6 +49,28 @@ describe('one-shot device location', () => {
 });
 
 describe('Omni & Voice', () => {
+  it('defaults to balanced with Thinking off and PATCHes each rendered turn control independently', async () => {
+    const fetch = vi.fn(async (url: string, init: RequestInit) =>
+      Response.json(url.endsWith('settings') ? JSON.parse(String(init.body || '{}')) : { voices: [] }));
+    vi.stubGlobal('fetch', fetch);
+    const page = new Omni();
+    await page.load();
+    expect(page).toMatchObject({ prefs: { turn_pace: 'balanced', duplex_sensitivity: 'balanced', thinking_default: false } });
+    for (const [label, key, value] of [
+      ['Turn-end pace', 'turn_pace', 'fast'],
+      ['Duplex turn sensitivity', 'duplex_sensitivity', 'patient'],
+    ]) {
+      const panels = page.render().values.find(v => (v as TemplateResult)?.strings?.some(s => s.includes('Call defaults'))) as TemplateResult;
+      const field = panels.values.find(v => (v as TemplateResult)?.values?.includes(label)) as TemplateResult;
+      expect(field.values).toContain(key);
+      const change = field.values[field.strings.findIndex(s => s.endsWith('@change='))] as (e: unknown) => Promise<void>;
+      await change({ target: { value } });
+      expect(fetch).toHaveBeenLastCalledWith('/v1/chat-app/omni/settings',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ [key]: value }) }));
+    }
+    expect(page).toMatchObject({ prefs: { turn_pace: 'fast', duplex_sensitivity: 'patient', thinking_default: false } });
+  });
+
   it.each(['OverconstrainedError', 'NotFoundError'])('tests the default mic after %s on a saved device', async name => {
     const stop = vi.fn();
     const stream = { getTracks: () => [{ stop }] };

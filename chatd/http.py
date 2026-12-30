@@ -76,6 +76,7 @@ ROUTES = [
     ("POST", rf"/conversations/{_ID}/calls", "start_call"),
     ("GET", rf"/conversations/{_ID}/calls/readiness", "call_readiness"),
     ("GET", rf"/conversations/{_ID}/calls/{_ID}", "get_call"),
+    ("PATCH", rf"/conversations/{_ID}/calls/{_ID}", "patch_call"),
     ("DELETE", rf"/conversations/{_ID}/calls/{_ID}", "end_call"),
     ("POST", rf"/conversations/{_ID}/calls/{_ID}/cancel", "cancel_call"),
     ("GET", rf"/conversations/{_ID}/calls/{_ID}/ws", "call_ws"),
@@ -536,6 +537,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_get_call(self, cid, call_id):
         self._json(200, self.svc.calls.get(cid, call_id))
+
+    def r_patch_call(self, cid, call_id):
+        self._json(200, self.svc.calls.patch(cid, call_id, self._body()))
 
     def r_end_call(self, cid, call_id):
         keep = self._body().get("keep_tasks", False)

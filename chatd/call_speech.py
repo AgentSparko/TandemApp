@@ -6,9 +6,12 @@ Standard library only; no external audio dependencies.
 
 from __future__ import annotations
 
+import math
 import re
 import struct
+import sys
 import urllib.parse
+from array import array
 from typing import Iterable, Iterator
 
 # Skip entire blocks for these tags (case-insensitive)
@@ -414,6 +417,50 @@ class ClauseChunker:
 
 
 # ---------------------------------------------------------------------- WAV / PCM16 helpers
+def _pcm_samples(pcm: bytes) -> array:
+    samples = array("h", pcm[:len(pcm) // 2 * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
+
+
+def analyze_pcm16(pcm: bytes, sample_rate: int = 16000) -> dict:
+    """Measure mono little-endian PCM, counting only the actual length of a tail frame."""
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    samples = _pcm_samples(pcm)
+    frame_size = max(1, sample_rate // 50)
+    energy = peak = voiced = 0
+    for offset in range(0, len(samples), frame_size):
+        frame = samples[offset:offset + frame_size]
+        peak = max(peak, max(frame), -min(frame))
+        power = sum(s * s for s in frame)
+        energy += power
+        if power >= len(frame) * (0.014 * 32768) ** 2:
+            voiced += len(frame)
+    return {"rms": math.sqrt(energy / max(1, len(samples))) / 32768,
+            "peak": peak / 32768, "duration_ms": len(samples) * 1000 // sample_rate,
+            "voiced_ms": voiced * 1000 // sample_rate}
+
+
+def normalize_quiet_pcm16(pcm: bytes, *, target_peak: float = 0.45, max_gain: float = 6.0,
+                          stats: dict | None = None) -> bytes:
+    """Use one gain for the whole clip to preserve dynamics. Reuse pre-gate levels if supplied."""
+    if stats is None:
+        stats = analyze_pcm16(pcm)
+    peak = stats["peak"]
+    if stats["voiced_ms"] < 180 or stats["rms"] < 0.004 or not 0.015 <= peak < 0.25:
+        return pcm
+    gain = min(max_gain, target_peak / peak)
+    if gain <= 1:
+        return pcm
+    samples = _pcm_samples(pcm)
+    boosted = array("h", (max(-32768, min(32767, round(s * gain))) for s in samples))
+    if sys.byteorder != "little":
+        boosted.byteswap()
+    return boosted.tobytes()
+
+
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
     """Wrap raw 16-bit signed little-endian PCM bytes in a standard 44-byte RIFF/WAVE header."""
     if sample_rate <= 0:

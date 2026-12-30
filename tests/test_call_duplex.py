@@ -126,6 +126,7 @@ def test_bridge_relay_tools_and_interrupt():
                                                         memory_user=tokens.CHATD_LABEL)
         with closing(Chat(engine_url=f"http://127.0.0.1:{px.port}/chat-engine", engine_key=key)) as c:
             cid = c.new()
+            c.svc.update_settings(cid, {"tools": ["read_file", "write_file"]})
             c.svc.workspace(cid).write("notes.txt", b"sample value 42")
             c.ok("PUT", f"/conversations/{cid}/permission-mode", {"mode": "ask"})
             c.ok("PATCH", "/tools/write_file", {"policy": "ask"})
@@ -142,8 +143,8 @@ def test_bridge_relay_tools_and_interrupt():
                 assert until("session.ready")["call_mode"] == "full_duplex"
                 update = received.get(timeout=3)
                 assert update["type"] == "session.update" and update["voice"] == "default"
-                assert update["tools"] and update["thinking"] and update["system_prompt"]
-                assert update["p_speak_threshold"] == 0.5 and update["max_unit_tokens"] == 24
+                assert update["tools"] and update["thinking"] is False and update["system_prompt"]
+                assert update["p_speak_threshold"] == 0.60 and update["max_unit_tokens"] == 24
                 assert until("duplex.state")["gen_epoch"] == 1
                 client.send_binary(UNIT[:-1])
                 assert "Invalid" in until("duplex.error")["message"]
@@ -195,6 +196,18 @@ def test_bridge_relay_tools_and_interrupt():
                 assert ready["call_mode"] == "full_duplex"
                 assert received.get(timeout=3)["type"] == "session.update"
                 assert until("duplex.state")["gen_epoch"] == ready["epoch"] > 3
+                for sensitivity, threshold in (("responsive", 0.45), ("patient", 0.72), ("balanced", 0.60)):
+                    client.send_json(dict(type="call.config", duplex_sensitivity=sensitivity, turn_pace="fast"))
+                    # The engine can acknowledge session.update before the local ready event.
+                    events = {}
+                    while not {"call.ready", "duplex.state"} <= events.keys():
+                        event = client.collect_until(lambda m: True, timeout=4)[0][-1]
+                        events[event["type"]] = event
+                    ready = events["call.ready"]
+                    assert ready["duplex_sensitivity"] == sensitivity and ready["turn_pace"] == "fast"
+                    assert not ready["restart_duplex"]
+                    assert received.get(timeout=3)["p_speak_threshold"] == threshold
+                    assert events["duplex.state"]["state"] == "listening"
 
 
 def test_audio_passes_same_object_to_ws_writer():

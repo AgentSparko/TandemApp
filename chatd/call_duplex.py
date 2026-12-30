@@ -16,6 +16,7 @@ from proxy.realtime import connect
 # Native headers are little-endian, unlike the turn-based v2 headers.
 _UNIT = struct.Struct("<BIIII")
 _TTS = struct.Struct("<BII")
+_SPEAK_THRESHOLDS = {"responsive": 0.45, "balanced": 0.60, "patient": 0.72}
 _FALLBACK = "Full-duplex is unavailable on this backend. Continuing in turn-based mode."
 
 
@@ -60,7 +61,7 @@ def configure(call, settings=None):
                 raise OSError("Not supported")
             if restart:
                 call.duplex = DuplexBridge(call)
-            if restart or patch.keys() & {"thinking", "tools", "voice"}:
+            if restart or patch.keys() & {"thinking", "tools", "voice", "duplex_sensitivity"}:
                 call.duplex.update()
             prefs.pop("mode_notice", None)
         elif "call_mode" in patch:
@@ -82,7 +83,7 @@ def configure(call, settings=None):
     if settings is None:
         return  # serve_ws announces readiness and starts the receiver after the initial state.
     switched = restart and bool(old or mode == "full_duplex")
-    call._send_json(dict(call._session_ready_payload(), restart_duplex=switched, epoch=call.epoch))
+    call._announce_ready(restart_duplex=switched, epoch=call.epoch)
     if call.duplex and restart:
         call.duplex.start()
 
@@ -141,9 +142,10 @@ class DuplexBridge:
         prompt = prompt_text(settings["prompt_id"]) if prompt_text and settings.get("prompt_id") else None
         system = _voice_system_prompt(has_video=bool(c.model_meta.get("vision")), has_audio=True,
                                       tools_enabled=c.tools_enabled, tool_names=names, base_prompt=prompt)
+        threshold = _SPEAK_THRESHOLDS[c.preferences.get("duplex_sensitivity", "balanced")]
         self.ws.send(1, _json(dict(type="session.update", voice=c._voice_info()["voice"],
                                    system_prompt=_text(system), tools=schemas, thinking=c.thinking,
-                                   p_speak_threshold=0.5, max_unit_tokens=24)))
+                                   p_speak_threshold=threshold, max_unit_tokens=24)))
 
     def _send(self, opcode, data):
         try:

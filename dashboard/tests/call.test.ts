@@ -27,7 +27,7 @@ import {
   type CallSessionView,
 } from '../src/chat/call-wire';
 import { CallAudioEngine, downsampleTo16kPcm16, pcm16BytesToFloat32, StreamingDownsampler, type CallAudioCallbacks, type CallAudioController } from '../src/chat/call-audio';
-import { computeMeterBars, computeRms, VoiceActivityDetector } from '../src/chat/call-vad';
+import { computeMeterBars, computeRms, VoiceActivityDetector, type VadOptions } from '../src/chat/call-vad';
 import { CallMediaCapture, diagnoseMediaError, fitDimensions, type CallCaptureController, type CapturedFrame } from '../src/chat/call-capture';
 import { CallSessionController, type CallSocket } from '../src/chat/call-session';
 import type { ChatBackend } from '../src/chat/backend';
@@ -164,6 +164,27 @@ describe('call-audio resampling and PCM16 helpers', () => {
 // ---- 3. call-vad.ts ---------------------------------------------------------------------------
 
 describe('VoiceActivityDetector speech, silence, barge-in, and 12-bar meter', () => {
+  it('learns the idle noise floor and recovers when the room goes quiet', () => {
+    const vad = new VoiceActivityDetector();
+    const hum = sineInt16(1600, 0.027, 500);
+    const softVoice = sineInt16(1600, 0.06, 500);
+    for (let i = 0; i < 50; i++) vad.process(hum);
+    for (let i = 0; i < 5; i++) expect(vad.process(softVoice).speaking).toBe(false);
+    for (let i = 0; i < 30; i++) vad.process(silenceInt16(1600));
+    vad.process(softVoice);
+    expect(vad.process(softVoice).speechStarted).toBe(true);
+  });
+
+  it('reports the pause at 250 ms and excludes trailing silence from duration', () => {
+    const onSpeechEnd = vi.fn();
+    const vad = new VoiceActivityDetector({ onSpeechEnd });
+    vad.process(sineInt16(5120, 0.2));
+    expect(vad.process(silenceInt16(3984)).finishing).toBe(false);
+    expect(vad.process(silenceInt16(16)).finishing).toBe(true);
+    expect(vad.process(silenceInt16(16000))).toMatchObject({ speechEnded: true, finishing: false });
+    expect(onSpeechEnd).toHaveBeenCalledWith(320);
+  });
+
   it('triggers speech start after sustained speech and speech end after hang-time silence', () => {
     const onStart = vi.fn();
     const onEnd = vi.fn();
@@ -297,7 +318,7 @@ class FakeSocket implements CallSocket {
   }
 }
 
-function makeSessionRig() {
+function makeSessionRig(vadOptions?: VadOptions) {
   const socket = new FakeSocket();
   let audioCbs: CallAudioCallbacks = {};
   const audio: CallAudioController & {
@@ -392,6 +413,7 @@ function makeSessionRig() {
 
   const ctrl = new CallSessionController({
     backend,
+    vadOptions,
     createSocket: () => socket,
     createAudio: (cbs) => {
       audioCbs = cbs;
@@ -579,7 +601,7 @@ describe('CallSessionController state machine, tools, permissions, and barge-in'
   });
 
   it('streams 0x01 PCM with pre-roll and auto-commits on VAD speech end, and respects PTT mode', async () => {
-    const { ctrl, socket } = makeSessionRig();
+    const { ctrl, socket } = makeSessionRig({ minUtteranceMs: 0, silenceEndMs: 700 });
     await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
     socket.onopen?.();
 
@@ -1780,11 +1802,11 @@ describe('Speaker-safe echo guard, post-playback echo-tail cooldown, and iOS Saf
 
     // After echo-tail cooldown passes, real user speech commits cleanly!
     fakeNow += 200;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       fakeNow += 100;
       ctrl.handleMicChunk(sineInt16(1600, 0.2));
     }
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 13; i++) {
       fakeNow += 100;
       ctrl.handleMicChunk(silenceInt16(1600));
     }
@@ -1987,9 +2009,76 @@ describe('Turn ownership, acknowledgement, and local playback', () => {
   }
 
   function utterance(ctrl: CallSessionController) {
-    for (let i = 0; i < 3; i++) ctrl.handleMicChunk(sineInt16(1600, 0.3));
-    for (let i = 0; i < 7; i++) ctrl.handleMicChunk(silenceInt16(1600));
+    for (let i = 0; i < 4; i++) ctrl.handleMicChunk(sineInt16(1600, 0.3));
+    for (let i = 0; i < 13; i++) ctrl.handleMicChunk(silenceInt16(1600));
   }
+
+  it('survives an 800 ms pause, shows Finishing and commits once after 1300 ms', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { ctrl, socket } = await connected();
+    expect(ctrl.snapshot).toMatchObject({ turnPace: 'balanced', duplexSensitivity: 'balanced' });
+    const voice = sineInt16(1600, 0.2);
+    const quiet = silenceInt16(1600);
+    for (let i = 0; i < 4; i++) ctrl.handleMicChunk(voice);
+    for (let i = 0; i < 8; i++) ctrl.handleMicChunk(quiet);
+    expect(ctrl.snapshot).toMatchObject({ phase: 'listening', vadFinishing: true });
+    const stage = new TandemCallStage();
+    Object.assign(stage, { controller: ctrl, snap: ctrl.snapshot });
+    expect(markup(stage.render())).toContain('Finishing…');
+    ctrl.handleMicChunk(voice);
+    expect(ctrl.snapshot.vadFinishing).toBe(false);
+    for (let i = 0; i < 12; i++) ctrl.handleMicChunk(quiet);
+    expect(commits(socket)).toHaveLength(0);
+    ctrl.handleMicChunk(quiet);
+    expect(commits(socket)).toHaveLength(1);
+    expect(ctrl.snapshot).toMatchObject({ phase: 'thinking', vadFinishing: false });
+    await ctrl.end();
+  });
+
+  it('rejects repeated loud clicks and rumble, then clears a 300 ms burst without committing it', async () => {
+    const { ctrl, socket } = await connected();
+    const commit = vi.spyOn(ctrl, 'commitInput');
+    const click = silenceInt16(1600);
+    click[800] = 32767;
+    for (const noise of [click, sineInt16(1600, 0.3, 50)]) {
+      expect(computeRms(noise)).toBeGreaterThan(0.0224);
+      for (let i = 0; i < 6; i++) ctrl.handleMicChunk(noise);
+    }
+    expect(socket.sentBinary).toHaveLength(0);
+    for (let i = 0; i < 3; i++) ctrl.handleMicChunk(sineInt16(1600, 0.2));
+    expect(socket.sentBinary.length).toBeGreaterThan(0);
+    for (let i = 0; i < 13; i++) ctrl.handleMicChunk(silenceInt16(1600));
+    expect(socket.sentText).toEqual([{ type: 'media.clear', audio: true }]);
+    expect(commit).not.toHaveBeenCalled();
+    expect(ctrl.snapshot).toMatchObject({ vadFinishing: false, micSpeaking: false, canListen: true });
+    utterance(ctrl);
+    expect(commit).toHaveBeenCalledOnce();
+    await ctrl.end();
+  });
+
+  it('releases ignored commits without timing out or releasing another turn', async () => {
+    const { ctrl, socket } = await connected();
+    const ignored = { type: 'turn.ignored', reason: 'silence' } as const;
+    utterance(ctrl);
+    const id = commits(socket)[0].commit_id;
+    socket.emitServerJson({ ...ignored, commit_id: 'other' });
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    socket.emitServerJson({ ...ignored, commit_id: id, epoch: 1 });
+    vi.advanceTimersByTime(30000);
+    expect(ctrl.snapshot).toMatchObject({ phase: 'listening', detail: null, error: null, turnBusy: false, canListen: true });
+    utterance(ctrl);
+    socket.emitServerJson({ ...ignored, epoch: 0 });
+    socket.emitServerJson({ ...ignored, commit_id: id });
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    socket.emitServerJson(ignored);
+    expect(ctrl.snapshot.turnBusy).toBe(false);
+    utterance(ctrl);
+    const commit_id = commits(socket)[2].commit_id;
+    start(socket, 'active', 2, commit_id);
+    socket.emitServerJson({ ...ignored, commit_id });
+    expect(ctrl.snapshot).toMatchObject({ phase: 'listening', activeTurnId: null, canListen: true, turnsFailed: 0 });
+    await ctrl.end();
+  });
 
   function start(socket: FakeSocket, turn_id: string, epoch: number, commit_id?: string) {
     socket.emitServerJson({ type: 'turn.start', turn_id, commit_id, epoch,
@@ -3316,6 +3405,7 @@ describe('Live voice and location settings', () => {
     vi.mocked(backend.startCall).mockResolvedValueOnce({
       ...view, voice: 'saved', video_enabled: false, input_mode: 'ptt', interruption_mode: 'headphones',
       preferred_mic_id: 'gone', preferred_speaker_id: 'headset', location_mode: 'call',
+      turn_pace: 'patient', duplex_sensitivity: 'responsive',
     });
     const geolocation = { getCurrentPosition: vi.fn() };
     vi.stubGlobal('navigator', { mediaDevices: {}, geolocation });
@@ -3331,9 +3421,55 @@ describe('Live voice and location settings', () => {
     expect(ctrl.snapshot).toMatchObject({ inputMode: 'ptt', autoBargeIn: true, voice: 'saved' });
     socket.onopen?.();
     socket.emitServerJson({ ...view, type: 'session.ready', video_enabled: false });
+    expect(ctrl.snapshot).toMatchObject({ turnPace: 'patient', duplexSensitivity: 'responsive' });
     expect(confirm).toHaveBeenCalledOnce();
     expect(geolocation.getCurrentPosition).not.toHaveBeenCalled();
     expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', location_mode: 'off' });
+    await ctrl.end();
+  });
+
+  it('changes pace during a pause, offers sensitivity only in duplex and changes location in one tap', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { ctrl, socket, backend } = makeSessionRig();
+    expect(ctrl.snapshot.thinking).toBe(false);
+    await ctrl.start('conv_01', { mode: 'audio' });
+    socket.onopen?.();
+    const stage = new TandemCallStage();
+    const sheet = () => {
+      Object.assign(stage, { controller: ctrl, snap: ctrl.snapshot, moreOpen: true });
+      return (stage.render() as TemplateResult).values.find(v => markup(v).includes('<dialog')) as TemplateResult;
+    };
+    const change = (label: string, value: string) => {
+      const field = sheet().values.find(v => markup(v).includes(label)) as TemplateResult;
+      (binding(field, '@change') as (e: unknown) => void)({ target: { value } });
+    };
+    expect(markup(sheet())).not.toContain('Duplex sensitivity');
+    expect(markup(sheet())).toContain('Location: Off');
+    const locations = sheet().values.find(v => Array.isArray(v) && markup(v).includes('Ask each time')) as TemplateResult[];
+    (binding(locations[1], '@click') as () => void)();
+    expect(markup(sheet())).toContain('Location: Ask');
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', location_mode: 'ask' });
+
+    socket.emitServerJson({ type: 'call.config', turn_pace: 'patient' });
+    expect(ctrl.snapshot.turnPace).toBe('patient');
+    ctrl.handleMicChunk(sineInt16(6400, 0.2));
+    ctrl.handleMicChunk(silenceInt16(27200)); // 1.7 s
+    expect(ctrl.snapshot.vadFinishing).toBe(true);
+    ctrl.handleMicChunk(sineInt16(1600, 0.2));
+    ctrl.handleMicChunk(silenceInt16(11200)); // 0.7 s
+    change('Turn-end pace', 'fast');
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.config', turn_pace: 'fast' });
+    expect(ctrl.snapshot).toMatchObject({ vadFinishing: true, turnPace: 'fast', turnBusy: false });
+    ctrl.handleMicChunk(silenceInt16(1600));
+    expect(socket.sentText.at(-1)).toMatchObject({ type: 'input.commit' });
+    socket.emitServerJson({ type: 'turn.ignored', reason: 'silence' });
+
+    const view = await backend.getCall('conv_01', 'call_01');
+    socket.emitServerJson({ ...view, type: 'session.ready', call_mode: 'full_duplex', duplex_sensitivity: 'patient' });
+    expect(ctrl.snapshot.duplexSensitivity).toBe('patient');
+    change('Duplex sensitivity', 'responsive');
+    expect(ctrl.snapshot.duplexSensitivity).toBe('responsive');
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.config', duplex_sensitivity: 'responsive' });
     await ctrl.end();
   });
 

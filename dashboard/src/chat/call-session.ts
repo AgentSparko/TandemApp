@@ -29,10 +29,14 @@ import {
   type CallSessionView,
   type CallStartOptions,
   type CallToolSummary,
+  type DuplexSensitivity,
+  type TurnPace,
+  type TurnSettings,
 } from './call-wire';
 
 export type CallPhase = 'idle' | 'connecting' | 'waiting' | 'cooldown' | CallLiveState;
 export type CallInputMode = 'vad' | 'ptt';
+const silenceEndMs = { fast: 800, balanced: 1250, patient: 1800 };
 
 export interface CallSocket {
   readonly readyState: number;
@@ -121,6 +125,9 @@ export interface CallSnapshot {
   aec?: AecMetrics;
   pSpeak?: number;
   inputMode: CallInputMode;
+  turnPace: TurnPace;
+  duplexSensitivity: DuplexSensitivity;
+  vadFinishing: boolean;
   /** Echo-safe default false (tap Interrupt on speakers); enable for hands-free voice barge-in on headphones. */
   autoBargeIn: boolean;
   pttActive: boolean;
@@ -229,7 +236,7 @@ function initialSnapshot(): CallSnapshot {
     error: null,
     mediaNotice: null,
     canRetryCamera: false,
-    thinking: true,
+    thinking: false,
     toolsEnabled: true,
     videoEnabled: true,
     speakToolCues: true,
@@ -237,6 +244,7 @@ function initialSnapshot(): CallSnapshot {
     audioIn: true,
     callMode: 'turn_based', aecMode: 'auto', pSpeak: undefined,
     inputMode: 'vad',
+    turnPace: 'balanced', duplexSensitivity: 'balanced', vadFinishing: false,
     autoBargeIn: false,
     pttActive: false,
     micMuted: false,
@@ -289,6 +297,7 @@ export class CallSessionController {
   private initialLocation: LocationMode = 'off';
   private readonly capture: CallCaptureController;
   private readonly vad: VoiceActivityDetector;
+  private readonly defaultSilenceMs: number;
   private readonly pingIntervalMs: number;
   private readonly videoSampleMs: number;
   private readonly echoTailMs: number;
@@ -372,6 +381,7 @@ export class CallSessionController {
         return sock as unknown as CallSocket;
       });
 
+    this.defaultSilenceMs = deps.vadOptions?.silenceEndMs ?? silenceEndMs.balanced;
     this.vad = new VoiceActivityDetector({
       ...deps.vadOptions,
       onSpeechStart: () => {
@@ -498,6 +508,7 @@ export class CallSessionController {
       s.inputBars = emptyBars();
     }
     s.micReady = micReady;
+    s.vadFinishing = this.vad.finishing;
     if (s.activeTurnId === null) this.activeCommitId = null;
     s.turnBusy = this.pendingCommit !== null || s.activeTurnId !== null ||
       (!!this.duplex && (s.phase === 'speaking' || s.phase === 'tool_running'));
@@ -538,6 +549,7 @@ export class CallSessionController {
     this.recordedAssistantTurns.clear();
     this.ttsActive = false;
     this.vad.reset();
+    this.vad.setSilenceEndMs(this.defaultSilenceMs);
 
     const wantVideo = opts.video_enabled ?? opts.mode !== 'audio';
     this.patch({
@@ -547,7 +559,8 @@ export class CallSessionController {
       phase: 'connecting',
       conversationId,
       model: opts.model ?? '',
-      thinking: opts.thinking ?? true,
+      thinking: opts.thinking ?? false,
+      ...this.turnSettings(opts),
       toolsEnabled: opts.tools_enabled ?? true,
       videoEnabled: wantVideo,
       speakToolCues: opts.speak_tool_cues ?? true,
@@ -644,11 +657,12 @@ export class CallSessionController {
       speechStreaming: view.speech_streaming ?? null,
       callMode: view.call_mode ?? 'turn_based', aecMode: view.aec_mode ?? 'auto',
       inputMode: view.input_mode ?? 'vad',
+      ...this.turnSettings(view),
       autoBargeIn: view.interruption_mode === 'headphones',
       locationMode: view.location_mode === 'ask' ? 'ask' : 'off',
       node: view.node ?? null,
       epoch: view.epoch ?? 0,
-      thinking: view.thinking,
+      thinking: view.thinking ?? this.snap.thinking,
       toolsEnabled: view.tools_enabled,
       videoEnabled: view.video_enabled,
       speakToolCues: view.speak_tool_cues,
@@ -1022,6 +1036,9 @@ export class CallSessionController {
 
   private handleServerMessage(msg: CallServerMsg): void {
     switch (msg.type) {
+      case 'call.config':
+        this.patch(this.turnSettings(msg));
+        return;
       case 'call.tasks':
         this.patch({ tasks: msg.tasks });
         return;
@@ -1081,6 +1098,7 @@ export class CallSessionController {
         this.audio.aec?.configure(msg.aec_mode ?? this.snap.aecMode, !!this.duplex || !this.snap.autoBargeIn);
         this.patch({
           callMode: mode, aecMode: msg.aec_mode ?? this.snap.aecMode,
+          ...this.turnSettings(msg),
           ...(msg.mode_notice ? { mediaNotice: msg.mode_notice } : {}),
           callId: msg.call_id,
           conversationId: msg.conversation_id,
@@ -1091,7 +1109,7 @@ export class CallSessionController {
           audioIn: msg.modalities?.audio_in ?? this.snap.audioIn,
           vision: msg.modalities?.vision ?? this.snap.vision,
           node: msg.node ?? null,
-          thinking: msg.thinking,
+          thinking: msg.thinking ?? this.snap.thinking,
           toolsEnabled: msg.tools_enabled,
           videoEnabled: msg.video_enabled,
           speakToolCues: msg.speak_tool_cues,
@@ -1130,6 +1148,17 @@ export class CallSessionController {
           ...(msg.state === 'listening' ? { pendingPermission: null, error: null } : {}),
         });
         return;
+
+      case 'turn.ignored': {
+        if (!this.acceptsInput || (msg.epoch != null && msg.epoch < this.minValidEpoch)) return;
+        const id = this.pendingCommit?.id ?? this.activeCommitId;
+        if (!id || (msg.commit_id != null && msg.commit_id !== id)) return;
+        this.invalidateCommit();
+        if (msg.epoch != null) this.advanceEpoch(msg.epoch);
+        this.patch({ phase: 'listening', detail: null, activeTurnId: null, pendingPermission: null,
+          epoch: Math.max(this.snap.epoch, msg.epoch ?? 0), telemetry: undefined });
+        return;
+      }
 
       case 'turn.start': {
         if (!this.acceptsInput || msg.epoch < this.minValidEpoch) return;
@@ -1419,11 +1448,15 @@ export class CallSessionController {
     this.patch({ micSpeaking: true });
   }
 
-  private handleVadSpeechEnd(_speechDurationMs: number): void {
-    this.duplex?.endUtterance();
+  private handleVadSpeechEnd(speechDurationMs: number): void {
     const hadAudio = this.vadSentChunks > 0;
     this.vadSentChunks = 0;
     this.patch({ micSpeaking: false });
+    if (speechDurationMs < this.vad.minUtteranceMs) {
+      if (hadAudio) this.sendJson({ type: 'media.clear', audio: true });
+      return;
+    }
+    this.duplex?.endUtterance();
     if (hadAudio && !this.ended && this.snap.inputMode === 'vad') {
       void this.commitInput();
     }
@@ -1590,6 +1623,24 @@ export class CallSessionController {
     this.clearPartialAudio();
     this.audio.aec?.configure(this.snap.aecMode, !!this.duplex || !enabled);
     this.patch({ autoBargeIn: enabled, pttActive: false, micSpeaking: false });
+  }
+
+  private turnSettings({ turn_pace, duplex_sensitivity }: TurnSettings): Partial<CallSnapshot> {
+    if (turn_pace) this.vad.setSilenceEndMs(silenceEndMs[turn_pace]);
+    return {
+      ...(turn_pace && { turnPace: turn_pace }),
+      ...(duplex_sensitivity && { duplexSensitivity: duplex_sensitivity }),
+    };
+  }
+
+  setTurnPace(turn_pace: TurnPace): void {
+    this.patch(this.turnSettings({ turn_pace }));
+    this.sendJson({ type: 'call.config', turn_pace });
+  }
+
+  setDuplexSensitivity(duplex_sensitivity: DuplexSensitivity): void {
+    this.patch({ duplexSensitivity: duplex_sensitivity });
+    this.sendJson({ type: 'call.config', duplex_sensitivity });
   }
 
   setInputMode(mode: CallInputMode): void {

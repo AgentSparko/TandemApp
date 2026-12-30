@@ -9,9 +9,9 @@ import wave
 
 import pytest
 
-from test_chatd_calls import _call_stream, _in_process_call
+from test_chatd_calls import _call_stream, _in_process_call, _mic_pcm
 from chatd.call_tasks import Progress
-from chatd.call_wire import encode_mic_audio
+from chatd.call_wire import encode_mic_audio, encode_video_frame
 from chatd.service import ApiError
 from chatd.tools import BY_NAME, ToolError
 
@@ -202,6 +202,55 @@ def test_progress_budget_and_speech_suppression():
     assert p.due(500, False) is None
 
 
+def test_asr_original_energy_gate_and_marginal_hallucinations(live):
+    svc, call, _, _ = live
+    requests = []
+    phrase = "Thank you."
+
+    def transcribe(path, body, **kwargs):
+        requests.append(body)
+        return 200, {"choices": [{"message": {"content": phrase}}]}
+
+    svc.engine.post_json = transcribe
+    asr = svc.calls.memory._transcribe
+    for noise in (bytes(6400), _mic_pcm(2880, 1024), _mic_pcm(2) + bytes(16000)):
+        assert asr(call, call.model, noise) is None
+    assert not requests
+
+    marginal = _mic_pcm(amplitude=512) + bytes(12800)
+    for phrase in ("Thank you!", "THANKS for watching.", "de la travail", "Sous-titres",
+                   "Amara.org", "MBC.", "x"):
+        assert asr(call, call.model, marginal) is None
+    phrase = "Thank you for checking."
+    assert asr(call, call.model, marginal)
+    content = requests[-1]["messages"][0]["content"]
+    assert "Do not answer, translate, or guess" in content[0]["text"]
+    assert base64.b64decode(content[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=3072) + bytes(12800)
+    phrase = "Thank you!"
+    assert asr(call, call.model, _mic_pcm())
+
+
+def test_filtered_asr_preserves_video_voice_placeholder(live):
+    svc, call, _, events = live
+    memory = svc.calls.memory
+    memory.idle_delay_s = 0
+    requests = []
+    svc.engine.post_json = lambda *a, **k: requests.append(True) or (
+        200, {"choices": [{"message": {"content": "Thanks for watching!"}}]})
+    svc.engine.stream = lambda *a, **k: _call_stream(["OK"])
+    call._enqueue_tts = lambda *a: None
+    call._handle_binary(encode_video_frame(1, 1, 1, b"frame"))
+    call._handle_binary(encode_mic_audio(1, _mic_pcm(amplitude=512) + bytes(12800)))
+    call._commit_input({})
+    call._turn_thread.join(3)
+    wait_for(lambda: memory.thread is None)
+    assert len(requests) == 1
+    mid = next(e["user_message_id"] for e in events if e["type"] == "turn.start")
+    assert svc._messages(call.conversation_id)[mid]["parts"][0]["text"] == "[Video + Voice turn]"
+    assert not any(e["type"] == "turn.transcript" for e in events)
+    assert not svc.store.all("SELECT * FROM call_memory_events")
+
+
 def test_transcription_is_async_linked_and_prefix_stable(live):
     svc, call, tasks, events = live
     svc.calls.memory.idle_delay_s = 0
@@ -220,7 +269,7 @@ def test_transcription_is_async_linked_and_prefix_stable(live):
     svc.engine.post_json = transcribe
     svc.engine.stream = stream
     call._enqueue_tts = lambda *a: None
-    call._mic_buf.extend(bytes(32000))
+    call._mic_buf.extend(_mic_pcm(16000))
     call._commit_input({})
     call._turn_thread.join(2)
     assert not call._turn_thread.is_alive()
@@ -248,6 +297,7 @@ def test_transcription_is_async_linked_and_prefix_stable(live):
     call._commit_input({"text": "Next question"})
     call._turn_thread.join(2)
     assert requests[0]["messages"][0] == requests[1]["messages"][0]
+    assert "call delegate_task to run a background worker" in requests[0]["messages"][0]["content"]
     assert "copper" not in str(requests[1]["messages"][0])
     assert "copper" in str(requests[1]["messages"][1:])
     svc.purge(cid)
@@ -270,11 +320,11 @@ def test_asr_waits_through_back_to_back_turns_and_flushes_on_end(live):
         return 200, {"choices": [{"message": {"content": "Transcribed"}}]}
 
     svc.engine.post_json = transcribe
-    call._handle_binary(encode_mic_audio(1, bytes(6400)))
+    call._handle_binary(encode_mic_audio(1, _mic_pcm()))
     call._commit_input({})
     call._turn_thread.join(2)
     assert memory.pending and not started.is_set()
-    call._handle_binary(encode_mic_audio(2, bytes(6400)))
+    call._handle_binary(encode_mic_audio(2, _mic_pcm()))
     assert not started.wait(.18)  # grace expired while still recording
     call._commit_input({})
     assert held.open.wait(2)
@@ -297,7 +347,7 @@ def test_shutdown_wakes_deferred_asr_without_transcribing(live):
     svc.engine.post_json = lambda *a, **k: requests.append(True)
     svc.engine.stream = lambda *a, **k: _call_stream(["First"])
     call._enqueue_tts = lambda *a: None
-    call._handle_binary(encode_mic_audio(1, bytes(6400)))
+    call._handle_binary(encode_mic_audio(1, _mic_pcm()))
     call._commit_input({})
     call._turn_thread.join(2)
     worker = memory.thread
@@ -324,12 +374,12 @@ def test_speech_interrupts_asr_socket_then_retries_after_idle(live):
     conn.connect = lambda: setattr(conn, "sock", client)
     svc.engine._conn = lambda timeout: conn
     with server, client:
-        call._handle_binary(encode_mic_audio(1, bytes(6400)))
+        call._handle_binary(encode_mic_audio(1, _mic_pcm()))
         call._commit_input({})
         call._turn_thread.join(2)
         assert server.recv(65536).startswith(b"POST /chat-engine/v1/chat/completions")
         svc.engine.post_json = lambda *a, **kw: (200, {"choices": [{"message": {"content": "Idle"}}]})
-        call._handle_binary(encode_mic_audio(2, bytes(6400)))
+        call._handle_binary(encode_mic_audio(2, _mic_pcm()))
         while server.recv(65536):
             pass
         assert memory.pending
@@ -426,7 +476,7 @@ def test_memory_windows_recency_and_unavailable_asr(live):
     cid = call.conversation_id
 
     def speak():
-        call._mic_buf.extend(bytes(16000))
+        call._mic_buf.extend(_mic_pcm(8000))
         call._commit_input({})
         call._turn_thread.join(2)
         wait_for(lambda: not svc.calls.memory.thread)

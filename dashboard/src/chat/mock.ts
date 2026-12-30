@@ -1107,7 +1107,8 @@ export class MockChatBackend implements ChatBackend {
       epoch: 0,
       mode,
       voice: opts.voice ?? null,
-      thinking: opts.thinking ?? st.settings.thinking,
+      thinking: opts.thinking ?? false,
+      turn_pace: opts.turn_pace, duplex_sensitivity: opts.duplex_sensitivity,
       tools_enabled: opts.tools_enabled ?? true,
       video_enabled: opts.video_enabled ?? mode === 'video',
       speak_tool_cues: opts.speak_tool_cues ?? true,
@@ -1199,6 +1200,10 @@ export class MockChatBackend implements ChatBackend {
           activeEpoch += 1;
           if (session) session.epoch = activeEpoch;
           emitJson({ type: 'state', state: 'listening', epoch: activeEpoch });
+        } else if (msg.type === 'call.config' && session) {
+          if (msg.turn_pace) session.turn_pace = msg.turn_pace;
+          if (msg.duplex_sensitivity) session.duplex_sensitivity = msg.duplex_sensitivity;
+          emitJson(msg);
         } else if (msg.type === 'call.settings' && session) {
           if (msg.thinking !== undefined) session.thinking = msg.thinking;
           if (msg.tools !== undefined) session.tools_enabled = msg.tools;
@@ -1225,7 +1230,7 @@ export class MockChatBackend implements ChatBackend {
           const turnId = localId('turn');
           const prompt = msg.text?.trim() || '';
           emitJson({ type: 'turn.start', turn_id: turnId, epoch: ep, user_message_id: localId('m'), has_audio: !prompt, frames_attached: msg.include_video ? 1 : 0 });
-          const wantThink = msg.thinking ?? session?.thinking ?? true;
+          const wantThink = msg.thinking ?? session?.thinking ?? false;
           const reply = prompt ? `Mock call received: "${prompt}". Everything looks clear on this end.` : 'I heard you clearly in mock live call mode. Thinking, tools, and barge-in are ready.';
           let delay = 40;
           if (wantThink) {

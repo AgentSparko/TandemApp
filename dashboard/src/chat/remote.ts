@@ -6,10 +6,30 @@ import { locate, locationConsent, type LocationMode } from './call-location';
 import { apiBase } from '../api/client';
 import { ResumableStream } from '../lib/sse';
 import { VersionConflict, type Artifact, type ChatBackend, type ListeningPort, type PreviewReport, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
-import type { CallCancelView, CallSessionView, CallStartOptions, CallWaiting } from './call-wire';
+import type { CallCancelView, CallSessionView, CallStartOptions, CallWaiting, TurnSettings } from './call-wire';
 import type { Attachment, Capabilities, ChatEvent, ChatSettings, Conversation, ConversationSummary, ConversationUi, Folder, McpServer, McpServerDraft, PackageInfo, Preset, Prompt, SandboxFile, SandboxFileView, SandboxStatus, Task, ToolInfo, ToolPolicy, UserToolkit, WebSearchPatch, WebSearchTest, WebSearchView } from './types';
 
 const PREFIX = '/v1/chat-app';
+
+export interface OmniSettings extends TurnSettings {
+  call_mode: string;
+  aec_mode: string;
+  default_model: string;
+  default_voice: string;
+  background_model: string | null;
+  delegation_enabled: boolean;
+  progress_mode: 'quiet' | 'important' | 'conversational';
+  preferred_mic_id: string | null;
+  preferred_speaker_id: string | null;
+  location_mode: LocationMode;
+  interruption_mode: string;
+  input_mode: string;
+  thinking_default?: boolean;
+  tools_default: boolean;
+  camera_default: boolean;
+  share_chat_location: boolean;
+  approximate: boolean;
+}
 
 export class ChatApiError extends Error {
   constructor(
@@ -161,7 +181,7 @@ export class RemoteChatBackend implements ChatBackend {
   }
 
   async send(id: string, msg: SendOptions) {
-    const prefs = await call<{ location_mode: LocationMode; share_chat_location: boolean; approximate: boolean }>('/omni/settings').catch(() => null);
+    const prefs = await call<OmniSettings>('/omni/settings').catch(() => null);
     const fix = prefs?.share_chat_location && prefs.location_mode !== 'off' && confirm(locationConsent)
       ? await locate(prefs.approximate) : null;
     await post(`/conversations/${enc(id)}/messages`, { location: fix?.status === 'granted' ? fix.location : undefined, client_msg_id: msg.client_msg_id, text: msg.text, attachments: msg.attachments?.map((a) => a.id) ?? [] });

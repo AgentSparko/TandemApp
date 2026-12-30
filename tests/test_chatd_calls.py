@@ -30,6 +30,8 @@ from chatd_util import KEY, Chat
 from chatd.call_speech import (
     ClauseChunker,
     _spoken_units,
+    analyze_pcm16,
+    normalize_quiet_pcm16,
     parse_wav_header,
     pcm16_to_wav,
     spoken_tool_cue,
@@ -186,6 +188,12 @@ class _TestWsClient:
 
 
 # ------------------------------------------------------------------ Mock multimodal + TTS engine
+def _mic_pcm(samples=3200, amplitude=4096):
+    """16 kHz square wave with deterministic RMS and peak for synthetic speech turns."""
+    period = struct.pack("<h", amplitude) * 40 + struct.pack("<h", -amplitude) * 40
+    return (period * ((samples + 79) // 80))[:samples * 2]
+
+
 def _make_streaming_wav(pcm_bytes: bytes, sample_rate: int = 24000, *, extended: bool = False) -> bytes:
     """Build a WAV with streaming 0xFFFFFFFF sizes (and optional LIST/JUNK chunks)."""
     if extended:
@@ -540,6 +548,27 @@ def test_clause_chunker_strips_tool_call_tags_and_cues():
     assert spoken_tool_cue("custom_tool") == "One moment while I check that."
 
 
+def test_pcm16_energy_and_quiet_gain():
+    assert analyze_pcm16(b"") == dict(rms=0, peak=0, duration_ms=0, voiced_ms=0)
+    silence = bytes(6400)
+    assert normalize_quiet_pcm16(silence) == silence
+    quiet = _mic_pcm(2880, 1024)
+    assert analyze_pcm16(quiet + bytes(640)) == dict(
+        rms=0.03125 * 0.9 ** 0.5, peak=0.03125, duration_ms=200, voiced_ms=180)
+    assert analyze_pcm16(_mic_pcm(800), sample_rate=8000)["voiced_ms"] == 100
+    assert analyze_pcm16(struct.pack("<h", -32768))["peak"] == 1
+    assert normalize_quiet_pcm16(quiet) == _mic_pcm(2880, 6144)
+    assert normalize_quiet_pcm16(quiet[:-2]) == quiet[:-2]
+    assert normalize_quiet_pcm16(quiet, max_gain=2) == _mic_pcm(2880, 2048)
+    clipped = normalize_quiet_pcm16(_mic_pcm(), max_gain=10, target_peak=2)
+    assert struct.unpack_from("<h", clipped)[0] == 32767
+    assert struct.unpack_from("<h", clipped, 80)[0] == -32768
+    assert normalize_quiet_pcm16(_mic_pcm()) == _mic_pcm(amplitude=round(0.45 * 32768))
+    for amplitude in (64, 480, 8192, 32000):
+        clip = _mic_pcm(amplitude=amplitude)
+        assert normalize_quiet_pcm16(clip) == clip
+
+
 def test_pcm16_to_wav_and_streaming_wav_stripper():
     raw_pcm = struct.pack("<100h", *[i * 10 - 500 for i in range(100)])
     wav_bytes = pcm16_to_wav(raw_pcm, sample_rate=16000, channels=1)
@@ -672,7 +701,7 @@ def test_live_call_thinking_content_and_streaming_tts():
     c = Chat(engine_url=url)
     try:
         cid = c.new()
-        st, info, _ = c.call("POST", f"/conversations/{cid}/calls", {})
+        st, info, _ = c.call("POST", f"/conversations/{cid}/calls", {"thinking": True})
         assert st == 201
         ws = _TestWsClient(c.port, info["ws_path"])
         try:
@@ -689,7 +718,7 @@ def test_live_call_thinking_content_and_streaming_tts():
             assert pong_evs[-1]["t"] == 12345
 
             # Stream mic PCM16 + video JPEG frame + commit
-            mic_pcm = struct.pack("<1600h", *[i % 200 for i in range(1600)])
+            mic_pcm = _mic_pcm(1600)
             fake_jpeg = b"\xff\xd8\xff\xe0MOCKJPEGDATA\xff\xd9"
             ws.send_binary(encode_mic_audio(1, mic_pcm))
             ws.send_binary(encode_video_frame(1, 320, 240, fake_jpeg))
@@ -787,6 +816,7 @@ def test_live_call_mid_call_tool_execution_and_spoken_cue():
     c = Chat(engine_url=url)
     try:
         cid = c.new()
+        c.svc.update_settings(cid, {"tools": ["read_file"]})
         # Write a real file into this conversation's workspace
         c.svc.workspace(cid).write("notes.txt", b"Project update: the quarterly target is 42 units.\n")
 
@@ -868,6 +898,7 @@ def test_live_call_permission_reply_and_settings_toggle():
     c = Chat(engine_url=url)
     try:
         cid = c.new()
+        c.svc.update_settings(cid, {"tools": ["write_file"]})
         # Require permission for write_file on this conversation
         c.ok("PUT", f"/conversations/{cid}/permission-mode", {"mode": "ask"})
         c.ok("PATCH", f"/tools/write_file", {"policy": "ask"})
@@ -1024,7 +1055,7 @@ def test_20_turn_sliding_multimodal_window_never_exceeds_limits():
         ws = _TestWsClient(c.port, info["ws_path"])
         try:
             ws.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
-            mic_pcm = b"\x01\x00" * 400
+            mic_pcm = _mic_pcm(400)
             for turn_no in range(1, 21):
                 ws.send_binary(encode_mic_audio(turn_no, mic_pcm))
                 # Send 2 distinct keyframes every single turn (40 frames over 20 turns!)
@@ -1686,6 +1717,7 @@ def test_truncated_stream_never_dispatches_tools_and_step_limit_errors():
     try:
         cid = c.new()
         c.svc.workspace(cid).write("notes.txt", b"hello\n")
+        c.svc.update_settings(cid, {"tools": ["read_file", "write_file"]})
         # Allow write_file automatically so if it WERE dispatched, it would actually execute!
         c.ok("PUT", f"/conversations/{cid}/permission-mode", {"mode": "yolo"})
 
@@ -2446,7 +2478,7 @@ def test_explicit_negative_capabilities_block_image_and_audio_in_requests():
         ws2 = _TestWsClient(c.port, info2["ws_path"])
         try:
             ws2.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
-            ws2.send_binary(encode_mic_audio(1, b"\x01\x02" * 800))
+            ws2.send_binary(encode_mic_audio(1, _mic_pcm(800)))
             ws2.send_binary(encode_video_frame(1, 320, 240, b"\xff\xd8NO_VISION_2\xff\xd9"))
             ws2.send_json({"type": "input.commit", "include_video": True})
             ws2.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
@@ -2914,6 +2946,92 @@ def _call_stream(chunks):
     return SimpleNamespace(events=events, close=lambda: None)
 
 
+def test_voice_gate_and_audio_first_camera_context(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    requests, events = [], []
+    svc.engine.stream = lambda body, *a, **k: requests.append(json.loads(body)) or _call_stream(["OK"])
+    svc.engine.post_json = lambda *a, **k: (503, None)
+    try:
+        view = svc.calls.start(cid, {})
+        session = svc.calls.by_id[view["call_id"]]
+        session._send_json = events.append
+        session._enqueue_tts = lambda *a: None
+        for seq, pcm in enumerate((bytes(6400), _mic_pcm(2880, 1024), _mic_pcm(3200, 30)), 1):
+            session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
+            session._handle_binary(encode_mic_audio(seq, pcm))
+            session._commit_input({"commit_id": str(seq)})
+            assert events[-2:] == [
+                dict(type="turn.ignored", reason="silence", epoch=view["epoch"], commit_id=str(seq)),
+                dict(type="state", state="listening", epoch=view["epoch"])]
+            assert not session._mic_buf and not session._video_ring and not session._active_turn
+        # A long recording can meet the voiced duration floor while the total RMS is too low.
+        session._mic_buf.extend(_mic_pcm(amplitude=512) + bytes(160000))
+        session._commit_input({})
+        assert events[-2] == dict(type="turn.ignored", reason="silence", epoch=view["epoch"])
+        assert not requests and not svc._messages(cid) and not svc.store.all("SELECT * FROM call_turns")
+        for seq in (4, 5):
+            if seq == 4:
+                session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
+            session._handle_binary(encode_mic_audio(seq, _mic_pcm(amplitude=1024)))
+            session._commit_input({})
+            session._turn_thread.join(3)
+            assert not session._turn_thread.is_alive()
+        first, second = [req["messages"] for req in requests]
+        assert first[0] == second[0]
+        prompt = first[0]["content"]
+        assert "Never narrate" in prompt and "ask them to repeat" in prompt
+        assert "call get_client_location first before searching the web" in prompt
+        parts = first[-1]["content"]
+        assert [p["type"] for p in parts] == ["text", "input_audio", "image_url"]
+        assert "only if relevant" in parts[0]["text"]
+        assert second[-1]["content"][0]["text"] == "Answer the user's spoken message directly."
+        assert base64.b64decode(parts[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=6144)
+        telemetry = session.view()["stats"]["latest_telemetry"]
+        assert telemetry["audio_peak"] == telemetry["audio_rms"] == round(0.03125, 4)
+        assert telemetry["audio_voiced_ms"] == 200
+        session._handle_binary(encode_mic_audio(6, bytes(6400)))
+        session._commit_input({"text": "Text wins"})
+        session._turn_thread.join(3)
+        assert requests[-1]["messages"][-1]["content"][0]["text"] == "Text wins"
+        session._handle_binary(encode_video_frame(7, 1, 1, b"frame"))
+        session._commit_input({})
+        session._turn_thread.join(3)
+        assert requests[-1]["messages"][-1]["content"][-1]["type"] == "image_url"
+    finally:
+        svc.close()
+
+
+def test_live_call_tool_budget_and_explicit_selection(tmp_path):
+    from chatd.tools import Tool
+
+    svc, cid, _ = _in_process_call(tmp_path)
+    try:
+        svc.sandboxes.available = lambda: True
+        settings = dict(svc.settings_of(cid), _call=True, mcp=["chosen"])
+        settings["tools"] += ["bash", "render_page", "mcp__custom__lookup"]
+        names = ["mcp__searx__web_search", "mcp__weather__forecast", "mcp__calendar__list",
+                 "mcp__web__fetch", "mcp__location__lookup", "mcp__calendar__delete_event",
+                 "mcp__git__search", "mcp__filesystem__search", "mcp__web__editFile",
+                 "mcp__calendar__reserve_slot"]
+        extras = [Tool(name, "", {}, risk="network") for name in names]
+        extras.extend(Tool(f"mcp__search__lookup_{i}", "", {}) for i in range(20))
+        extras.extend([Tool("mcp__custom__lookup", "", {}),
+                       Tool("mcp__chosen__lookup", "", {}, source={"kind": "mcp", "id": "chosen"})])
+        svc.mcp.tools_for = lambda *a: extras
+        live = svc.tools_for(settings, {"tools": True}, cid)
+        offered = {t.name for t in live}
+        assert len(live) == 12
+        assert {"get_client_location", "retrieve_memory", "web_search", "web_fetch",
+                "mcp__custom__lookup", "mcp__chosen__lookup", *names[:5]} <= offered
+        assert not offered.intersection({"bash", "write_file", "edit_file", "render_page", "todo_write",
+                                         "delegate_task", *names[5:]})
+        assert not svc.tools_for(settings, {"tools": False}, cid)
+        ordinary = svc.tools_for(dict(settings, _call=False), {"tools": True}, cid)
+        assert {"bash", "write_file", "edit_file"} <= {t.name for t in ordinary}
+    finally:
+        svc.close()
+
+
 def test_call_compact_tools_preserve_schema_and_permissions(tmp_path):
     from chatd.store import dumps
 
@@ -3036,7 +3154,7 @@ def test_call_turn_telemetry_on_wire_and_in_stats(tmp_path, monkeypatch):
 
     svc.engine.stream, svc.engine.speech = stream, speech
     try:
-        session = svc.calls.by_id[svc.calls.start(cid, {"tools": True})["call_id"]]
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": True, "thinking": True})["call_id"]]
         session._send_json = events.append
         session.ws = SimpleNamespace(send_tts_audio=send_pcm, closed=False, close=lambda **kw: None)
         check = session._check_model
@@ -3048,7 +3166,7 @@ def test_call_turn_telemetry_on_wire_and_in_stats(tmp_path, monkeypatch):
         session._check_model = admission
         for seq in (1, 2):
             session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
-            session._handle_binary(encode_mic_audio(seq, b"\x00\x01" * 128))
+            session._handle_binary(encode_mic_audio(seq, _mic_pcm(128)))
             session._commit_input({"commit_id": str(seq)})
             session._turn_thread.join(timeout=3)
             assert not session._turn_thread.is_alive()
@@ -3134,7 +3252,7 @@ def test_commit_busy_preserves_voice_turn_and_rejects_only_duplicate(tmp_path):
     try:
         session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
         session._send_json = events.append
-        session._handle_binary(encode_mic_audio(1, b"\x01\x00" * 1600))
+        session._handle_binary(encode_mic_audio(1, _mic_pcm(1600)))
         session._commit_input({"commit_id": "first"})
         assert entered.wait(3)
         turn, worker = session._active_turn, session._turn_thread
@@ -3142,7 +3260,7 @@ def test_commit_busy_preserves_voice_turn_and_rejects_only_duplicate(tmp_path):
         assert events[0]["turn_id"] == turn.id and events[0]["has_audio"]
         # A duplicate must not even perform a readiness check that could fail the call.
         state.update(state="loading", ready=False)
-        session._handle_binary(encode_mic_audio(2, b"\x02\x00" * 1600))
+        session._handle_binary(encode_mic_audio(2, _mic_pcm(1600)))
         session._handle_text(b'{"type":"input.commit","commit_id":"duplicate"}')
         assert events[-1]["type"] == "turn.error" and events[-1]["code"] == "turn_busy"
         assert events[-1]["commit_id"] == "duplicate" and not session._mic_buf
@@ -3198,7 +3316,7 @@ def test_explicit_interrupt_text_and_cancel_stop_active_turns(tmp_path):
                 session._handle_text(b'{"type":"turn.cancel"}')
             else:
                 if replacement.get("interrupt"):
-                    session._handle_binary(encode_mic_audio(1, b"\x01\x00" * 1600))
+                    session._handle_binary(encode_mic_audio(1, _mic_pcm(1600)))
                 session._commit_input(replacement)
                 assert session._active_turn is not turn
             assert turn.cancel_event.is_set() and session.epoch > turn.epoch
@@ -3466,10 +3584,14 @@ def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
     url = eng.start()
     c = Chat(engine_url=url, data=str(tmp_path))
     try:
-        assert c.ok("GET", "/omni/settings")["location_mode"] == "off"
-        for patch in ({"location_mode": "on"}, {"camera_default": "no"}, {"unknown": True}):
+        defaults = c.ok("GET", "/omni/settings")
+        assert defaults["location_mode"] == "off" and defaults["thinking_default"] is False
+        assert defaults["turn_pace"] == defaults["duplex_sensitivity"] == "balanced"
+        for patch in ({"location_mode": "on"}, {"camera_default": "no"}, {"unknown": True},
+                      {"turn_pace": "responsive"}, {"duplex_sensitivity": "fast"}):
             assert c.call("PATCH", "/omni/settings", patch)[0] == 400
         prefs = {"default_model": "minicpm-o-4.5", "default_voice": "custom", "input_mode": "ptt",
+                 "turn_pace": "fast", "duplex_sensitivity": "responsive",
                  "interruption_mode": "headphones", "thinking_default": False, "camera_default": False,
                  "tools_default": False, "location_mode": "ask", "preferred_mic_id": "input"}
         c.ok("PATCH", "/omni/settings", prefs)
@@ -3502,6 +3624,16 @@ def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
             assert "speech_streaming" in data
         assert not view["thinking"] and not view["tools_enabled"] and not view["video_enabled"]
         assert view["input_mode"] == "ptt" and view["interruption_mode"] == "headphones"
+        assert view["turn_pace"] == "fast" and view["duplex_sensitivity"] == "responsive"
+        path += "/" + view["call_id"]
+        assert c.call("PATCH", path, {"turn_pace": "invalid"})[0] == 400
+        patch = {"turn_pace": "patient", "duplex_sensitivity": "balanced"}
+        assert patch.items() <= c.ok("PATCH", path, patch).items()
+        assert patch.items() <= c.ok("GET", path).items()
+        assert patch.items() <= session._session_ready_payload().items()
+        session.end()
+        assert patch.items() <= c.ok("GET", path).items()
+        assert c.call("PATCH", path, patch)[0] == 404
         assert c.ok("DELETE", "/omni/voices/custom")["deleted"] == "custom"
         assert c.ok("GET", "/omni/settings")["default_voice"] == "default"
     finally:

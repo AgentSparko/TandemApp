@@ -1,31 +1,12 @@
 import { html, nothing } from 'lit';
-import { callModes, aecModes } from '../chat/call-duplex';
+import { callModes, aecModes, turnPaces, duplexSensitivities } from '../chat/call-duplex';
 import { acquireMedia } from '../chat/call-media';
 import { customElement, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
-import { call } from '../chat/remote';
-import { locate, type LocationMode } from '../chat/call-location';
+import { call, type OmniSettings } from '../chat/remote';
+import { locate } from '../chat/call-location';
 import type { CallAvailability, Voice } from '../chat/call-wire';
 
-interface Settings {
-  call_mode: string;
-  aec_mode: string;
-  default_model: string;
-  default_voice: string;
-  background_model: string | null;
-  delegation_enabled: boolean;
-  progress_mode: 'quiet' | 'important' | 'conversational';
-  preferred_mic_id: string | null;
-  preferred_speaker_id: string | null;
-  location_mode: LocationMode;
-  interruption_mode: string;
-  input_mode: string;
-  thinking_default: boolean;
-  tools_default: boolean;
-  camera_default: boolean;
-  share_chat_location: boolean;
-  approximate: boolean;
-}
 interface Catalog {
   models: string[];
   omni_models: string[];
@@ -45,7 +26,7 @@ const options = (ids: string[]) => ids.map(id => [id, id]);
 
 @customElement('qse-omni')
 export class Omni extends LightElement {
-  @state() private prefs?: Settings;
+  @state() private prefs?: OmniSettings;
   @state() private catalog?: Catalog;
   @state() private devices: MediaDeviceInfo[] = [];
   @state() private busy = false;
@@ -91,16 +72,17 @@ export class Omni extends LightElement {
 
   load() {
     return this.run(async () => {
-      this.prefs = await call<Settings>(settings);
+      this.prefs = { thinking_default: false, turn_pace: 'balanced', duplex_sensitivity: 'balanced',
+        ...await call<OmniSettings>(settings) };
       this.catalog = await call<Catalog>(voices);
     });
   }
 
-  save(patch: Partial<Settings>) {
+  save(patch: Partial<OmniSettings>) {
     return this.run(async () => {
       if ('preferred_mic_id' in patch) this.stopMic();
       if ('default_model' in patch || 'preferred_speaker_id' in patch) this.stopAudio();
-      this.prefs = await call<Settings>(settings, { ...post(patch), method: 'PATCH' });
+      this.prefs = { ...this.prefs, ...patch, ...await call<OmniSettings>(settings, { ...post(patch), method: 'PATCH' }) };
       if ('default_model' in patch || 'default_voice' in patch) {
         this.catalog = undefined;
         this.catalog = await call<Catalog>(voices);
@@ -203,13 +185,13 @@ export class Omni extends LightElement {
 
   render() {
     const s = this.prefs, c = this.catalog;
-    const select = (key: keyof Settings, label: string, items: string[][]) => html`
+    const select = (key: keyof OmniSettings, label: string, items: string[][]) => html`
       <label class="field field-block">${label}
         <select style="max-width:100%" name=${key} ?disabled=${this.busy} @change=${(e: Event) => this.save({ [key]: value(e) || (key === 'default_model' ? '' : null) })}>
           ${items.map(([id, title]) => html`<option value=${id} ?selected=${id === (s?.[key] ?? '')}>${title}</option>`)}
         </select>
       </label>`;
-    const toggle = (key: keyof Settings, label: string) => html`
+    const toggle = (key: keyof OmniSettings, label: string) => html`
       <label class="switch"><input type="checkbox" name=${key} ?disabled=${this.busy} .checked=${!!s?.[key]} @change=${() => this.save({ [key]: !s?.[key] })}>${label}</label>`;
     const devices = (kind: MediaDeviceKind) => [['', 'System default'], ...this.devices.filter(d => d.kind === kind && d.deviceId)
       .map((d, i) => [d.deviceId, d.label || 'Device ' + (i + 1)])];
@@ -267,6 +249,8 @@ export class Omni extends LightElement {
             ${select('call_mode', 'Conversation Mode', callModes)}
             ${select('aec_mode', 'Software Echo Cancellation', aecModes)}
             ${select('input_mode', 'Input', [['vad', 'VAD · Hands-free'], ['ptt', 'PTT · Hold to talk']])}
+            ${select('turn_pace', 'Turn-end pace', turnPaces)}
+            ${select('duplex_sensitivity', 'Duplex turn sensitivity', duplexSensitivities)}
             ${select('interruption_mode', 'Interruptions', [['speaker_safe', 'Speaker-safe'], ['headphones', 'Headphones — Auto barge-in']])}
           </div>
           <div class="toolbar">${toggle('thinking_default', 'Thinking')}${toggle('tools_default', 'Tools')}${toggle('camera_default', 'Camera')}</div>
