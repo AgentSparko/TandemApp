@@ -1,0 +1,211 @@
+"""Call WS v2 -> chatd -> controller -> native realtime, with a scripted engine."""
+from __future__ import annotations
+
+import json
+import queue
+import struct
+import threading
+from contextlib import contextmanager, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from proxy_util import Proxy, api_key, run
+from chatd_util import Chat
+from chatd.call_duplex import DuplexBridge
+from chatd.calls import inspect_model_modalities
+from chatd.terminals import WsConn, ws_accept
+from proxy import app, authz, tokens
+from test_chatd_calls import _TestWsClient, _in_process_call
+
+AUDIO = struct.pack("<BIIhh", 3, 1, 24000, 217, -14)
+JPEG = b"\xff\xd8" + bytes(8) + b"\xff\xd9"
+UNIT = struct.pack("<BIIII", 17, 1, 2, 32000, len(JPEG)) + bytes(32000) + JPEG
+UPGRADE = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+           "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+
+
+@contextmanager
+def _gateway():
+    received = queue.Queue()
+    caps = {"ready": True, "features": {"vision": True, "audio_in": True, "tts": True}}
+    card = {"id": "voice", "tandem": {"loaded": True, "realtime_duplex": True,
+                                       "capabilities": caps["features"]}}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.partition("?")[0]
+            if path == "/v1/realtime":
+                assert not self.headers.get("Authorization")
+                assert ws_accept(self)
+                ws = WsConn(self)
+                while msg := ws.recv():
+                    op, data = msg
+                    if op == 2:
+                        received.put(data)
+                        ws.binary(AUDIO)
+                        ws.text(json.dumps(dict(type="duplex.unit_done", gen_epoch=1, kv_pos=91,
+                                                kv_max=256, prefill_ms=20, first_pcm_ms=42)))
+                        continue
+                    event = json.loads(data)
+                    received.put(event)
+                    if event["type"] == "session.update":
+                        ws.text('{"type":"session.ready","gen_epoch":1}')
+                    if event["type"] == "duplex.text_inject":
+                        name = event["text"]
+                        ws.text(json.dumps(dict(type="duplex.tool_call", call_id="request-" + name,
+                                                name=name, arguments={"path": "notes.txt", **(
+                                                    {"content": "new"} if name == "write_file" else {})})))
+                    if event["type"] == "duplex.interrupt":
+                        ws.binary(AUDIO)
+                        ws.text('{"type":"duplex.state","state":"listening","gen_epoch":2,"p_speak":0.1}')
+                return
+            doc = {"/v1/models": {"data": [card]}, "/v1/capabilities": caps,
+                   "/health": {"status": "ok"}, "/v1/audio/voices": {"voices": ["default"]}}.get(path)
+            raw = json.dumps(doc).encode()
+            self.send_response(200 if doc else 404)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with Proxy() as px:
+                px.svc.cfg.create_backend(dict(id="audio", label="Voice", kind="tandemllm",
+                                               url=f"http://127.0.0.1:{server.server_port}/v1"))
+                px.sync()
+                yield px, caps, received
+        finally:
+            server.shutdown()
+
+
+def test_realtime_permissions_and_model_card():
+    assert authz.permission_for("GET", "/v1/realtime") == "inference"
+    assert tokens.scope_for("GET", "/v1/realtime?model=voice") == ("inference:openai",)
+    assert authz.permission_for("GET", "/chat-engine/v1/realtime") == "chat-engine"
+    assert tokens.scope_for("GET", "/chat-engine/v1/realtime") == ("chat-engine",)
+    assert inspect_model_modalities({"tandem": {"realtime_duplex": True}})["realtime_duplex"]
+    assert not inspect_model_modalities({"id": "omni"})["realtime_duplex"]
+
+
+def test_proxy_bidirectional_and_loading():
+    with _gateway() as (px, caps, received):
+        headers = {"Authorization": "Bearer " + api_key(px, scopes=("inference:openai",))}
+        path = "/v1/realtime?model=voice&backend=audio"
+        assert px.get("/chat-engine" + path, headers)[0] in (401, 403)
+        assert px.get(path, headers)[0] == 400
+        caps.update(ready=False, reasons=["weights_loading"])
+        status, _, raw = px.get(path, {**headers, **UPGRADE})
+        assert status == 503 and "not ready" in json.loads(raw)["error"]["message"]
+        caps.update(ready=True, reasons=[])
+        px.sync()
+        for url in (path, "/v1/realtime?backend=audio"):
+            with closing(_TestWsClient(px.port, url, headers)) as client:
+                client.send_binary(UNIT)
+                assert received.get(timeout=3) == UNIT
+                assert client.recv_frame(3) == (2, AUDIO)
+                assert json.loads(client.recv_frame(3)[1])["type"] == "duplex.unit_done"
+
+
+def test_bridge_relay_tools_and_interrupt():
+    with _gateway() as (px, _, received):
+        key = app.STATE["accounts"].tokens.mint_service(tokens.CHATD_SERVICE, tokens.CHATD_SCOPES,
+                                                        memory_user=tokens.CHATD_LABEL)
+        with closing(Chat(engine_url=f"http://127.0.0.1:{px.port}/chat-engine", engine_key=key)) as c:
+            cid = c.new()
+            c.svc.workspace(cid).write("notes.txt", b"sample value 42")
+            c.ok("PUT", f"/conversations/{cid}/permission-mode", {"mode": "ask"})
+            c.ok("PATCH", "/tools/write_file", {"policy": "ask"})
+            c.ok("PATCH", "/tools/read_file", {"policy": "always"})
+            c.ok("PATCH", "/omni/settings", {"call_mode": "full_duplex", "aec_mode": "on"})
+            assert c.ok("GET", "/omni/settings")["aec_mode"] == "on"
+            assert c.call("PATCH", "/omni/settings", {"call_mode": "bad"})[0] == 400
+            status, view, _ = c.call("POST", f"/conversations/{cid}/calls", {"model": "voice"})
+            assert status == 201, view
+            with closing(_TestWsClient(c.port, view["ws_path"])) as client:
+                def until(kind):
+                    return client.collect_until(lambda m: m["type"] == kind, timeout=4)[0][-1]
+
+                assert until("session.ready")["call_mode"] == "full_duplex"
+                update = received.get(timeout=3)
+                assert update["type"] == "session.update" and update["voice"] == "default"
+                assert update["tools"] and update["thinking"] and update["system_prompt"]
+                assert update["p_speak_threshold"] == 0.5 and update["max_unit_tokens"] == 24
+                assert until("duplex.state")["gen_epoch"] == 1
+                client.send_binary(UNIT[:-1])
+                assert "Invalid" in until("duplex.error")["message"]
+                client.send_binary(UNIT)
+                assert received.get(timeout=3) == UNIT
+                assert client.recv_frame(3) == (2, AUDIO)
+                assert until("duplex.unit_done")["kv_pos"] == 91
+                client.send_binary(UNIT)
+                assert "Invalid" in until("duplex.error")["message"]  # Duplicate sequence.
+                client.send_json(dict(type="call.settings", video_enabled=False))
+                assert not until("session.ready")["video_enabled"]
+                client.send_binary(struct.pack("<BIIII", 17, 2, 2, 32000, len(JPEG)) + UNIT[17:])
+                assert "Invalid" in until("duplex.error")["message"]
+                for name, result in (("read_file", "42"), ("write_file", "denied")):
+                    client.send_json(dict(type="duplex.text_inject", text=name))
+                    assert received.get(timeout=3)["text"] == name
+                    assert until("duplex.tool_call")["name"] == name
+                    if name == "write_file":
+                        ask = until("permission.request")
+                        client.send_json(dict(type="permission.reply", id=ask["id"], decision="deny"))
+                    answer = received.get(timeout=4)
+                    assert answer["type"] == "duplex.tool_result" and answer["name"] == name
+                    assert answer["call_id"] == "request-" + name and result in answer["content"].lower()
+                    until("tool.result")
+                interrupt = {"type": "duplex.interrupt", "reason": "barge_in"}
+                client.send_json(interrupt)
+                assert received.get(timeout=3) == interrupt
+                events, pcm = client.collect_until(lambda e: e["type"] == "duplex.state", timeout=4)
+                assert not pcm and events[-1]["gen_epoch"] == 2
+                client.send_json({"type": "duplex.reset"})
+                assert received.get(timeout=3) == {"type": "duplex.reset"}
+                client.send_json(dict(type="call.settings", call_mode="turn_based", aec_mode="off"))
+                ready = until("session.ready")
+                assert ready["call_mode"] == "turn_based" and ready["aec_mode"] == "off"
+                client.send_json(dict(type="call.settings", call_mode="full_duplex"))
+                assert until("session.ready")["call_mode"] == "full_duplex"
+                assert received.get(timeout=3)["type"] == "session.update"
+                assert until("duplex.state")["gen_epoch"] == 1
+
+
+def test_audio_passes_same_object_to_ws_writer():
+    bridge = DuplexBridge.__new__(DuplexBridge)
+    writer = Mock()
+    bridge.call = SimpleNamespace(epoch=1, ws=SimpleNamespace(ws=writer, WRITE_LOCK_TIMEOUT_S=2))
+    bridge.audio(AUDIO)
+    assert writer.send.call_args.args[0] == 2 and writer.send.call_args.args[1] is AUDIO
+    bridge.call.epoch = 2
+    bridge.audio(AUDIO)
+    writer.send.assert_called_once()
+
+
+def test_unsupported_falls_back_without_changing_defaults(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    try:
+        assert svc.omni_settings()["call_mode"] == "turn_based"
+        svc.patch_omni_settings({"call_mode": "full_duplex", "aec_mode": "auto"})
+        view = svc.calls.start(cid, {})
+        session = svc.calls.by_id[view["call_id"]]
+        events = []
+        session._send_json = events.append
+        session._update_settings({"call_mode": "full_duplex"})
+        assert events[-1]["call_mode"] == "turn_based" and events[-1]["mode_notice"]
+        assert view["call_mode"] == "turn_based" and view["mode_notice"]
+        assert not session.ended and session.duplex is None
+        assert svc.omni_settings()["call_mode"] == "full_duplex"
+    finally:
+        svc.close()
+
+
+if __name__ == "__main__":
+    run(globals())

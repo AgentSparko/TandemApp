@@ -441,6 +441,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if chat_forward.route(self, "GET", STATE["auth"]):     # the Chat tab's chatd (SRV-343)
             return
+        if self.path.partition("?")[0].rstrip("/") in ("/v1/realtime", "/chat-engine/v1/realtime"):
+            from proxy import realtime
+            return realtime.handle(self, STATE)
         if self._chat_engine("GET"):
             return
         raw = self.path.split("?")[0]

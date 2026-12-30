@@ -36,6 +36,7 @@ from chatd.call_speech import (
     spoken_tool_cue,
     wav_stream_to_pcm16,
 )
+from chatd import call_duplex
 from chatd.call_wire import (
     BIN_MIC_AUDIO,
     BIN_VIDEO_FRAME,
@@ -207,6 +208,8 @@ def inspect_model_modalities(m: dict) -> dict:
         "node": str(node) if node else None,
         "loaded": loaded,
         "is_omni": is_omni,
+        "realtime_duplex": caps.get("realtime_duplex", card.get(
+            "realtime_duplex", m.get("realtime_duplex"))) is True,
         "vision": vision,
         "audio_in": audio_in,
         "audio_out": audio_out,
@@ -716,6 +719,7 @@ class CallSession:
         self.epoch = 0
 
         self.lock = threading.RLock()
+        self.duplex: call_duplex.DuplexBridge | None = None
         self.ws: CallWs | None = None
         self._active_ws: CallWs | None = None
         self._ws_ever_attached = False
@@ -910,11 +914,13 @@ class CallSession:
             if old_ws is not None and old_ws is not ws:
                 old_ws.close()
 
-            self._ensure_tts_worker()
+            call_duplex.configure(self)
             self._send_json(self._session_ready_payload())
             if self.preferences.get("delegation_enabled"):
                 self._send_json({"type": "call.tasks", "tasks": self.manager.tasks.status(self, full=True)})
             self._emit_state("listening", self.epoch)
+            if bridge := self.duplex:
+                bridge.start()
 
             while not self.ended and not ws.closed:
                 msg = ws.recv()
@@ -931,6 +937,8 @@ class CallSession:
             ws.close()
 
     def _handle_binary(self, data: bytes) -> None:
+        if bridge := self.duplex:
+            return bridge.unit(data)
         try:
             kind, payload = decode_client_binary(data)
         except ValueError as exc:
@@ -998,6 +1006,8 @@ class CallSession:
             self._location_reply(obj)
         elif mtype == "permission.reply":
             self._handle_permission_reply(obj)
+        elif bridge := self.duplex:
+            bridge.control(obj)
         elif mtype == "input.commit":
             self._commit_input(obj)
 
@@ -1146,7 +1156,7 @@ class CallSession:
             "WHERE id = ?",
             (model_s, voice_s, thinking_i, tools_i, self.id),
         )
-        self._send_json(self._session_ready_payload())
+        call_duplex.configure(self, obj)
 
     def _handle_permission_reply(self, obj: dict) -> None:
         cid = str(obj.get("id") or "")
@@ -1186,6 +1196,8 @@ class CallSession:
             perms = list(self._pending_perms.values())
             self._drain_tts_queue_locked()
 
+        if bridge := self.duplex:
+            bridge.interrupt(origin)
         for wait in perms:
             wait["event"].set()
         for t in turns:
@@ -1259,6 +1271,7 @@ class CallSession:
             else:
                 skip = False
                 self.ended = True
+                bridge, self.duplex = self.duplex, None
                 self._clear_location()
                 # Kept workers may outlive this session. Release uncommitted media now.
                 self._mic_buf.clear()
@@ -1287,6 +1300,8 @@ class CallSession:
         self.manager.tasks.close(self, keep_tasks)
         self.cancel_turn(emit_listening=False, origin=reason if reason in (
             "replaced", "conversation_deleted", "shutdown") else "client_close")
+        if bridge:
+            bridge.close()
         if has_tts_worker:
             self._tts_queue.put((0, "stop", None))
         if ws is not None and not ws.closed:
@@ -3017,6 +3032,7 @@ class CallManager:
             speak_tool_cues=speak_tool_cues,
         )
         session.preferences = preferences
+        call_duplex.negotiate(session)
 
         # Atomically check active call and reserve/replace ownership under CallManager._lock
         old_session: CallSession | None = None

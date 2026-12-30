@@ -117,6 +117,7 @@ ROUTES: tuple = (
     (GET, "exact", "/metrics", "metrics:read"),
     # inference, through a session now and a token later
     (POST, "exact", GATEWAY, "inference"),
+    (GET, "exact", "/v1/realtime", "inference"),
     (GET, "exact", "/v1/audio/voices", "inference"),
     (("POST", "DELETE"), "prefix", "/v1/audio/voices", "settings:write"),
     (GET, "prefix", "/v1/models", "inference"),

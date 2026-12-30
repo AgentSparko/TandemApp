@@ -3,6 +3,8 @@
 // client-side epoch filtering, live thinking + tool execution chips, inline permission replies,
 // and leak-free teardown.
 
+import { DuplexUnitFramer, duplexUpdate, type CallMode } from './call-duplex';
+import type { AecMetrics, AecMode } from './call-aec';
 import { locate, locationConsent, type LocationMode } from './call-location';
 import type { Voice } from './call-wire';
 import type { CallAudioRuntime, CallAudioState } from './call-audio-runtime';
@@ -113,6 +115,10 @@ export interface CallSnapshot {
   speakToolCues: boolean;
   ttsAvailable: boolean;
   audioIn: boolean;
+  callMode: CallMode;
+  aecMode: AecMode;
+  aec?: AecMetrics;
+  pSpeak?: number;
   inputMode: CallInputMode;
   /** Echo-safe default false (tap Interrupt on speakers); enable for hands-free voice barge-in on headphones. */
   autoBargeIn: boolean;
@@ -201,6 +207,7 @@ function initialSnapshot(): CallSnapshot {
     speakToolCues: true,
     ttsAvailable: true,
     audioIn: true,
+    callMode: 'turn_based', aecMode: 'auto', pSpeak: undefined,
     inputMode: 'vad',
     autoBargeIn: false,
     pttActive: false,
@@ -277,6 +284,7 @@ export class CallSessionController {
   private activeCommitId: string | null = null;
   private pendingCommit: { id: string; generation: number } | null = null;
   private ttsActive = false;
+  private duplex?: DuplexUnitFramer;
   private commitGeneration = 0;
   private cancelCapture: (() => void) | null = null;
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -460,11 +468,13 @@ export class CallSessionController {
     }
     s.micReady = micReady;
     if (s.activeTurnId === null) this.activeCommitId = null;
-    s.turnBusy = this.pendingCommit !== null || s.activeTurnId !== null;
+    s.turnBusy = this.pendingCommit !== null || s.activeTurnId !== null ||
+      (!!this.duplex && (s.phase === 'speaking' || s.phase === 'tool_running'));
     s.outputBusy = s.assistantAudioActive || this.echoTailActive;
-    s.canListen = this.micAvailable && !s.turnBusy && !s.outputBusy;
+    s.canListen = this.micAvailable && (!!this.duplex || (!s.turnBusy && !s.outputBusy));
+    s.aec = this.audio.aec?.metrics;
     // Once the server releases a turn, only local audio can decide when listening resumes.
-    if (this.acceptsInput && !s.turnBusy) {
+    if (!this.duplex && this.acceptsInput && !s.turnBusy) {
       s.phase = s.assistantAudioActive ? 'speaking' : s.outputBusy ? 'cooldown' : 'listening';
     }
     this.emit();
@@ -601,6 +611,7 @@ export class CallSessionController {
       model: view.model,
       voice: view.voice || 'default', voices: view.voices ?? [],
       speechStreaming: view.speech_streaming ?? null,
+      callMode: view.call_mode ?? 'turn_based', aecMode: view.aec_mode ?? 'auto',
       inputMode: view.input_mode ?? 'vad',
       autoBargeIn: view.interruption_mode === 'headphones',
       locationMode: view.location_mode === 'ask' ? 'ask' : 'off',
@@ -705,7 +716,7 @@ export class CallSessionController {
 
     sock.onopen = () => {
       if (this.ws !== sock || this.ended) return;
-      if (this.snap.phase === 'connecting') {
+      if (this.snap.phase === 'connecting' && this.snap.callMode !== 'full_duplex') {
         this.patch({ phase: 'listening', error: null });
       }
       if (this.pingIntervalMs > 0) {
@@ -815,6 +826,7 @@ export class CallSessionController {
 
   /** Idempotent terminal cleanup of mic, camera/screen, timers, VAD buffers, and WebSocket. */
   private disposeMediaAndSocket(): void {
+    this.duplex = undefined;
     this.locationGeneration++;
     clearTimeout(this.locationTimer);
     this.admissionGeneration++;
@@ -889,6 +901,7 @@ export class CallSessionController {
   // ---- Wire send helpers ----------------------------------------------------------------------
 
   private sendJson(msg: CallClientMsg): boolean {
+    if (msg.type === 'media.clear' && msg.video) this.duplex?.setVideo();
     if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
     try {
       this.ws.send(JSON.stringify(msg));
@@ -912,6 +925,10 @@ export class CallSessionController {
   private sendVideoFrame(frame: CapturedFrame): boolean {
     if (!this.acceptsInput || !this.snap.vision || !this.snap.videoEnabled || !this.ws || this.ws.readyState !== WS_OPEN) return false;
     try {
+      if (this.duplex) {
+        this.duplex.setVideo(frame.jpeg);
+        return true;
+      }
       this.videoSeq = (this.videoSeq + 1) >>> 0;
       this.ws.send(encodeVideoFrame(this.videoSeq, frame.width, frame.height, frame.jpeg));
       this.patch({ framesSent: this.snap.framesSent + 1 });
@@ -932,6 +949,7 @@ export class CallSessionController {
     }
     // Instant barge-in epoch filter: drop stale audio frames immediately before playback
     if (frame.epoch < this.minValidEpoch) return;
+    if (this.duplex) this.advanceEpoch(frame.epoch);
     if (frame.epoch > this.snap.epoch) {
       this.patch({ epoch: frame.epoch });
     }
@@ -968,11 +986,46 @@ export class CallSessionController {
       case 'location.request':
         void this.shareLocation(msg.id);
         return;
+      case 'duplex.state':
+      case 'duplex.unit_done':
+      case 'duplex.text.delta':
+      case 'duplex.context_limit':
+      case 'duplex.error': {
+        if (!this.duplex) return;
+        const patch = duplexUpdate(msg, this.snap);
+        if (patch.epoch != null) {
+          if (patch.epoch < this.minValidEpoch) return;
+          this.advanceEpoch(patch.epoch);
+        }
+        if (msg.type === 'duplex.context_limit') this.sendJson({ type: 'duplex.reset' });
+        this.patch(patch);
+        return;
+      }
       case 'session.ready':
         // Settings replies for the previous model can still be in flight.
         if (this.pendingModel !== null && msg.model !== this.pendingModel) return;
         this.pendingModel = null;
+        const mode = msg.call_mode ?? 'turn_based';
+        if (msg.restart_duplex || !!this.duplex !== (mode === 'full_duplex')) {
+          this.audio.flush();
+          this.vad.reset();
+          this.preRoll = [];
+          this.vadSentChunks = this.pttSentChunks = 0;
+          this.invalidateCommit();
+          this.minValidEpoch = msg.epoch ?? 0;
+          this.duplex = mode === 'full_duplex' ? new DuplexUnitFramer(unit => {
+            if (this.ws?.readyState !== WS_OPEN) return;
+            this.ws.send(unit);
+            if (unit.length > 32017) this.patch({ framesSent: this.snap.framesSent + 1 });
+          }) : undefined;
+          this.patch({ epoch: this.minValidEpoch, phase: 'listening', activeTurnId: null, pSpeak: undefined,
+            pttActive: false, pendingPermission: null, detail: null, liveCaptions: '', liveTools: [] });
+        }
+        if (!msg.video_enabled) this.duplex?.setVideo();
+        this.audio.aec?.configure(msg.aec_mode ?? this.snap.aecMode, !!this.duplex || !this.snap.autoBargeIn);
         this.patch({
+          callMode: mode, aecMode: msg.aec_mode ?? this.snap.aecMode,
+          ...(msg.mode_notice ? { mediaNotice: msg.mode_notice } : {}),
           callId: msg.call_id,
           conversationId: msg.conversation_id,
           model: msg.model,
@@ -1086,7 +1139,7 @@ export class CallSessionController {
         const liveTools = existing
           ? this.snap.liveTools.map((t) => (t.callId === msg.call_id ? { ...t, ...tool } : t))
           : [...this.snap.liveTools, tool];
-        this.patch({ liveTools, phase: 'tool_running', detail: tool.label });
+        this.patch({ liveTools: this.duplex ? liveTools.slice(-6) : liveTools, phase: 'tool_running', detail: tool.label });
         return;
       }
 
@@ -1152,6 +1205,7 @@ export class CallSessionController {
         return;
 
       case 'turn.done': {
+        if (this.duplex) return;
         const turnKey = msg.turn_id || `ep_${msg.epoch}`;
         if (this.recordedAssistantTurns.has(turnKey)) return;
         this.recordedAssistantTurns.add(turnKey);
@@ -1248,6 +1302,18 @@ export class CallSessionController {
   /** Feed an incoming 16 kHz PCM16 mic frame (also callable directly in unit tests). */
   handleMicChunk(pcm16: Int16Array): void {
     if (!this.micAvailable) return;
+    if (this.duplex) {
+      const speaking = this.snap.assistantAudioActive || this.snap.phase === 'speaking';
+      const open = this.snap.inputMode !== 'ptt' || this.snap.pttActive;
+      const frame = open ? pcm16 : new Int16Array(pcm16.length);
+      const result = this.vad.process(frame, MIC_SAMPLE_RATE, { enabled: open, assistantSpeaking: speaking,
+        allowBargeIn: open });
+      if (speaking && !result.bargedIn && result.rms >= 0.022 && this.audio.aec?.metrics.doubleTalk) {
+        this.interrupt({ keepVadSpeech: true });
+      }
+      this.duplex.push(frame);
+      return;
+    }
     if (this.snap.outputBusy && !this.snap.assistantAudioActive && !this.echoTailActive) this.patch({});
     if (this.snap.inputMode === 'ptt' || this.snap.pttActive) {
       // In PTT mode, compute live meter levels without auto-committing
@@ -1298,6 +1364,7 @@ export class CallSessionController {
   }
 
   private handleVadSpeechEnd(_speechDurationMs: number): void {
+    this.duplex?.endUtterance();
     const hadAudio = this.vadSentChunks > 0;
     this.vadSentChunks = 0;
     this.patch({ micSpeaking: false });
@@ -1336,6 +1403,11 @@ export class CallSessionController {
       micSpeaking: opts?.keepVadSpeech ? this.snap.micSpeaking : false,
       outputBars: emptyBars(),
     });
+    if (this.duplex) {
+      this.duplex.interrupt();
+      this.sendJson({ type: 'duplex.interrupt', reason: opts?.keepVadSpeech ? 'barge_in' : 'user_interrupt' });
+      return;
+    }
     this.sendJson({ type: 'media.clear', audio: true });
     const sent = this.sendJson({ type: 'turn.cancel', origin });
     if (!sent && this.snap.conversationId && this.snap.callId) {
@@ -1347,6 +1419,7 @@ export class CallSessionController {
   async commitInput(text?: string): Promise<boolean> {
     if (!this.acceptsInput) return false;
     const trimmed = text?.trim() ?? '';
+    if (this.duplex) return !!trimmed && this.sendJson({ type: 'duplex.text_inject', text: trimmed });
     const speechEndMs = trimmed ? undefined : this.nowFn();
     if (trimmed) {
       this.audio.unlockPlayback?.();
@@ -1459,6 +1532,7 @@ export class CallSessionController {
   setAutoBargeIn(enabled: boolean): void {
     if (this.snap.autoBargeIn === enabled) return;
     this.clearPartialAudio();
+    this.audio.aec?.configure(this.snap.aecMode, !!this.duplex || !enabled);
     this.patch({ autoBargeIn: enabled, pttActive: false, micSpeaking: false });
   }
 
@@ -1469,6 +1543,7 @@ export class CallSessionController {
   }
 
   private clearPartialAudio(): void {
+    this.duplex?.clearAudio();
     // Audio waiting for a JPEG has not yet been consumed by input.commit.
     if (this.cancelCapture && !this.pendingUserText) this.invalidateCommit();
     this.vad.reset();
@@ -1497,6 +1572,7 @@ export class CallSessionController {
 
   endPtt(): void {
     if (!this.snap.pttActive) return;
+    this.duplex?.endUtterance();
     const hadAudio = this.pttSentChunks > 0;
     this.pttSentChunks = 0;
     this.patch({ pttActive: false, micSpeaking: false });
@@ -1685,6 +1761,8 @@ export class CallSessionController {
   }
 
   updateSettings(patch: {
+    call_mode?: CallMode;
+    aec_mode?: AecMode;
     thinking?: boolean;
     tools?: boolean;
     voice?: string | null;
@@ -1693,6 +1771,11 @@ export class CallSessionController {
     clear_video?: boolean;
     speak_tool_cues?: boolean;
   }): void {
+    if (patch.call_mode && patch.call_mode !== this.snap.callMode) {
+      this.audio.flush();
+      this.clearPartialAudio();
+      this.patch({ phase: 'connecting' });
+    }
     if (patch.model !== undefined) {
       if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
       else {
