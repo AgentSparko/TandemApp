@@ -1946,6 +1946,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                     "audio_in": audio_in, "audio_out": audio_out, "tts": tts_cap,
                     "structured": bool(c.get("structured", False))},
                 "loaded": bool(card.get("loaded", True)),
+                "_node": card.get("node") or card.get("backend") or m.get("owned_by"),
                 "_local_helper": bool(ours or (not cloud and card.get("kind") in (
                     None, "vllm", "sglang", "tandemllm", "engine"))),
                 "_node": card.get("node") or card.get("host") or card.get("backend")

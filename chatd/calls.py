@@ -486,6 +486,7 @@ class _TurnContext:
         self.tts_rtf: float | None = None
         self.tts_queued = False
         self.tts_started = False
+        self.speaking_emitted = False
         self.tts_ended = False
         self.tts_aborted = False
         self.tts_error: str | None = None
@@ -1496,6 +1497,7 @@ class CallSession:
                             if isinstance(r, str) and r:
                                 if not in_thinking_state:
                                     in_thinking_state = True
+                                    turn.speaking_emitted = False
                                     self._emit_state("thinking", turn.epoch)
                                 step_reasoning_chunks.append(r)
                                 full_reasoning_chunks.append(r)
@@ -1511,6 +1513,7 @@ class CallSession:
                                     if piece_kind == "thinking":
                                         if not in_thinking_state:
                                             in_thinking_state = True
+                                            turn.speaking_emitted = False
                                             self._emit_state("thinking", turn.epoch)
                                         step_reasoning_chunks.append(piece)
                                         full_reasoning_chunks.append(piece)
@@ -1657,6 +1660,7 @@ class CallSession:
                         "arguments": raw_args,
                     })
 
+                turn.speaking_emitted = False
                 self._emit_state(
                     "tool_running",
                     turn.epoch,
@@ -1898,9 +1902,11 @@ class CallSession:
             except Exception:                                       # noqa: BLE001
                 base_prompt = None
 
+        # Keep the live-call system prompt invariant across turns (based on call capabilities
+        # rather than per-turn frame/audio presence) so KV prefix caches hit even with tools on.
         sys_text = _voice_system_prompt(
-            has_video=bool(vision_ok and (active_b64_frames or self.video_enabled)),
-            has_audio=bool(audio_in_ok and (turn.pcm or self.model_meta.get("audio_in"))),
+            has_video=bool(vision_ok),
+            has_audio=bool(audio_in_ok),
             tools_enabled=turn.tools_enabled,
             tool_names=tool_names,
             base_prompt=base_prompt,
@@ -2373,9 +2379,11 @@ class CallSession:
                         turn.tts_started = True
                         turn.ttfa_ms = int((time.monotonic() - turn.started_mono) * 1000)
                         self._send_json({"type": "tts.start", "epoch": epoch, "sample_rate": sr})
+                    if not turn.speaking_emitted:
                         with self.lock:
                             cur_state = self.state
                         if cur_state != "tool_running":
+                            turn.speaking_emitted = True
                             self._emit_state("speaking", epoch)
                     turn.tts_audio_s += len(pcm) / (sr * 2.0)
                     for piece in slice_pcm16_chunks(pcm, sr, chunk_ms=TTS_CHUNK_MS):

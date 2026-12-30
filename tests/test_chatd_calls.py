@@ -2538,3 +2538,90 @@ def test_tts_error_mid_turn_preserves_subsequent_tool_permission_epoch():
         eng.close()
 
 
+# ================================================================== 26. Stress-audit polish: invariant system prompt, post-tool speaking state, node label
+def test_call_system_prompt_invariant_and_post_tool_speaking_state():
+    eng = _MockOmniEngine()
+    seen_sys: list[str] = []
+    step_n = {"n": 0}
+
+    def _handler(body, send):
+        msgs = body.get("messages") or []
+        if msgs and msgs[0].get("role") == "system":
+            seen_sys.append(msgs[0].get("content") or "")
+        step_n["n"] += 1
+        if step_n["n"] == 1:
+            # Step 1: tool call directly without spoken pre-tool text -> spoken continuity cue fires during tool_running
+            send({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_sp_1",
+                "type": "function",
+                "function": {"name": "quick_tool", "arguments": "{}"},
+            }]}, "finish_reason": "tool_calls"}]})
+        elif step_n["n"] == 2:
+            # Step 2: thinking + final answer after tool_running
+            send({"choices": [{"delta": {"reasoning_content": "Got tool output."}, "finish_reason": None}]})
+            send({"choices": [{"delta": {"content": "The check succeeded cleanly."}, "finish_reason": "stop"}]})
+        else:
+            # Turn 2: video enabled + fresh frame -> system prompt must remain byte-identical!
+            send({"choices": [{"delta": {"content": "I see the frame."}, "finish_reason": "stop"}]})
+
+    eng.chat_handler = _handler
+    url = eng.start()
+    c = Chat(engine_url=url)
+    try:
+        cid = c.new()
+        st, info, _ = c.call(
+            "POST", f"/conversations/{cid}/calls",
+            {"thinking": True, "tools": True, "video_enabled": False, "speak_tool_cues": True},
+        )
+        assert st == 201
+        assert info["node"] == "node-omni"
+
+        class _QuickTool:
+            name = "quick_tool"
+            description = "Quick tool"
+            source = {}
+            sandbox = False
+            risk = "read"
+            @staticmethod
+            def openai():
+                return {"type": "function", "function": {"name": "quick_tool", "parameters": {"type": "object", "properties": {}}}}
+            @staticmethod
+            def executor(ctx, args):
+                from chatd.tools import Result
+                time.sleep(0.08)
+                return Result("ok-42")
+
+        c.svc.tools_for = lambda *a, **kw: [_QuickTool()]
+        c.svc._decide = lambda *a, **kw: ("allow", "policy")
+
+        ws = _TestWsClient(c.port, info["ws_path"])
+        try:
+            ws.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
+
+            # Turn 1: text-only (no video frame, no audio) with tool + continuity cue + Step 2 thinking + spoken reply
+            ws.send_json({"type": "input.commit", "text": "Run quick tool"})
+            evs1, bin1 = ws.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
+            states1 = [e["state"] for e in evs1 if e.get("type") == "state"]
+            assert "tool_running" in states1
+            assert "thinking" in states1
+            # Speaking MUST be emitted after Step 2 thinking even though continuity cue already triggered TTS during tool_running
+            t_idx = len(states1) - 1 - states1[::-1].index("thinking")
+            assert "speaking" in states1[t_idx:], f"expected speaking after Step 2 thinking, got {states1}"
+            assert bin1, "expected TTS audio frames"
+
+            # Turn 2: enable video + send a JPEG frame -> system prompt must stay identical for KV prefix cache reuse
+            ws.send_json({"type": "session.config", "video_enabled": True})
+            ws.send_binary(struct.pack("!BI", BIN_VIDEO_FRAME, 1) + b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9")
+            ws.send_json({"type": "input.commit", "text": "What do you see?"})
+            ws.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
+
+            assert len(seen_sys) >= 3
+            assert seen_sys[0] == seen_sys[-1], "system prompt must stay invariant across turns to preserve prefix cache"
+        finally:
+            ws.close()
+    finally:
+        c.close()
+        eng.close()
+
+
+
