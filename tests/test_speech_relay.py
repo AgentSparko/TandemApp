@@ -57,7 +57,20 @@ class FakeAudioServer:
             def log_message(self, fmt, *a):
                 pass
 
+            def registry(self, code, doc):
+                body = json.dumps(doc).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_DELETE(self):
+                self.registry(409, {"error": "builtin", "path": self.path})
+
             def do_GET(self):
+                if self.path == "/v1/audio/voices":
+                    return self.registry(200, {"voices": [{"id": parent.tag}]})
                 if self.path.split("?")[0] == "/v1/models":
                     body = json.dumps({"object": "list", "data": parent.models}).encode()
                     self.send_response(200)
@@ -76,6 +89,8 @@ class FakeAudioServer:
                 doc = json.loads(raw.decode() or "{}")
                 parent.requests.append({"path": self.path, "body": doc,
                                         "headers": dict(self.headers)})
+                if self.path == "/v1/audio/voices":
+                    return self.registry(201, doc)
                 if self.path == "/v1/audio/speech":
                     if parent.speech_status != 200:
                         err = parent.speech_err_body if parent.speech_err_body is not None else (
@@ -647,3 +662,36 @@ def test_pcm_relay_first_chunk_and_disconnect_during_upstream_silence():
     finally:
         for sock in (client, downstream, upstream, backend):
             sock.close()
+
+
+def test_voice_registry_routes_preserve_status_body_and_permissions():
+    from proxy import app, tokens
+    import test_auth_tokens as auth
+
+    voice = {"id": "test_voice", "language": "en", "reference_audio": "UklGRg=="}
+    with FakeAudioServer([{"id": "omni", "output_modalities": ["audio"]}]) as upstream, \
+            Proxy(env=auth.ON) as px:
+        px.svc.cfg.create_backend({"id": "speech", "kind": "tandemllm", "label": "Speech",
+                                   "url": upstream.url})
+        px.sync()
+        auth.make("own", "owner")
+        owner = auth.sign_in(px, "own")
+        read, _ = auth.new_token(px, owner, label="listen", scopes=["inference:openai"])
+        write, _ = auth.new_token(px, owner, label="create", scopes=["settings:write"])
+        key = app.STATE["accounts"].tokens.mint_service(
+            tokens.CHATD_SERVICE, tokens.CHATD_SCOPES, memory_user=tokens.CHATD_LABEL)
+        path = "/v1/audio/voices"
+        assert px.get(path, auth.bearer(read))[0] == 200
+        assert px.post(path, voice, auth.bearer(read))[0] == 403
+        assert px.request("DELETE", path + "/id", headers=auth.bearer(read))[0] == 403
+        assert px.post(path, voice, auth.bearer(write))[0] == 201
+        assert px.get(path + "?backend=missing", owner)[0] == 404
+        for prefix, headers in (("", owner), ("/chat-engine", auth.bearer(key))):
+            status, _, data = px.get(prefix + path + "?model=omni", headers)
+            assert status == 200 and json.loads(data)["voices"] == [{"id": "eng"}]
+            status, _, data = px.post(prefix + path + "?backend=speech", voice, headers)
+            assert status == 201 and json.loads(data) == voice
+            status, _, data = px.request("DELETE", prefix + path + "/preset?model=omni", headers=headers)
+            assert status == 409 and json.loads(data) == {"error": "builtin", "path": path + "/preset"}
+            assert px.request("DELETE", prefix + path + "/a/b", headers=headers)[0] == 400
+        assert all("Authorization" not in request["headers"] for request in upstream.requests)

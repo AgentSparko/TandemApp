@@ -152,6 +152,7 @@ export interface CallAudioController {
   readonly audioState?: CallAudioState;
   readonly contextRunning?: boolean;
   unlockPlayback?(): void;
+  setOutput?(deviceId: string): void;
   startMic(deviceId?: string): Promise<void>;
   stopMic(): void;
   setMicMuted(muted: boolean): void;
@@ -220,6 +221,11 @@ export class CallAudioEngine implements CallAudioController {
   private onVisibility = (): void => {
     if (!document.hidden && !this.disposed) this.runtime.activate(true);
   };
+
+  setOutput(deviceId: string): void {
+    const ctx = this.runtime.context as (AudioContext & { setSinkId?(id: string): Promise<void> }) | null;
+    void ctx?.setSinkId?.(deviceId).catch(() => ctx.setSinkId?.('').catch(() => {}));
+  }
 
   async startMic(deviceId?: string): Promise<void> {
     if (this.disposed) return;

@@ -6,7 +6,7 @@
 import type { Route, View } from './router';
 import { currentScope, scopeParams } from './scope';
 
-export type Section = 'chat' | 'overview' | 'performance' | 'usage' | 'hardware' | 'events' | 'health' | 'sparks' | 'models' | 'ocr' | 'api' | 'conductor' | 'playground' | 'dev' | 'add-engine' | 'add-spark' | 'start' | 'app' | 'account' | 'access';
+export type Section = 'chat' | 'overview' | 'performance' | 'usage' | 'hardware' | 'events' | 'health' | 'sparks' | 'models' | 'omni' | 'ocr' | 'api' | 'conductor' | 'playground' | 'dev' | 'add-engine' | 'add-spark' | 'start' | 'app' | 'account' | 'access';
 
 export interface MenuItem {
   id: Section;
@@ -38,6 +38,7 @@ export const MENU: MenuGroup[] = [
     items: [
       { id: 'sparks', label: 'Sparks' },
       { id: 'models', label: 'Models' },
+      { id: 'omni', label: 'Omni & Voice' },
       { id: 'ocr', label: 'OCR' },
       { id: 'api', label: 'API' },
     ],

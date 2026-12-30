@@ -3075,3 +3075,82 @@ describe('Responsive call stage and camera framing', () => {
     expect(view.callOpen).toBe(true);
   });
 });
+
+describe('Live voice and location settings', () => {
+  mockMediaSupport();
+
+  it('applies saved modes, falls back from an unplugged mic and confirms each call', async () => {
+    const { ctrl, socket, audio, capture, backend } = makeSessionRig();
+    const view = await backend.getCall('conv_01', 'call_01');
+    vi.mocked(backend.startCall).mockResolvedValueOnce({
+      ...view, voice: 'saved', video_enabled: false, input_mode: 'ptt', interruption_mode: 'headphones',
+      preferred_mic_id: 'gone', preferred_speaker_id: 'headset', location_mode: 'call',
+    });
+    const geolocation = { getCurrentPosition: vi.fn() };
+    vi.stubGlobal('navigator', { mediaDevices: {}, geolocation });
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    audio.setOutput = vi.fn();
+    vi.mocked(audio.startMic).mockRejectedValueOnce({ name: 'OverconstrainedError' });
+    await ctrl.start('conv_01');
+    expect(audio.startMic).toHaveBeenNthCalledWith(1, 'gone');
+    expect(audio.startMic).toHaveBeenNthCalledWith(2);
+    expect(audio.setOutput).toHaveBeenCalledWith('headset');
+    expect(capture.startCamera).not.toHaveBeenCalled();
+    expect(ctrl.snapshot).toMatchObject({ inputMode: 'ptt', autoBargeIn: true, voice: 'saved' });
+    socket.onopen?.();
+    socket.emitServerJson({ ...view, type: 'session.ready', video_enabled: false });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(geolocation.getCurrentPosition).not.toHaveBeenCalled();
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', location_mode: 'off' });
+    await ctrl.end();
+  });
+
+  it('selects a preset through the live sheet and sends only the next voice setting', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { ctrl, socket } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio' });
+    socket.onopen?.();
+    socket.emitServerJson({
+      type: 'session.ready', call_id: 'call_01', conversation_id: 'conv_01', model: 'omni',
+      voice: 'a', voices: ['a', { id: 'b', name: 'Second preset' }], speech_streaming: true,
+      thinking: true, tools_enabled: true, video_enabled: false, speak_tool_cues: true,
+      tts_available: true, protocol_version: CALL_PROTOCOL_VERSION,
+    });
+    expect(ctrl.snapshot).toMatchObject({ voice: 'a', speechStreaming: true });
+    const stage = new TandemCallStage();
+    Object.assign(stage, { controller: ctrl, snap: ctrl.snapshot, moreOpen: true });
+    const sheet = (stage.render() as TemplateResult).values.find(v => markup(v).includes('<dialog')) as TemplateResult;
+    expect(markup(sheet)).toContain('Applies to next reply');
+    expect(markup(sheet)).toContain('Second preset');
+    (binding(sheet, '@change') as (e: unknown) => void)({ target: { value: 'b' } });
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', voice: 'b' });
+    expect(ctrl.snapshot.voice).toBe('b');
+    await ctrl.end();
+  });
+
+  it('ignores a late fix after revocation and asks again for each location request', async () => {
+    const { ctrl, socket } = makeSessionRig();
+    const getCurrentPosition = vi.fn();
+    vi.stubGlobal('navigator', { geolocation: { getCurrentPosition } });
+    vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
+    await ctrl.start('conv_01', { mode: 'audio' });
+    socket.onopen?.();
+    ctrl.setLocation('call');
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', location_mode: 'call' });
+    ctrl.setLocation('off');
+    const point = { coords: { latitude: 1, longitude: 2, accuracy: 3 } };
+    getCurrentPosition.mock.calls[0][0](point);
+    await Promise.resolve();
+    expect(socket.sentText.at(-1)).toEqual({ type: 'call.settings', location_mode: 'off' });
+    ctrl.setLocation('ask');
+    socket.emitServerJson({ type: 'location.request', id: 'x', mode: 'ask' });
+    expect(socket.sentText.at(-1)).toMatchObject({ id: 'x', status: 'denied' });
+    socket.emitServerJson({ type: 'location.request', id: 'y', mode: 'ask' });
+    getCurrentPosition.mock.calls[1][0](point);
+    await Promise.resolve();
+    expect(socket.sentText.at(-1)).toMatchObject({ id: 'y', status: 'granted', location: { lat: 1, lon: 2 } });
+    expect(ctrl.snapshot.locationStatus).toBe('granted');
+    await ctrl.end();
+    expect(ctrl.snapshot.locationStatus).toBe('');
+  });
+});

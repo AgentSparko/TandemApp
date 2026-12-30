@@ -21,7 +21,7 @@ import re
 import threading
 import time
 
-from chatd import egress
+from chatd import egress, location
 from chatd import engine as engine_mod
 from chatd import render
 from chatd import tools as tools_mod
@@ -211,8 +211,8 @@ def inspect_model_modalities(m: dict) -> dict:
         "tts_available": bool(tts_available),
         "speech_streaming": caps.get("speech_streaming", card.get("speech_streaming")),
         "speech_formats": caps.get("speech_formats", card.get("speech_formats", [])),
-        "voices": card.get("voices", []),
-        "default_voice": card.get("default_voice"),
+        "voices": card.get("voices", m.get("voices", [])),
+        "default_voice": card.get("default_voice", m.get("default_voice")),
         "thinking": thinking,
         "tools": tools,
         "effort_levels": list(caps.get("effort_levels") or []),
@@ -282,7 +282,7 @@ def select_call_model(
         tts_available = False
 
     speech = by_id.get(tts_model, chosen)
-    chosen["speech_backend"] = (speech.get("node"), tts_model)
+    chosen["speech_backend"] = (speech["node"], tts_model)
     for key in ("speech_streaming", "speech_formats", "voices", "default_voice"):
         chosen[key] = speech[key]
 
@@ -696,6 +696,11 @@ class CallSession:
         self._wav_only: set[tuple[str | None, str]] = set()
         self.mode = mode if mode in ("video", "audio") else "video"
         self.voice = (voice or "").strip() or None
+        self.preferences = {}
+        self._fix = None
+        self._fix_until = 0
+        self._location_epoch = 0
+        self._requests = {}
         self.thinking = bool(thinking)
         self.tools_enabled = bool(tools_enabled)
         self.video_enabled = bool(video_enabled) and (self.mode != "audio")
@@ -774,7 +779,7 @@ class CallSession:
     def available_tools(self) -> list[dict]:
         settings = self.svc.settings_of(self.conversation_id)
         info = self._model_info()
-        tools = self.svc.tools_for(settings, info, self.conversation_id)
+        tools = self.svc.tools_for(dict(settings, _call=True), info, self.conversation_id)
         return [
             {
                 "name": t.name,
@@ -808,6 +813,13 @@ class CallSession:
             "effort_off": self.model_meta.get("effort_off") or base.get("effort_off"),
         }
 
+    def _voice_info(self):
+        return {"voice": self.voice or self.model_meta.get("default_voice") or "default",
+                "voices": self.model_meta.get("voices") or [],
+                "speech_streaming": False if self.model_meta.get("speech_backend") in self._wav_only
+                else self.model_meta.get("speech_streaming"),
+                **self.preferences}
+
     def view(self) -> dict:
         turns = self.svc.store.all(
             "SELECT * FROM call_turns WHERE call_id = ? ORDER BY started",
@@ -823,7 +835,7 @@ class CallSession:
             "state": self.state,
             "epoch": self.epoch,
             "mode": self.mode,
-            "voice": self.voice,
+            **self._voice_info(),
             "thinking": self.thinking,
             "tools_enabled": self.tools_enabled,
             "video_enabled": self.video_enabled,
@@ -842,6 +854,7 @@ class CallSession:
     def _session_ready_payload(self) -> dict:
         return {
             "type": "session.ready",
+            **self._voice_info(),
             "call_id": self.id,
             "conversation_id": self.conversation_id,
             "model": self.model,
@@ -960,10 +973,77 @@ class CallSession:
             self._update_settings(obj)
         elif mtype == "media.clear":
             self._handle_media_clear(obj)
+        elif mtype == "location.reply":
+            self._location_reply(obj)
         elif mtype == "permission.reply":
             self._handle_permission_reply(obj)
         elif mtype == "input.commit":
             self._commit_input(obj)
+
+    def _clear_location(self):
+        self._fix = None
+        self._fix_until = 0
+        self._location_epoch += 1
+        for pending in self._requests.values():
+            pending["event"].set()
+        self._requests.clear()
+
+    def _location_reply(self, obj):
+        with self.lock:
+            mode = self.preferences.get("location_mode", "off")
+            if self.ended or mode == "off":
+                return
+            key = obj.get("id")
+            pending = self._requests.get(key) if isinstance(key, str) else None
+            if not pending and (key is not None or mode != "call"):
+                return
+            point = (location.fix(obj.get("location"), self.preferences.get("approximate"))
+                     if obj.get("status", "granted") == "granted" else None)
+            if mode == "call":
+                self._fix = point
+                self._fix_until = time.monotonic() + 300
+            if pending:
+                pending["fix"] = point
+                reason = obj.get("status")
+                if reason in ("timeout", "denied", "unavailable"):
+                    pending["reason"] = reason
+                pending["event"].set()
+
+    def _location(self, turn, *, request=True):
+        with self.lock:
+            mode = self.preferences.get("location_mode", "off")
+            generation = self._location_epoch
+            if mode == "off" or self.ended or turn.cancel_event.is_set():
+                return location.DISABLED
+            if time.monotonic() >= self._fix_until:
+                self._fix = None
+            point = self._fix if mode == "call" else None
+            if not point:
+                if not request or not self.ws:
+                    return {"available": False, "reason": "unavailable"}
+                key = ulid()
+                pending = {"event": threading.Event(), "reason": "timeout"}
+                self._requests[key] = pending
+        if not point:
+            try:
+                self._send_json({"type": "location.request", "id": key, "mode": mode})
+                deadline = time.monotonic() + (40 if mode == "ask" else 12)
+                while time.monotonic() < deadline and not turn.cancel_event.is_set():
+                    if pending["event"].wait(.2):
+                        break
+                point = pending.get("fix")
+                if not point:
+                    return {"available": False, "reason": pending["reason"]}
+            finally:
+                with self.lock:
+                    self._requests.pop(key, None)
+        value = location.describe(point)
+        with self.lock:
+            if generation != self._location_epoch or turn.cancel_event.is_set() or self.ended:
+                return location.DISABLED
+            turn.location_numbers = getattr(turn, "location_numbers", set()) | location.coordinates(point)
+            turn.location_epoch = generation
+            return value
 
     def _handle_media_clear(self, obj: dict) -> None:
         clear_audio = bool(obj.get("audio"))
@@ -1004,7 +1084,12 @@ class CallSession:
         selection = self._check_model(req) if req else None
         if req and not selection:
             return
+        if selection:
+            self.manager.catalog(selection[0], selection[1])
         with self.lock:
+            if obj.get("location_mode") in ("off", "ask", "call"):
+                self._clear_location()
+                self.preferences["location_mode"] = obj["location_mode"]
             if "thinking" in obj and obj["thinking"] is not None:
                 self.thinking = bool(obj["thinking"])
             if "tools" in obj and obj["tools"] is not None:
@@ -1023,6 +1108,9 @@ class CallSession:
                 self.speak_tool_cues = bool(obj["speak_tool_cues"])
             if selection:
                 meta, tts_model, tts_ok = selection
+                if "voice" not in obj and meta["speech_backend"] != self.model_meta.get("speech_backend"):
+                    if meta["voices"] or self.model_meta.get("voices"):
+                        self.voice = meta["voice"]
                 self.model_meta = meta
                 self.model = meta["id"]
                 self.node = meta.get("node")
@@ -1139,6 +1227,7 @@ class CallSession:
             else:
                 skip = False
                 self.ended = True
+                self._clear_location()
                 self.status = "ended"
                 self.state = "ended"
                 self.ended_ms = now_ms()
@@ -1218,6 +1307,14 @@ class CallSession:
         with self.lock:
             if self.ended:
                 return
+            if "location" in obj and self.preferences.get("location_mode") == "call":
+                self._location_reply({"location": obj["location"]})
+            # Admission refreshes health on every turn, not the registry.
+            if selection[0]["speech_backend"] == self.model_meta.get("speech_backend"):
+                for key in ("voices", "default_voice"):
+                    selection[0][key] = self.model_meta[key]
+            else:
+                self.voice = selection[0].get("default_voice") or "default"
             self.model_meta, self.tts_model, self.tts_available = selection
             pcm = bytes(self._mic_buf)
             self._mic_buf.clear()
@@ -1406,6 +1503,8 @@ class CallSession:
         """Finalize this turn's assistant message in place inside a SQLite write transaction.
         Never rewinds `conversations.head_id` if a newer turn has already advanced the branch."""
         final_parts = parts if parts else [{"type": "text", "text": ""}]
+        if hasattr(turn, "location_epoch"):
+            final_parts = location.redact(final_parts, turn.location_numbers)
         user_mid = turn.user_message_id
         asst_mid = turn.assistant_message_id
         ended_at = now_ms()
@@ -1502,7 +1601,7 @@ class CallSession:
         try:
             self._run_turn_inner(turn)
         except Exception as exc:                                    # noqa: BLE001
-            self.svc.log(f"[call] {self.id} turn {turn.id} failed: {exc!r}")
+            self.svc.log(f"[call] {self.id} turn {turn.id} failed: {type(exc).__name__}")
             if not turn.finalized:
                 self._finish_unstarted_turn(turn, interrupted=turn.cancel_event.is_set())
         finally:
@@ -1575,7 +1674,7 @@ class CallSession:
             settings = self.svc.settings_of(self.conversation_id)
             model_info = self._model_info()
             active_tools = (
-                self.svc.tools_for(settings, model_info, self.conversation_id)
+                self.svc.tools_for(dict(settings, _call=True), model_info, self.conversation_id)
                 if turn.tools_enabled
                 else []
             )
@@ -1596,6 +1695,10 @@ class CallSession:
                 tool_names=[t.name for t in active_tools],
             )
 
+            point = self._location(turn, request=False)
+            point_epoch = getattr(turn, "location_epoch", None)
+            turn_start = len(messages)
+            shared_results = {}
             # 3. Multi-step LLM streaming + tool-calling loop
             for step in range(1, MAX_CALL_TOOL_STEPS + 1):
                 if turn.cancel_event.is_set() or self.ended:
@@ -1616,11 +1719,30 @@ class CallSession:
                         model_info=model_info,
                         tool_schemas=tool_schemas,
                     )
+                    loc_epoch = self._location_epoch
+                    private = hasattr(turn, "location_epoch")
+                    if point_epoch == loc_epoch and point["available"] and time.monotonic() < self._fix_until:
+                        req_body = location.attach(req_body, point)
+                    if private:
+                        # Keep the prefix intact on revocation. Never replay a result from
+                        # a previous grant, even when sharing is re-enabled in this turn.
+                        outbound = list(req_body["messages"])
+                        if turn.location_epoch != loc_epoch:
+                            outbound[turn_start:] = location.redact(
+                                outbound[turn_start:], turn.location_numbers)
+                        for index, (generation, content) in shared_results.items():
+                            if generation == loc_epoch:
+                                outbound[index] = dict(outbound[index], content=content)
+                        req_body["messages"] = outbound
                     encoded_body = render.encode(req_body)
                     with self.lock:
+                        if loc_epoch != self._location_epoch:
+                            continue
                         if self._media_clear_gen == gen_before or gen_before != turn.video_gen:
                             break
                 req_headers = render.headers(self.conversation_id)
+                if private:
+                    req_headers.update(location.PRIVATE)
                 if step == 1:
                     # Measure the actual first payload after media generation revalidation.
                     for message in messages:
@@ -1644,7 +1766,8 @@ class CallSession:
                 except engine_mod.EngineError as exc:
                     if turn.cancel_event.is_set() or self.ended:
                         break
-                    self.svc.log(f"[call] {self.id} HTTP {exc.status} {exc.kind} {exc.code}: {exc}")
+                    self.svc.log(f"[call] {self.id} HTTP {exc.status} " +
+                                 ("private turn" if private else str(exc)))
                     error_code, error_message = _call_error(exc.code or exc.kind, exc.status)
                     break
 
@@ -1687,7 +1810,8 @@ class CallSession:
                             _read_usage(obj, tokens, timings)
                         if obj.get("error") and not obj.get("choices"):
                             err = obj["error"]
-                            self.svc.log(f"[call] {self.id} stream error: {str(err)[:500]}")
+                            self.svc.log(f"[call] {self.id} stream error " +
+                                         ("private turn" if private else str(err)[:500]))
                             fields = err if isinstance(err, dict) else {}
                             error_code, error_message = _call_error(
                                 fields.get("code") or fields.get("type"), fields.get("status"))
@@ -1943,17 +2067,17 @@ class CallSession:
                     asst_msg["reasoning_content"] = step_reasoning
                 messages.append(asst_msg)
                 for rec in step_results:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": rec["id"],
-                        "content": rec["model_content"],
-                    })
+                    content = rec["model_content"]
+                    if rec["name"] == "get_client_location" and rec["summary"] == location.REDACTED:
+                        shared_results[len(messages)] = (turn.location_epoch, content)
+                        content = location.REDACTED
+                    messages.append({"role": "tool", "tool_call_id": rec["id"], "content": content})
                 if step_text:
                     full_text_chunks.append("\n")
 
         except Exception as exc:                                    # noqa: BLE001
             if not turn.cancel_event.is_set() and not self.ended:
-                self.svc.log(f"[call] {self.id} turn {turn.id} failed: {exc!r}")
+                self.svc.log(f"[call] {self.id} turn {turn.id} failed: {type(exc).__name__}")
                 error_code, error_message = _call_error(status=0 if isinstance(exc, OSError) else None)
 
         # 4. Wait for queued TTS playback frames to finish streaming (unless cancelled/errored)
@@ -2399,6 +2523,7 @@ class CallSession:
         started_iso = iso(now_ms())
         part_stub = {"id": tc["id"], "name": tool.name, "input": tc["arguments"]}
         run_shim = _CallToolRun(conv, turn.id, turn.cancel_event)
+        run_shim.client_location = lambda: self._location(turn)
         ctx = _CallToolCtx(self.svc, run_shim, part_stub)
         try:
             res = tool.executor(ctx, args)
@@ -2432,6 +2557,8 @@ class CallSession:
             if ctx is not None and len(content) > tools_mod.MODEL_LIMIT_CHARS
             else content
         )
+        if res.private_location:
+            content = location.REDACTED
         ui_text, truncated = tools_mod.for_ui(content)
         ended_iso = iso(now_ms())
         part = {
@@ -2569,7 +2696,10 @@ class CallSession:
                             headers=headers, opened=_on_tts_open,
                         )
                     except engine_mod.EngineError as exc:
-                        if exc.status not in (400, 415, 501):
+                        detail = f"{exc} {exc.code or ''} {exc.kind or ''}".lower()
+                        unsupported = (exc.status == 400 and "voice" not in detail and
+                                       re.search(r"(?<![a-z])(?:format|stream(?:ing)?|pcm(?:16)?)(?![a-z])", detail))
+                        if exc.status not in (415, 501) and not unsupported:
                             raise
                         self._wav_only.add(turn.speech_backend)
                 if stream is None:
@@ -2594,7 +2724,8 @@ class CallSession:
                 else:
                     # Some providers ignore response_format. Consume this WAV
                     # directly without replaying or billing for the clause twice.
-                    self._wav_only.add(turn.speech_backend)
+                    if stream.content_type.lower().split(";")[0].strip() != "application/octet-stream":
+                        self._wav_only.add(turn.speech_backend)
                     chunks = wav_stream_to_pcm16(stream.iter_chunks(4096))
 
                 for sr, pcm in chunks:
@@ -2648,7 +2779,7 @@ class CallSession:
                         f"[call] {self.id} TTS unavailable (HTTP {exc.status}); continuing text-only"
                     )
                     self.tts_available = False
-                self.svc.log(f"[call] {self.id} speech HTTP {exc.status} {exc.code}: {exc}")
+                self.svc.log(f"[call] {self.id} speech HTTP {exc.status}")
                 msg = "Speech is unavailable. You can read the reply in the transcript."
                 turn.tts_error = msg
                 self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
@@ -2678,7 +2809,7 @@ class CallSession:
                         turn.tts_done_event.set()
             except Exception as exc:                                # noqa: BLE001
                 if self.epoch == epoch and not turn.cancel_event.is_set() and not turn.tts_aborted and not self.ended:
-                    self.svc.log(f"[call] {self.id} speech stream failed: {exc!r}")
+                    self.svc.log(f"[call] {self.id} speech stream failed: {type(exc).__name__}")
                     msg = "Speech was interrupted. You can read the reply in the transcript."
                     turn.tts_error = msg
                     self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
@@ -2744,11 +2875,32 @@ class CallManager:
             speech_loaded = True
         return chosen, speech, speech_loaded, result
 
+    def catalog(self, meta, speech, defaults=None):
+        defaults = defaults or self.svc.omni_settings()
+        status, doc = self.svc.engine.voices(speech)
+        if status == 200 and isinstance(doc, dict) and isinstance(doc.get("voices"), list):
+            meta["voices"] = doc["voices"]
+            meta["default_voice"] = doc.get("default_voice") or meta.get("default_voice")
+        ids = [v.get("id") if isinstance(v, dict) else v for v in meta["voices"] or []]
+        saved = defaults["default_voice"]
+        if defaults.get("voice_scope") != list(meta["speech_backend"]) or saved not in ids:
+            saved = "default"
+        if ids and meta.get("default_voice") not in ids:
+            meta["default_voice"] = next((v.get("id") for v in meta["voices"]
+                                          if isinstance(v, dict) and v.get("default")), None)
+        meta["voice"] = saved if saved != "default" else meta.get("default_voice") or "default"
+        return {k: meta[k] for k in ("voice", "voices", "default_voice", "speech_streaming")}
+
     def readiness(self, cid: str, requested: str | None) -> dict:
         self.svc.conv(cid)
-        meta, _, _, result = self._admission(requested, self.svc.settings_of(cid).get("model"))
+        defaults = self.svc.omni_settings()
+        meta, speech, _, result = self._admission(requested or defaults["default_model"],
+                                                  self.svc.settings_of(cid).get("model"))
+        if result["ready"]:
+            self.catalog(meta, speech, defaults)
         return {"model": meta["id"], "status": "ready" if result["ready"] else "waiting",
-                "availability": result}
+                "availability": result, "voice": meta.get("voice") or meta.get("default_voice") or "default",
+                "voices": meta["voices"], "speech_streaming": meta["speech_streaming"]}
 
     def start(self, cid: str, body: dict | None = None) -> dict:
         from chatd.service import ApiError
@@ -2763,17 +2915,26 @@ class CallManager:
             raise ApiError(400, "bad_request", "mode must be 'video' or 'audio'")
 
         # Resolve model metadata outside the ownership lock (avoids holding lock over HTTP)
-        chosen, tts_model, tts_ok, result = self._admission(body.get("model"), settings.get("model"))
+        defaults = self.svc.omni_settings()
+        chosen, tts_model, tts_ok, result = self._admission(
+            body.get("model") or defaults["default_model"], settings.get("model"))
         if not result["ready"]:
             return {"status": "waiting", "model": chosen["id"], "availability": result}
-        thinking = bool(body["thinking"]) if "thinking" in body else bool(settings.get("thinking", True))
+        self.catalog(chosen, tts_model, defaults)
+        thinking = bool(body.get("thinking", defaults["thinking_default"]))
         tools_enabled = bool(body["tools_enabled"]) if "tools_enabled" in body else bool(
-            body.get("tools", True)
+            body.get("tools", defaults["tools_default"])
         )
-        video_enabled = bool(body.get("video_enabled", mode == "video"))
+        video_enabled = bool(body.get("video_enabled", mode == "video" and defaults["camera_default"]))
         speak_tool_cues = bool(body.get("speak_tool_cues", True))
-        voice = str(body.get("voice") or "").strip() or None
+        voice = str(body.get("voice", chosen["voice"]) or "").strip() or None
 
+        from chatd.service import OMNI_MODES
+        preferences = {k: body.get(k, defaults[k]) for k in (
+            *OMNI_MODES, "preferred_mic_id", "preferred_speaker_id", "approximate")}
+        for key, choices in OMNI_MODES.items():
+            if preferences[key] not in choices:
+                raise ApiError(400, "bad_request", f"Invalid {key}")
         session = CallSession(
             self,
             cid,
@@ -2787,6 +2948,7 @@ class CallManager:
             video_enabled=video_enabled,
             speak_tool_cues=speak_tool_cues,
         )
+        session.preferences = preferences
 
         # Atomically check active call and reserve/replace ownership under CallManager._lock
         old_session: CallSession | None = None

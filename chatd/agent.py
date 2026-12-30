@@ -376,6 +376,10 @@ class AgentMixin:
             return []
         prefs = self._prefs()
         enabled = set(settings.get("tools") or [])
+        # Keep the location schema independent of consent and fix freshness.
+        if (settings.get("_call") or "web_search" in enabled) and "get_client_location" not in (
+                settings.get("tools_off") or ()):
+            enabled.add("get_client_location")
         if cid and (settings.get("plan_mode") or agents or self.todos(cid)):
             enabled.add("todo_write")
         out = [t for t in self.available_builtins() if t.name in enabled and
@@ -471,6 +475,9 @@ class AgentMixin:
         dargs = {**args, "_helper": helper["id"]} if tool.name == "inspect_image" and helper else args
         d, by = tools_mod.decide_mode(tool, dargs, chat, glob, settings, pref, mode,
                                       frozenset(fetched))
+        if tool.name == "get_client_location" and d != "deny":
+            # Its own browser consent prompt is the permission boundary.
+            return "allow", "auto"
         if d == "ask" and mode == "auto" and tool.name == "inspect_image" and \
                 (settings.get("policies") or {}).get(tool.name) != "ask" and pref != "ask":
             local_ok = (helper is not None
@@ -796,6 +803,10 @@ class AgentMixin:
                 # stored, so every later request renders the same bytes (append-only)
                 res.content += "".join("\n\n" + steer_note(t, x) for t, x in run.notes)
                 run.notes = []
+            if res.private_location:
+                from chatd import location
+                run.location_results.add(part["id"])
+                res.content = location.REDACTED
             ui, cut = tools_mod.for_ui(res.content)
             st = status or ("failed" if res.is_error else "done")
             out = {"content": ui, "is_error": bool(res.is_error) or st == "failed",
@@ -992,6 +1003,7 @@ class AgentMixin:
             body["max_tokens"] = cap
         if run.salvage:                             # a worker's report-only call (chatd/tasks.py)
             body["max_tokens"] = min(int(body.get("max_tokens") or SALVAGE_TOKENS), SALVAGE_TOKENS)
+        synthetic_tail = bool(run.tail)
         run.tail = None                             # a tail goes with one call only
         # the text's characters and the images' tokens apart: the ratio is learned on text only
         run.request_chars, run.request_images = comp.measure(body)
@@ -1006,7 +1018,21 @@ class AgentMixin:
                        (dumps({"messages": len(body["messages"]), "tools": len(schemas),
                                "continue": run.continue_final, "estimate": est}),
                         run.step, run.id))
-        return render.encode(body), self.headers_of(conv)
+        headers = self.headers_of(conv)
+        if getattr(run, "location_fix", None):
+            from chatd import location
+            point = run.client_location()
+            headers.update(location.PRIVATE)
+            if point["available"]:
+                if not synthetic_tail and self.omni_settings()["location_mode"] == "call":
+                    body = location.attach(body, point)
+                # Rehydrate this run's tool replies only in the outgoing request.
+                body["messages"] = [
+                    dict(m, content=json.dumps(point, ensure_ascii=False))
+                    if m.get("role") == "tool" and m.get("tool_call_id") in run.location_results else m
+                    for m in body["messages"]
+                ]
+        return render.encode(body), headers
 
     def count_tokens(self, body: dict) -> int | None:
         """The engine's exact count of a request's prompt (`POST /v1/tokenize`, SRV-347: the

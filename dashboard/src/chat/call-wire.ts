@@ -6,6 +6,8 @@
 //   Server -> Client:
 //     0x03 + uint32 epoch (BE) + uint32 sample_rate (BE) + pcm16_mono_bytes (LE signed 16-bit)
 
+import type { LocationMode, LocationResult } from './call-location';
+
 export const CALL_PROTOCOL_VERSION = 2;
 
 export const BIN_MIC_AUDIO = 0x01 as const;
@@ -53,7 +55,15 @@ export interface CallAvailableTool {
   source?: unknown;
 }
 
+export type Voice = { id: string; name?: string; language?: string; builtin?: boolean;
+  has_spk_emb?: boolean; has_ref_audio?: boolean; has_prompt_mel?: boolean };
 export interface CallStartOptions {
+  preferred_mic_id?: string | null;
+  preferred_speaker_id?: string | null;
+  approximate?: boolean;
+  location_mode?: LocationMode;
+  input_mode?: 'vad' | 'ptt';
+  interruption_mode?: 'headphones' | 'speaker_safe';
   model?: string;
   mode?: 'video' | 'audio';
   voice?: string;
@@ -96,6 +106,14 @@ export interface CallWaiting {
 }
 
 export interface CallSessionView {
+  preferred_mic_id?: string | null;
+  preferred_speaker_id?: string | null;
+  approximate?: boolean;
+  location_mode?: LocationMode;
+  input_mode?: 'vad' | 'ptt';
+  interruption_mode?: 'headphones' | 'speaker_safe';
+  voices?: (string | Voice)[];
+  speech_streaming?: boolean | null;
   availability?: CallAvailability;
   call_id: string;
   conversation_id: string;
@@ -131,10 +149,12 @@ export interface CallCancelView {
 // ---- WebSocket JSON messages ------------------------------------------------------------------
 
 export type CallClientMsg =
+  | ({ type: 'location.reply'; id?: string } & LocationResult)
   | { type: 'input.commit'; commit_id?: string; interrupt?: boolean; text?: string; include_video?: boolean; thinking?: boolean; tools?: boolean }
   | { type: 'turn.cancel'; origin?: 'barge_in' | 'new_turn' }
   | {
       type: 'call.settings';
+      location_mode?: LocationMode;
       thinking?: boolean;
       tools?: boolean;
       voice?: string | null;
@@ -183,8 +203,13 @@ export interface CallServerTelemetry {
 }
 
 export type CallServerMsg =
+  | { type: 'location.request'; id: string; mode: LocationMode }
   | {
       type: 'session.ready';
+      voice?: string | null;
+      voices?: (string | Voice)[];
+      speech_streaming?: boolean | null;
+      location_mode?: LocationMode;
       call_id: string;
       conversation_id: string;
       model: string;

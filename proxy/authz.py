@@ -105,6 +105,11 @@ ROUTES: tuple = (
     (ANY, "prefix", "/chat-engine", "chat-engine"),
     # the Chat tab
     (GET, "exact", "/v1/chat-app/capabilities", "read"),
+    (GET, "prefix", "/v1/chat-app/omni", "read"),
+    (POST, "exact", "/v1/chat-app/omni/voices/preview", "inference"),
+    (("PATCH",), "exact", "/v1/chat-app/omni/settings", "settings:write"),
+    (POST, "exact", "/v1/chat-app/omni/voices", "settings:write"),
+    (("DELETE",), "prefix", "/v1/chat-app/omni/voices", "settings:write"),
     (ANY, "prefix", "/v1/chat-app", "chat"),
     # the page's reads
     (GET, "prefix", "/plugin-panels", "read"),
@@ -112,6 +117,8 @@ ROUTES: tuple = (
     (GET, "exact", "/metrics", "metrics:read"),
     # inference, through a session now and a token later
     (POST, "exact", GATEWAY, "inference"),
+    (GET, "exact", "/v1/audio/voices", "inference"),
+    (("POST", "DELETE"), "prefix", "/v1/audio/voices", "settings:write"),
     (GET, "prefix", "/v1/models", "inference"),
     *((POST, "exact", p, "inference") for p in PROXY_PATHS),
     *((POST, "exact", p, "inference") for p in CACHE_PATHS),
@@ -142,12 +149,13 @@ ROUTES: tuple = (
 # requests per view (tests/test_role_views.py pins it); the first entry that matches wins, and
 # None keeps a route that a hidden section's family holds but another page reads.
 SECTIONS = ("chat", "overview", "performance", "usage", "hardware", "events", "health", "sparks",
-            "models", "ocr", "api", "conductor", "playground", "dev", "start", "add-engine",
+            "models", "omni", "ocr", "api", "conductor", "playground", "dev", "start", "add-engine",
             "add-spark", "app")
 VIEW_ROLES = ("viewer", "operator", "admin")
 MENU_ONLY = ("overview", "performance", "health", "sparks", "playground", "start")
 SECTION_ROUTES: tuple = (
     ("/v1/chat-app/capabilities", None),        # the shell asks whether Chat is there
+    ("/v1/chat-app/omni", "omni"),
     ("/v1/chat-app", "chat"),
     ("/v1/fleet/ledger", "usage"),
     ("/v1/fleet/host", "hardware"),

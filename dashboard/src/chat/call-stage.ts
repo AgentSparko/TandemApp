@@ -174,22 +174,10 @@ export class TandemCallStage extends LightElement {
       if (s.mediaNotice && s.mediaNotice !== prev?.mediaNotice) this.noticeDismissed = false;
     });
 
-    const omniModels = this.caps?.calls?.omni_models ?? [];
-    const preferredModel =
-      retryModel ??
-      (this.defaultModel && (omniModels.includes(this.defaultModel) ||
-        !this.caps?.models?.some(m => m.id === this.defaultModel)) ? this.defaultModel : null) ??
-      this.caps?.calls?.default_model ??
-      omniModels[0] ??
-      this.defaultModel ??
-      undefined;
-
     void ctrl.start(this.conversationId, {
-      model: preferredModel,
+      model: retryModel ?? (this.backend.kind === 'mock' ? this.caps?.calls?.default_model ?? this.defaultModel : undefined),
       mode: 'video',
-      thinking: this.defaultThinking,
-      tools_enabled: true,
-      video_enabled: true,
+      ...(this.backend.kind === 'remote' ? {} : { thinking: this.defaultThinking, tools_enabled: true, video_enabled: true }),
       speak_tool_cues: true,
       replace: true,
     });
@@ -306,6 +294,7 @@ export class TandemCallStage extends LightElement {
         <span>${stateLabel(s)}</span>
       </span>
       ${recovery === nothing ? html`<span class="cs-mini-model">${s.model || 'Live call'}</span>` : recovery}
+      ${s.locationStatus === 'granted' ? html`<span>Location shared</span>` : nothing}
       <span class="cs-mini-time num">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
       ${s.pendingPermission ? html`<span class="cs-mini-perm">Permission needed</span>` : nothing}
       <span class="grow"></span>
@@ -384,11 +373,11 @@ export class TandemCallStage extends LightElement {
             class="cs-pill-ctl ${s.autoBargeIn ? 'is-on' : ''}"
             ?disabled=${disabled}
             aria-pressed=${s.autoBargeIn}
-            title=${s.autoBargeIn ? 'Voice barge-in on (best with headphones)' : 'Speaker-safe mode: tap Interrupt to cut in, or enable for headphones'}
+            title="Speaker-safe / Headphones (Barge-in)"
             @click=${() => ctrl.setAutoBargeIn(!s.autoBargeIn)}
           >
             ${I.ptt()}
-            <span>Barge-in</span>
+            <span>${s.autoBargeIn ? 'Headphones (Barge-in)' : 'Speaker-safe'}</span>
           </button>`
         : nothing}
     `;
@@ -409,7 +398,8 @@ export class TandemCallStage extends LightElement {
                 </select>
               </label>`
             : html`<span class="cs-badge">${s.model || 'model'}</span>`}
-          ${s.node ? html`<span class="cs-badge cs-node-badge" title="Serving node / backend">${s.node}</span>` : nothing}
+          ${s.locationStatus === 'granted' ? html`<span class="cs-badge">Location shared</span>` : nothing}
+          <span class="cs-badge cs-node-badge" title="Voice">${s.voice}</span>
         </div>
         <div class="cs-topbar-right">
           ${telemetry}
@@ -566,6 +556,23 @@ export class TandemCallStage extends LightElement {
         <div class="cs-sheet-grid">
           <button class="cs-ctl" @click=${minimize}>${I.min()} Minimize call</button>
           <button class="cs-ctl" @click=${() => (this.moreOpen = false)}>${I.x()} Close menu</button>
+          <label class="field field-block">Voice
+            <select aria-label="Voice" ?disabled=${disabled} @change=${(e: Event) => ctrl.updateSettings({ voice: (e.target as HTMLSelectElement).value })}>
+              ${(s.voices.length ? s.voices : [s.voice]).map(entry => {
+                const v = typeof entry === 'string' ? { id: entry } : entry;
+                return html`<option value=${v.id} ?selected=${v.id === s.voice}>${v.name || v.id}</option>`;
+              })}
+            </select>
+            <small>Applies to next reply</small>
+          </label>
+          <label class="field field-block">Location · ${s.locationStatus || s.locationMode}
+            <select aria-label="Location" ?disabled=${disabled} @change=${(e: Event) => ctrl.setLocation((e.target as HTMLSelectElement).value as CallSnapshot['locationMode'])}>
+              <option value="off" ?selected=${s.locationMode === 'off'}>Off</option>
+              <option value="ask" ?selected=${s.locationMode === 'ask'}>Ask every time</option>
+              <option value="call" ?selected=${s.locationMode === 'call'}>Allow for this call</option>
+            </select>
+            <small>Model + rounded area for OpenStreetMap.</small>
+          </label>
           ${secondary}
           ${share}
           ${s.cameraOn ? html`${fit}<label>Camera device ${picker === nothing ? cameraLabel : picker}</label>` : nothing}
@@ -573,7 +580,9 @@ export class TandemCallStage extends LightElement {
             this.moreOpen = false;
             this.drawerOpen = !this.drawerOpen;
           }}>${I.drawer()} ${this.drawerOpen ? 'Close transcript' : 'Transcript'}</button>
-          <details><summary>Diagnostics</summary>${telemetry}
+          <details><summary>Diagnostics</summary>
+            <div>${waiting ? 'Preparing model' : s.micNotice ? 'Microphone blocked' : audioBlocked(s) ? 'Audio suspended' : !s.ttsAvailable ? 'Speech unavailable' : s.micReady ? 'Ready' : 'Waiting for microphone'}
+              · ${s.voice} · ${s.speechStreaming === true ? 'PCM 24 kHz' : s.speechStreaming === false ? 'WAV' : 'Auto'}</div>${telemetry}
             <div>${s.node} · Audio ${s.audioState} · ${s.framesSent} frames</div>
             ${turn ? html`<div class="num">Audible TTFA ${turn.audibleTtfaMs ?? '—'} ms · Underruns ${turn.outputUnderruns}</div>` : nothing}
             ${server ? html`<div class="num">

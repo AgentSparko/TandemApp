@@ -23,7 +23,7 @@ describe('the menu', () => {
     expect(MENU.map((g) => [g.label, g.items.map((i) => i.label)])).toEqual([
       [null, ['Chat']],
       ['Monitor', ['Overview', 'Performance', 'Usage', 'Hardware', 'Events & Alerts', 'Health']],
-      ['Fleet', ['Sparks', 'Models', 'OCR', 'API']],
+      ['Fleet', ['Sparks', 'Models', 'Omni & Voice', 'OCR', 'API']],
       ['Tune', ['Conductor', 'Playground', 'Dev']],
       ['Settings', ['Get started', 'Add engine', 'Add Spark', 'App']],
     ]);

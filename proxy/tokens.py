@@ -231,6 +231,8 @@ def scope_for(method: str, path: str) -> tuple | None:
     from proxy.service import PROXY_PATHS
     p = _norm(path)
     read = method in ("GET", "HEAD")
+    if _under(p, "/v1/audio/voices"):
+        return ("inference:openai",) if read else ("settings:write", "chat-engine")
     if p in PROXY_PATHS or p in deployments.CACHE_PATHS or p == authz.GATEWAY:
         return ("inference:openai",)
     if _under(p, MESSAGES[0]):

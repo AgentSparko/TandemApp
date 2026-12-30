@@ -3,6 +3,8 @@
 // client-side epoch filtering, live thinking + tool execution chips, inline permission replies,
 // and leak-free teardown.
 
+import { locate, locationConsent, type LocationMode } from './call-location';
+import type { Voice } from './call-wire';
 import type { CallAudioRuntime, CallAudioState } from './call-audio-runtime';
 import type { ChatBackend } from './backend';
 import { CallAudioEngine, type CallAudioCallbacks, type CallAudioController, type MicState } from './call-audio';
@@ -86,6 +88,11 @@ export interface CallTelemetry {
 }
 
 export interface CallSnapshot {
+  voice: string;
+  voices: (string | Voice)[];
+  speechStreaming: boolean | null;
+  locationMode: LocationMode;
+  locationStatus: string;
   telemetry?: CallTelemetry;
   phase: CallPhase;
   availability: CallAvailability | null;
@@ -173,6 +180,8 @@ function emptyBars(): number[] {
 function initialSnapshot(): CallSnapshot {
   return {
     phase: 'idle',
+    voice: 'default', voices: [], speechStreaming: null,
+    locationMode: 'off', locationStatus: '',
     availability: null,
     vision: true,
     callId: null,
@@ -234,6 +243,11 @@ export class CallSessionController {
   private readonly createAudio: () => CallAudioController;
   private micState: MicState | null = null;
   private startingMic = false;
+  private preferredMic?: string;
+  private approximate = false;
+  private locationGeneration = 0;
+  private locationTimer?: ReturnType<typeof setTimeout>;
+  private initialLocation: LocationMode = 'off';
   private readonly capture: CallCaptureController;
   private readonly vad: VoiceActivityDetector;
   private readonly pingIntervalMs: number;
@@ -496,7 +510,6 @@ export class CallSessionController {
     this.admissionOptions = {
       ...opts,
       mode: opts.mode ?? (wantVideo ? 'video' : 'audio'),
-      video_enabled: wantVideo,
       replace: opts.replace ?? true,
     };
     return this.admit(this.admissionGeneration);
@@ -569,6 +582,10 @@ export class CallSessionController {
       return null;
     }
 
+    this.preferredMic = view.preferred_mic_id || undefined;
+    this.audio.setOutput?.(view.preferred_speaker_id || '');
+    this.approximate = !!view.approximate;
+    this.initialLocation = view.location_mode ?? 'off';
     this.minValidEpoch = view.epoch ?? 0;
     this.patch({
       phase: 'connecting',
@@ -578,6 +595,11 @@ export class CallSessionController {
       callId: view.call_id,
       conversationId: view.conversation_id,
       model: view.model,
+      voice: view.voice || 'default', voices: view.voices ?? [],
+      speechStreaming: view.speech_streaming ?? null,
+      inputMode: view.input_mode ?? 'vad',
+      autoBargeIn: view.interruption_mode === 'headphones',
+      locationMode: view.location_mode === 'ask' ? 'ask' : 'off',
       node: view.node ?? null,
       epoch: view.epoch ?? 0,
       thinking: view.thinking,
@@ -645,7 +667,13 @@ export class CallSessionController {
     this.micState = null;
     this.patch({ micNotice: null });
     try {
-      await audio.startMic();
+      try {
+        await audio.startMic(this.preferredMic);
+      } catch (e) {
+        if (!this.preferredMic || this.ended || audio !== this.audio ||
+            !['OverconstrainedError', 'NotFoundError'].includes((e as Error).name)) throw e;
+        await audio.startMic();
+      }
       if (this.ended || audio !== this.audio) return;
       this.micState ??= 'ready';
       this.patch({});
@@ -766,6 +794,7 @@ export class CallSessionController {
   private terminalMediaPatch(): Partial<CallSnapshot> {
     return {
       activeTurnId: null,
+      locationMode: 'off', locationStatus: '',
       cameraOn: false,
       screenOn: false,
       micReady: false,
@@ -782,6 +811,8 @@ export class CallSessionController {
 
   /** Idempotent terminal cleanup of mic, camera/screen, timers, VAD buffers, and WebSocket. */
   private disposeMediaAndSocket(): void {
+    this.locationGeneration++;
+    clearTimeout(this.locationTimer);
     this.admissionGeneration++;
     if (this.admissionTimer !== null) clearTimeout(this.admissionTimer);
     this.admissionTimer = null;
@@ -902,6 +933,9 @@ export class CallSessionController {
 
   private handleServerMessage(msg: CallServerMsg): void {
     switch (msg.type) {
+      case 'location.request':
+        void this.shareLocation(msg.id);
+        return;
       case 'session.ready':
         // Settings replies for the previous model can still be in flight.
         if (this.pendingModel !== null && msg.model !== this.pendingModel) return;
@@ -910,6 +944,9 @@ export class CallSessionController {
           callId: msg.call_id,
           conversationId: msg.conversation_id,
           model: msg.model,
+          voice: msg.voice || this.snap.voice,
+          voices: msg.voices ?? this.snap.voices,
+          speechStreaming: msg.speech_streaming ?? null,
           audioIn: msg.modalities?.audio_in ?? this.snap.audioIn,
           vision: msg.modalities?.vision ?? this.snap.vision,
           node: msg.node ?? null,
@@ -921,6 +958,10 @@ export class CallSessionController {
           availableTools: msg.available_tools ?? this.snap.availableTools,
           phase: this.snap.phase === 'connecting' ? 'listening' : this.snap.phase,
         });
+        if (this.initialLocation === 'call') {
+          this.initialLocation = 'off';
+          this.setLocation(confirm(locationConsent + ' Allow for this call?') ? 'call' : 'off');
+        }
         return;
 
       case 'state':
@@ -1584,6 +1625,33 @@ export class CallSessionController {
     }
   }
 
+  setLocation(mode: LocationMode): void {
+    this.locationGeneration++;
+    clearTimeout(this.locationTimer);
+    this.patch({ locationMode: mode, locationStatus: '' });
+    this.sendJson({ type: 'call.settings', location_mode: mode });
+    if (mode === 'call') void this.shareLocation();
+  }
+
+  private async shareLocation(id?: string): Promise<void> {
+    const generation = this.locationGeneration;
+    const mode = this.snap.locationMode;
+    if (mode === 'off' || (mode === 'ask' && !confirm(locationConsent))) {
+      if (mode === 'ask') this.patch({ locationStatus: 'denied' });
+      this.sendJson({ type: 'location.reply', id, status: 'denied' });
+      return;
+    }
+    this.patch({ locationStatus: 'requesting' });
+    const answer = await locate(this.approximate);
+    if (this.ended || generation !== this.locationGeneration) return;
+    this.sendJson({ type: 'location.reply', id, ...answer });
+    this.patch({ locationStatus: answer.status });
+    clearTimeout(this.locationTimer);
+    if (answer.status === 'granted') {
+      this.locationTimer = setTimeout(() => this.patch({ locationStatus: '' }), mode === 'ask' ? 10000 : 300000);
+    }
+  }
+
   updateSettings(patch: {
     thinking?: boolean;
     tools?: boolean;
@@ -1602,6 +1670,7 @@ export class CallSessionController {
       this.pendingModel = patch.model.trim() || null;
     }
     this.patch({
+      ...(patch.voice !== undefined ? { voice: patch.voice || 'default' } : {}),
       ...(patch.thinking !== undefined ? { thinking: patch.thinking } : {}),
       ...(patch.tools !== undefined ? { toolsEnabled: patch.tools } : {}),
       ...(patch.model !== undefined ? { phase: 'connecting' as const, micSpeaking: false, pttActive: false } : {}),

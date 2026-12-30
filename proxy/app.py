@@ -496,6 +496,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "data": STATE["svc"].visible_models(int(STATE["svc"].started)),
                                     **STATE["svc"].model_extras()},
                               extra_headers=(GATEWAY_HEADER,))
+        if path == "/v1/audio/voices":
+            return self._voices("GET", path)
         if path.startswith("/v1/models/"):
             # the list above asks for a key; a single card was answering without one,
             # so a configured deployment leaked model ids and card metadata to strangers
@@ -529,6 +531,27 @@ class Handler(BaseHTTPRequestHandler):
             return laya_api.handle_get(self, STATE["laya"], STATE)
         return self._json(404, {"error": {"message": f"no route {path}", "type": "not_found"}})
 
+    def _voices(self, method, path, raw=None):
+        import re
+        from proxy import chatengine, deployments
+        if method == "DELETE" and not re.fullmatch(r"/v1/audio/voices/[A-Za-z0-9_-]{1,63}", path):
+            return self._json(400, {"error": {"message": "Invalid voice ID"}})
+        if method != "GET" and self._cross_site():
+            return
+        svc = STATE["svc"]
+        q = parse_qs(self.path.partition("?")[2])
+        try:
+            target = svc.voice_backend(q.get("model", [""])[0], q.get("backend", [""])[0],
+                                       self.headers)
+        except route_mod.NotFound as exc:
+            return self._json(404, exc.body())
+        except deployments.Refused as exc:
+            return self._json(exc.status, exc.body(), extra_headers=exc.headers)
+        status, data = chatengine.call(svc, target, method, path, raw, timeout=30)
+        if not status:
+            return self._json(502, {"error": {"message": "Speech backend unavailable"}})
+        return self._raw_json(status, data, (GATEWAY_HEADER, ("X-Tandem-Backend", target["id"])))
+
     def _chat_engine(self, method: str) -> bool:
         """SRV-843: `/chat-engine/...` (proxy/chatengine.py), the engine chatd calls. The prefix
         comes off; a route the controller's own answers as it is goes on (False), the rest is
@@ -547,6 +570,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.call_readiness(q.get("model", [""])[0],
                                                     q.get("speech", [""])[0], STATE.get("fleet")))
             return True
+        if path == "/v1/audio/voices" or path.startswith("/v1/audio/voices/"):
+            return False
         if chatengine.passes(method, path):
             return False
         chatengine.handle(self, STATE, method, path, query)
@@ -600,6 +625,8 @@ class Handler(BaseHTTPRequestHandler):
             if messages_mod.is_messages(path):
                 return messages_mod.body_error(self, exc)
             return self._body_error(exc)
+        if path == "/v1/audio/voices":
+            return self._voices("POST", path, raw)
         if self._auth_api("POST", path, raw):
             return
         if messages_mod.is_messages(path):          # SRV-879: the Messages API, its own shapes
@@ -762,6 +789,8 @@ class Handler(BaseHTTPRequestHandler):
             raw = self._read_raw()
         except BodyError as exc:
             return self._body_error(exc)
+        if method == "DELETE" and path.startswith("/v1/audio/voices/"):
+            return self._voices(method, path)
         if self._auth_api(method, path, raw):
             return
         if path.startswith("/v1/fleet/"):

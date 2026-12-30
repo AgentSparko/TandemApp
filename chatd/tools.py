@@ -81,6 +81,7 @@ class Result:
     def __init__(self, content: str = "", *, is_error=False, exit_code=None, images=None,
                  pane=None, data=None, status=None):
         self.content = content
+        self.private_location = False
         self.is_error = is_error
         self.exit_code = exit_code
         self.images = images or []      # [(mime, bytes)]
@@ -117,6 +118,15 @@ _B = {"type": "boolean"}
 
 
 # ---------------------------------------------------------------------- executors
+def _client_location(ctx, args):
+    from chatd import location
+    provider = getattr(getattr(ctx, "run", None), "client_location", None)
+    value = provider() if provider else location.DISABLED
+    result = Result(json.dumps(value, ensure_ascii=False))
+    result.private_location = value["available"]
+    return result
+
+
 def _bash(ctx, a):
     cmd = str(a.get("command") or "").strip()
     if not cmd:
@@ -868,6 +878,9 @@ BUILTINS = [
          "focused question about what to examine, read, or describe in the image.",
          _obj({"path": _S, "question": _S}, ["path", "question"]),
          risk="network", default="ask", needs="vision_helper", executor=_inspect_image),
+    Tool("get_client_location", "Use the device area for nearby searches. Never echo coordinates.",
+         {"type": "object", "properties": {}, "additionalProperties": False},
+         risk="read", default="allow", executor=_client_location),
     # last, so the tools before it keep their order: only Agents mode lists it (chatd/agent.py
     # tools_for), never the chat's tool picker
     Tool("task", TASK_DESCRIPTION, TASK_SCHEMA, risk="task", default="allow", executor=_task),
@@ -884,7 +897,7 @@ ONE_TASK = "one task at a time: call it again after you read this report"
 #: SRV-583: a main agent's tools in Agents mode (BUILTINS order, then the chat's MCP tools): no
 #: bash, write_file or edit_file, so no tool brings a whole file in and the work goes to workers
 AGENTS_TOOLS = ("read_file", "glob", "grep", "web_search", "web_fetch", "render_page", "present",
-                "library_search", "library_read", "todo_write", "inspect_image", "task")
+                "library_search", "library_read", "todo_write", "inspect_image", "get_client_location", "task")
 AGENTS_REFUSAL = "not available in Agents mode: give this to a worker with task"
 #: a call a stop cut short, after Continue (SRV-585): never run again; the model checks and decides
 INTERRUPTED_CALL = ("this call was interrupted and its effect is unknown; check the file before "

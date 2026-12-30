@@ -888,6 +888,9 @@ export class QseApp extends LightElement {
       case 'backends':
         void loadBackends();
         return html`<qse-backends .params=${this.route.params}></qse-backends>`;
+      case 'omni':
+        void import('./views/omni');
+        return html`<qse-omni></qse-omni>`;
       case 'ocr':
         void loadOcr();
         return html`<qse-ocr .params=${this.route.params}></qse-ocr>`;

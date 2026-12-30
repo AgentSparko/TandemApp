@@ -5021,6 +5021,9 @@ tandem-call-stage.cs-host.is-minimized {
 /* Compact by default, including browsers without size queries. */
 @media (min-height: 501px), (min-width: 961px) {
   @container call (min-width: 1000px) {
+    .cs-topbar-left {
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
+    }
     .cs-node-badge {
       display: block;
     }
@@ -5031,7 +5034,7 @@ tandem-call-stage.cs-host.is-minimized {
     .cs-overlay-stack {
       display: flex;
     }
-    .cs-more,
+    .cs-dock .cs-more,
     .cs-dock .cs-quick-talk {
       display: none;
     }
@@ -5093,7 +5096,7 @@ tandem-call-stage.cs-host.is-minimized {
       .cs-overlay-stack {
         display: flex;
       }
-      .cs-more,
+      .cs-dock .cs-more,
       .cs-dock .cs-quick-talk {
         display: none;
       }

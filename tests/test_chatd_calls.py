@@ -3414,3 +3414,289 @@ def test_pcm_waiting_for_websocket_writer_drops_stale_epoch(monkeypatch):
     monkeypatch.setattr("chatd.terminals._sock_writable", writable_after_interrupt)
     assert not ws.send_tts_audio(1, 24000, b"ab")
     assert not writer.getvalue()
+
+
+def test_voice_error_does_not_disable_streaming(tmp_path):
+    from chatd.engine import EngineError
+
+    svc, cid, _ = _in_process_call(tmp_path)
+    requests = []
+    svc.engine.stream = lambda *a, **kw: _call_stream(["Short answer."])
+
+    def speech(body, **kwargs):
+        requests.append(body)
+        if body["voice"] == "stale":
+            raise EngineError(400, "unknown voice or invalid voice data", False)
+        return SimpleNamespace(content_type="audio/pcm", close=lambda: None,
+                               iter_chunks=lambda _: iter([b"abcd"]))
+
+    svc.engine.speech = speech
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
+        for voice in ("stale", "valid"):
+            session._update_settings({"voice": voice})
+            session._commit_input({"text": "test"})
+            session._turn_thread.join(timeout=3)
+            assert not session._wav_only
+        assert [(r["voice"], r["response_format"]) for r in requests] == [
+            ("stale", "pcm"), ("valid", "pcm")]
+    finally:
+        svc.close()
+
+
+def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
+    eng = _MockOmniEngine()
+    url = eng.start()
+    c = Chat(engine_url=url, data=str(tmp_path))
+    try:
+        assert c.ok("GET", "/omni/settings")["location_mode"] == "off"
+        for patch in ({"location_mode": "on"}, {"camera_default": "no"}, {"unknown": True}):
+            assert c.call("PATCH", "/omni/settings", patch)[0] == 400
+        prefs = {"default_model": "minicpm-o-4.5", "default_voice": "custom", "input_mode": "ptt",
+                 "interruption_mode": "headphones", "thinking_default": False, "camera_default": False,
+                 "tools_default": False, "location_mode": "ask", "preferred_mic_id": "input"}
+        c.ok("PATCH", "/omni/settings", prefs)
+        c.close()
+        c = Chat(engine_url=url, data=str(tmp_path))
+        saved = c.ok("GET", "/omni/settings")
+        assert prefs.items() <= saved.items()
+        catalog = [{"id": "en_default", "builtin": True}, {"id": "custom", "builtin": False}]
+
+        def registry(model, method="GET", body=None, voice_id=None):
+            assert model == prefs["default_model"]
+            if method == "POST":
+                return 201, body
+            if method == "DELETE":
+                return 200, {"deleted": voice_id}
+            return 200, {"voices": catalog, "default_voice": "en_default"}
+
+        c.svc.engine.voices = registry
+        assert c.ok("GET", "/omni/voices")["voices"] == catalog
+        assert c.call("POST", "/omni/voices", {"id": "custom"})[:2] == (201, {"id": "custom"})
+        st, audio, h = c.call("POST", "/omni/voices/preview", {"voice": "custom"})
+        assert st == 200 and h["Content-Type"] == "audio/wav" and audio.startswith(b"RIFF")
+        assert eng.speech_requests[-1]["voice"] == "custom"
+        path = f"/conversations/{c.new()}/calls"
+        ready = c.ok("GET", path + "/readiness")
+        view = c.call("POST", path, {})[1]
+        session = c.svc.calls.by_id[view["call_id"]]
+        for data in (ready, view, session._session_ready_payload()):
+            assert data["voice"] == "custom" and data["voices"] == catalog
+            assert "speech_streaming" in data
+        assert not view["thinking"] and not view["tools_enabled"] and not view["video_enabled"]
+        assert view["input_mode"] == "ptt" and view["interruption_mode"] == "headphones"
+        assert c.ok("DELETE", "/omni/voices/custom")["deleted"] == "custom"
+        assert c.ok("GET", "/omni/settings")["default_voice"] == "default"
+    finally:
+        c.close()
+        eng.close()
+
+
+def test_location_opt_in_cache_prefix_redaction_and_revocation(tmp_path, monkeypatch):
+    from chatd import location, tools
+    from chatd.calls import CallSession
+
+    lookups = []
+    monkeypatch.setattr(location, "_cache", {})
+    monkeypatch.setattr(location, "_last", -10)
+    monkeypatch.setattr(location, "_lookup", lambda *cell: lookups.append(cell) or {"label": "Central"})
+    point = {"lat": 23.123456, "lon": -12.987654, "timezone": "UTC"}
+    svc, cid, _ = _in_process_call(tmp_path)
+    requests = []
+    svc.engine.stream = lambda body, headers, **kw: requests.append(
+        (json.loads(body), headers)) or _call_stream([])
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {})["call_id"]]
+        turn = SimpleNamespace(cancel_event=threading.Event())
+        tool = tools.BY_NAME["get_client_location"]
+        ctx = SimpleNamespace(run=SimpleNamespace(client_location=lambda: session._location(turn)))
+        assert tool.risk == "read"
+        session._location_reply({"location": point})
+        assert json.loads(tool.executor(ctx, {}).content) == location.DISABLED
+        for mode in ("off", "call", "off"):
+            session._update_settings({"location_mode": mode})
+            if mode == "call":
+                session._location_reply({"location": point})
+                result = tool.executor(ctx, {})
+                assert json.loads(result.content)["label"] == "Central"
+                rec = CallSession._tool_record({"id": "one", "name": tool.name, "arguments": "{}"},
+                                               tool, result, status="done", step=1)
+                assert "23.123" not in json.dumps(rec["part"]) + rec["summary"]
+                assert "Central" in rec["model_content"]
+            session._commit_input({"text": "near me"})
+            session._turn_thread.join(timeout=4)
+        assert len(lookups) == 1
+        assert session._fix is None
+        first, shared, last = (r[0] for r in requests)
+        assert first["messages"][0] == shared["messages"][0] == last["messages"][0]
+        assert first["tools"] == shared["tools"] == last["tools"]
+        assert "[Location: Central (~23.123, -12.988)]" in shared["messages"][-1]["content"]
+        assert requests[1][1]["X-Tandem-Memory"] == "read"
+        assert "23.123" not in json.dumps(last) + json.dumps(svc._messages(cid))
+        assert not location.fix({"lat": float("nan"), "lon": 0})
+        monkeypatch.setattr(location, "_last", -10)
+        monkeypatch.setattr(location, "_lookup", lambda *args: (_ for _ in ()).throw(OSError()))
+        assert location.describe(location.fix({**point, "lat": 10}))["timezone"] == "UTC"
+    finally:
+        svc.close()
+
+
+def test_location_ask_is_one_shot_and_ignores_late_reply(tmp_path, monkeypatch):
+    from chatd import location
+    monkeypatch.setattr(location, "reverse", lambda point: {})
+    svc, cid, _ = _in_process_call(tmp_path)
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"location_mode": "ask"})["call_id"]]
+        session.ws = SimpleNamespace(closed=False, close=lambda **kw: None)
+        turn = SimpleNamespace(cancel_event=threading.Event())
+        pending = []
+        def reply(msg):
+            if msg["type"] == "location.request":
+                pending.append(msg["id"])
+                session._handle_text(json.dumps({"type": "location.reply", "id": msg["id"],
+                                                 "location": {"lat": 1, "lon": 2}}).encode())
+        session._send_json = reply
+        for _ in range(2):
+            assert session._location(turn)["available"] and not session._fix
+        assert len(set(pending)) == 2
+        session._update_settings({"location_mode": "off"})
+        session._location_reply({"id": pending[-1], "location": {"lat": 1, "lon": 2}})
+        assert session._location(turn) == location.DISABLED and not session._fix
+    finally:
+        svc.close()
+
+
+def test_text_location_current_turn_only_and_ask_tool(monkeypatch):
+    from chatd import location
+    monkeypatch.setattr(location, "reverse", lambda point: {"label": "Central"})
+    c = Chat()
+    try:
+        for mode in ("off", "ask", "call"):
+            cid = c.new()
+            c.ok("PATCH", "/omni/settings", {"share_chat_location": True, "location_mode": mode})
+            c.ok("POST", f"/conversations/{cid}/messages", {
+                "text": 'FAKE_CALLS [{"name":"get_client_location","arguments":{}}]',
+                "client_msg_id": mode, "location": {"lat": 23.12349, "lon": -12.9878}})
+            snapshot = c.wait_idle(cid)
+            messages = c.last_body()["messages"]
+            assert messages[-1]["role"] == "tool", messages[-1]
+            assert ("23.123" in messages[-1]["content"]) == (mode != "off")
+            user = next(m for m in messages if m["role"] == "user")
+            assert ("[Location: Central" in str(user)) == (mode == "call")
+            assert "23.123" not in json.dumps(snapshot) + str(c.lines)
+            c.send(cid, "follow up")
+            c.wait_idle(cid)
+            assert "23.123" not in json.dumps(c.last_body())
+    finally:
+        c.close()
+
+
+def test_voice_is_bound_to_speech_destination_and_snapshotted_per_turn(tmp_path):
+    svc, cid, state = _in_process_call(tmp_path)
+    state.update(speech_backend="first", speech_streaming=True)
+    svc.engine.voices = lambda *a: (200, {"voices": ["main", "custom"], "default_voice": "main"})
+    voices = []
+    opened, proceed = threading.Event(), threading.Event()
+
+    def stream(*args, **kwargs):
+        opened.set()
+        assert proceed.wait(3)
+        return _call_stream(["One sentence."])
+
+    def speech(body, **kwargs):
+        voices.append(body["voice"])
+        return SimpleNamespace(content_type="audio/pcm", close=lambda: None,
+                               iter_chunks=lambda _: iter([b"abcd"]))
+
+    svc.engine.stream, svc.engine.speech = stream, speech
+    try:
+        svc.patch_omni_settings({"default_voice": "custom"})
+        assert svc.calls.readiness(cid, None)["voice"] == "custom"
+        state.update(speech_backend="second")
+        assert svc.calls.readiness(cid, None)["voice"] == "main"
+        state.update(speech_backend="first")
+        view = svc.calls.start(cid, {"tools": False})
+        assert view["voice"] == "custom" and view["speech_streaming"]
+        session = svc.calls.by_id[view["call_id"]]
+        session._commit_input({"text": "first"})
+        assert opened.wait(3)
+        session._update_settings({"voice": "main"})
+        proceed.set()
+        session._turn_thread.join(timeout=3)
+        session._commit_input({"text": "second"})
+        session._turn_thread.join(timeout=3)
+        assert voices == ["custom", "main"]
+    finally:
+        proceed.set()
+        svc.close()
+
+
+def test_location_tool_over_call_wire_and_redacted_echo(tmp_path, monkeypatch):
+    from chatd import location
+    monkeypatch.setattr(location, "reverse", lambda point: {"label": "Central"})
+    svc, cid, _ = _in_process_call(tmp_path)
+    requests, events = [], []
+
+    def stream(body, headers, **kwargs):
+        requests.append((json.loads(body), headers))
+        if len(requests) == 1:
+            tool = {"index": 0, "id": "where", "type": "function",
+                    "function": {"name": "get_client_location", "arguments": "{}"}}
+            return SimpleNamespace(close=lambda: None, events=lambda: iter([
+                ("data", {"choices": [{"delta": {"tool_calls": [tool]}, "finish_reason": "tool_calls"}]}),
+                ("done", None)]))
+        return _call_stream(["23.", "120, -12.98 and 3.14159."])
+
+    svc.engine.stream = stream
+    svc.engine.speech = lambda *a, **kw: SimpleNamespace(
+        content_type="audio/pcm", close=lambda: None, iter_chunks=lambda _: iter([b"abcd"]))
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"location_mode": "ask"})["call_id"]]
+        session.ws = SimpleNamespace(closed=False, close=lambda **kw: None, send_tts_audio=lambda *a: True)
+
+        def reply(msg):
+            events.append(msg)
+            if msg["type"] == "location.request":
+                session._location_reply({"id": msg["id"], "status": "granted",
+                                         "location": {"lat": 23.12, "lon": -12.98}})
+
+        session._send_json = reply
+        session._commit_input({"text": "near me"})
+        session._turn_thread.join(timeout=4)
+        assert len(requests) == 2 and not session._fix
+        assert "23.12" not in str(requests[0])
+        assert json.loads(requests[1][0]["messages"][-1]["content"])["label"] == "Central"
+        assert requests[1][1]["X-Tandem-Private-Location"] == "1"
+        assert not any(e["type"] == "permission.request" for e in events)
+        saved = json.dumps(svc._messages(cid))
+        assert "23.12" not in saved and "-12.98" not in saved
+        assert location.REDACTED in saved and "3.14159" in saved
+    finally:
+        svc.close()
+
+
+def test_reverse_lookup_uses_coarse_cell_and_expires_after_fifteen_minutes(monkeypatch):
+    from chatd import location
+    now = [1000.]
+    requests = []
+
+    def request(url, **opts):
+        requests.append((url, opts))
+        return 200, "application/json", json.dumps({"address": {
+            "suburb": "Harbour", "borough": "West", "town": "Test City", "country": "Test"
+        }}).encode()
+
+    monkeypatch.setattr(location, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(location, "_cache", {})
+    monkeypatch.setattr(location, "_last", -10.)
+    monkeypatch.setattr(location.egress, "request", request)
+    point = {"lat": 12.341, "lon": 0.001}
+    place = location.reverse(point)
+    assert place["label"] == "Harbour, West, Test City, Test"
+    url, options = requests[0]
+    assert "12.341" not in url and "0.001" not in url
+    assert options["timeout"] == 2.5 and options["redirects"] == 0
+    now[0] += 899
+    assert location.reverse(dict(point, lat=12.342)) == place and len(requests) == 1
+    now[0] += 1
+    assert location.reverse(point) == place and len(requests) == 2

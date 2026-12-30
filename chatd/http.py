@@ -38,6 +38,12 @@ _ID = r"([A-Za-z0-9_.:-]{1,80})"
 
 # (method, pattern, handler name)
 ROUTES = [
+    ("GET", r"/omni/settings", "omni_settings"),
+    ("PATCH", r"/omni/settings", "omni_patch"),
+    ("GET", r"/omni/voices", "voices"),
+    ("POST", r"/omni/voices", "voice_create"),
+    ("DELETE", r"/omni/voices/([A-Za-z0-9_-]{1,63})", "voice_delete"),
+    ("POST", r"/omni/voices/preview", "voice_preview"),
     ("GET", r"/capabilities", "capabilities"),
     ("GET", r"/session", "session"),
     ("GET", r"/conversations", "list"),
@@ -339,6 +345,84 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("PUT")
 
     # ------------------------------------------------------------------ routes
+    def r_omni_settings(self):
+        settings = self.svc.omni_settings()
+        settings.pop("voice_scope", None)
+        self._json(200, settings)
+
+    def r_omni_patch(self):
+        settings = self.svc.patch_omni_settings(self._body())
+        settings.pop("voice_scope", None)
+        self._json(200, settings)
+
+    def _pipeline(self, model=None):
+        from chatd.calls import select_call_model
+        defaults = self.svc.omni_settings()
+        requested = self.query.get("model") or model or defaults["default_model"]
+        if not isinstance(requested, str):
+            raise ApiError(400, "bad_request", "Invalid model")
+        models = self.svc.engine.models()
+        meta, speech, loaded = select_call_model(models, requested, None)
+        return defaults, models, meta, speech, loaded
+
+    def r_voices(self):
+        defaults, models, meta, speech, loaded = self._pipeline()
+        state = self.svc.call_availability(meta, speech, loaded)
+        catalog = self.svc.calls.catalog(meta, speech, defaults) if state["ready"] else {
+            "voices": meta["voices"], "speech_streaming": meta["speech_streaming"]}
+        self._json(200, {**catalog, "model": meta["id"], "speech_model": speech,
+                         "speech_backend": meta["speech_backend"][0], "availability": state,
+                         "models": [m["id"] for m in models],
+                         "omni_models": self.svc.calls.capabilities(models)["omni_models"]})
+
+    def _registry(self, method, body=None, voice_id=None):
+        defaults, _, meta, speech, loaded = self._pipeline((body or {}).get("model"))
+        if voice_id == defaults["default_voice"]:
+            self.svc.call_availability(meta, speech, loaded)
+        status, doc = self.svc.engine.voices(speech, method, body, voice_id)
+        if not status:
+            raise ApiError(502, "unavailable", "Speech backend unavailable")
+        if (200 <= status < 300 and voice_id == defaults["default_voice"]
+                and defaults.get("voice_scope") == list(meta["speech_backend"])):
+            self.svc.patch_omni_settings({"default_voice": "default"})
+        if status == 204:
+            return self._empty()
+        self._json(status, doc)
+
+    def r_voice_create(self):
+        self._registry("POST", self._body())
+
+    def r_voice_delete(self, voice_id):
+        self._registry("DELETE", voice_id=voice_id)
+
+    def r_voice_preview(self):
+        from chatd.engine import EngineError
+        body = self._body()
+        _, _, _, speech, _ = self._pipeline(body.get("model"))
+        chinese = str(body.get("language") or "").lower().startswith("zh")
+        text = body.get("input") or ("你好，这是通话时你会听到的声音。" if chinese else
+                                     "This is how I will sound during our call.")
+        voice = body.get("voice") or "default"
+        if not isinstance(text, str) or len(text) > 180 or not isinstance(voice, str):
+            raise ApiError(400, "bad_request", "Invalid voice or sample")
+        try:
+            stream = self.svc.engine.speech({"model": speech, "input": text, "voice": voice,
+                                             "response_format": "wav"}, timeout=30)
+        except EngineError as exc:
+            raise ApiError(exc.status or 502, "speech_error", str(exc)) from None
+        try:
+            audio = bytearray()
+            for chunk in stream.iter_chunks(16384):
+                audio.extend(chunk)
+                if len(audio) > 8 * 1024 * 1024:
+                    raise ApiError(502, "speech_error", "Sample too long")
+            if not audio or stream.content_type.split(";")[0] not in (
+                    "audio/wav", "audio/x-wav", "audio/wave", "application/octet-stream"):
+                raise ApiError(502, "speech_error", "Expected a WAV sample")
+            self._send(200, bytes(audio), "audio/wav")
+        finally:
+            stream.close()
+
     def r_capabilities(self):
         pw = (self.headers.get("X-Tandem-Password-Set") or "0") == "1"
         signed = (self.headers.get("X-Tandem-Signed-In") or "1") == "1"

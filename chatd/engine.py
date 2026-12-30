@@ -300,6 +300,21 @@ class Engine:
                               kind=kind, code=code)
         return Call(conn, resp, raw_sock=raw_sock)
 
+    def voices(self, model: str, method="GET", body=None, voice_id=None):
+        path = "/v1/audio/voices"
+        if voice_id:
+            path += "/" + urllib.parse.quote(voice_id, safe="")
+        if model and self.prefix.endswith("/chat-engine"):
+            path += "?" + urllib.parse.urlencode({"model": model})
+        if method == "GET":
+            return self.get_json(path, timeout=2.5)
+        if method == "POST":
+            return self.post_json(path, body)
+        try:
+            return self.request("DELETE", path)
+        except (OSError, http.client.HTTPException):
+            return 0, None
+
     def speech(self, body: dict | bytes, headers: dict | None = None, opened=None,
                timeout: float = 120.0) -> SpeechStream:
         """Open a streamed TTS call to POST /v1/audio/speech. `opened(conn)` runs right after the
@@ -334,11 +349,15 @@ class Engine:
             msg, kind, code = f"HTTP {resp.status}", None, None
             try:
                 err = json.loads(raw).get("error")
+                if isinstance(err, str):
+                    msg = err[:300]
+                if isinstance(err, dict) and err.get("param"):
+                    code = str(err["param"])
                 if isinstance(err, dict) and err.get("message"):
                     msg = str(err["message"])[:300]
                 if isinstance(err, dict) and isinstance(err.get("type"), str):
                     kind = err["type"]
-                if isinstance(err, dict) and isinstance(err.get("code"), str):
+                if not code and isinstance(err, dict) and isinstance(err.get("code"), str):
                     code = err["code"]
             except (ValueError, AttributeError):
                 pass

@@ -1447,6 +1447,8 @@ class Turn:
               "profile": plan.res.profile if plan is not None else None}
         if quiet:
             ev["quiet"] = True
+        if self.handler.headers.get("X-Tandem-Private-Location") == "1":
+            return ev
         self.events.append(ev)
         try:
             self.hx.cond.journal.monitor_sink(ev)
@@ -1471,6 +1473,9 @@ class Turn:
                                                                       "unsupported",
                                                                       "enable_thinking=default",
                                                                       "thinking=default")))
+        if self.handler.headers.get("X-Tandem-Private-Location") == "1":
+            # Keep request accounting, without the journal, transcripts or memory workers.
+            return
         rec.out_text = ("".join(self.content), "".join(self.reasoning))
         rec.out_calls = [{"id": c["id"], "type": "function",
                           "function": {"name": c["name"], "arguments": c["args"]}}

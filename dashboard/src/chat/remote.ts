@@ -2,6 +2,7 @@
 // dashboard's credentials; the event stream is the resumable SSE client from lib/sse.ts with
 // Last-Event-ID; the terminal is a WebSocket (binary frames = PTY bytes, text frames = resize).
 
+import { locate, locationConsent, type LocationMode } from './call-location';
 import { apiBase } from '../api/client';
 import { ResumableStream } from '../lib/sse';
 import { VersionConflict, type Artifact, type ChatBackend, type ListeningPort, type PreviewReport, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
@@ -20,9 +21,10 @@ export class ChatApiError extends Error {
   }
 }
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function call<T>(path: string, init: RequestInit = {}, audio = false): Promise<T> {
   const res = await fetch(apiBase() + PREFIX + path, { credentials: 'same-origin', cache: 'no-store', ...init, headers: { Accept: 'application/json', ...(init.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...(init.headers ?? {}) } });
   if (res.status === 204) return undefined as T;
+  if (res.ok && audio) return await res.blob() as T;
   let body: unknown = null;
   const text = await res.text();
   try {
@@ -33,7 +35,8 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (res.status === 409 && body && typeof body === 'object' && 'current' in (body as Record<string, unknown>)) throw new VersionConflict((body as { current: ConversationSummary }).current);
   if (res.status === 401) window.dispatchEvent(new CustomEvent('qse-unauthorized'));
   if (!res.ok) {
-    const msg = (body as { error?: { message?: string } } | null)?.error?.message ?? `HTTP ${res.status}`;
+    const error = (body as { error?: unknown })?.error;
+    const msg = typeof error === 'string' ? error : (body as { error?: { message?: string } } | null)?.error?.message ?? `HTTP ${res.status}`;
     throw new ChatApiError(res.status, msg, body);
   }
   return body as T;
@@ -158,7 +161,10 @@ export class RemoteChatBackend implements ChatBackend {
   }
 
   async send(id: string, msg: SendOptions) {
-    await post(`/conversations/${enc(id)}/messages`, { client_msg_id: msg.client_msg_id, text: msg.text, attachments: msg.attachments?.map((a) => a.id) ?? [] });
+    const prefs = await call<{ location_mode: LocationMode; share_chat_location: boolean; approximate: boolean }>('/omni/settings').catch(() => null);
+    const fix = prefs?.share_chat_location && prefs.location_mode !== 'off' && confirm(locationConsent)
+      ? await locate(prefs.approximate) : null;
+    await post(`/conversations/${enc(id)}/messages`, { location: fix?.status === 'granted' ? fix.location : undefined, client_msg_id: msg.client_msg_id, text: msg.text, attachments: msg.attachments?.map((a) => a.id) ?? [] });
   }
   async queue(id: string, text: string, clientMsgId: string) {
     await post(`/conversations/${enc(id)}/queue`, { client_msg_id: clientMsgId, text });

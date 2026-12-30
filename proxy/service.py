@@ -534,6 +534,20 @@ class Service:
                     return alt
         return r
 
+    def voice_backend(self, model: str, backend: str, headers=None) -> dict:
+        """Use the speech route and token restrictions, without replaying registry writes."""
+        if backend:
+            if model or self.table.backend_speech_support(backend) is False:
+                raise route_mod.NotFound(backend, "Select a single speech backend or model")
+            mid = next((m for b, m in self.table.tts_candidates() if b == backend), "")
+            route = self.restrict(route_mod.Route(backend, mid, mid))
+        else:
+            route = self.resolve({"model": model}, headers, path="/v1/audio/speech")
+        target = self.cfg.backend(route.backend)
+        if not target or not target["enabled"]:
+            raise route_mod.NotFound(model, "No enabled speech backend")
+        return target
+
     def call_readiness(self, model: str, speech: str, fleet=None) -> dict:
         """Check the primary destinations without sending an inference or taking a hold."""
         from proxy import deployments
@@ -562,6 +576,11 @@ class Service:
                 chat = dict(result, vision=features.get("vision") is True)
             elif features.get("tts", features.get("audio_out")) is not True:
                 return availability("unavailable", "speech_unavailable", result["node_id"])
+            else:
+                # The public model may be an alias or move between fleet members.
+                chat["speech_backend"] = route.backend
+                if isinstance(features.get("speech_streaming"), bool):
+                    chat["speech_streaming"] = features["speech_streaming"]
         return chat
 
     def _call_destination(self, route, fleet, deadline):

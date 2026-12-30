@@ -153,6 +153,8 @@ export function pageContext(section: Section, d: PageData): ContextContent {
     }
     case 'models':
       return { title: 'Deployments', body: f ? sec('Serving', deployments(f.deployments, f)) : sec('Serving', NO_FLEET) };
+    case 'omni':
+      return { title: 'Voice & Calls', body: html`<a href="#/chat">Open chat</a>` };
     case 'ocr':
       return {
         title: 'OCR Gateway',

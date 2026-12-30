@@ -26,7 +26,7 @@ export function newPreset(caps: Pick<Capabilities, 'defaults'> | null | undefine
   return { name: '', effort: defaultEffort(caps?.defaults), thinking: true, tools: [] };
 }
 
-export type SettingsSection = 'tools' | 'packages' | 'mcp' | 'search' | 'prompts' | 'sandbox' | 'device';
+export type SettingsSection = 'voice' | 'tools' | 'packages' | 'mcp' | 'search' | 'prompts' | 'sandbox' | 'device';
 export const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'tools', label: 'Tools' },
   { id: 'packages', label: 'Skills and packages' },
@@ -34,6 +34,7 @@ export const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'search', label: 'Web search' },
   { id: 'prompts', label: 'Prompts and presets' },
   { id: 'sandbox', label: 'Sandbox' },
+  { id: 'voice', label: 'Voice & Calls' },
   { id: 'device', label: 'This device' },
 ];
 
@@ -125,6 +126,9 @@ export class QseChatSettings extends LightElement {
         return this.renderPrompts();
       case 'sandbox':
         return this.renderSandbox();
+      case 'voice':
+        void import('../views/omni');
+        return html`<qse-omni></qse-omni>`;
       case 'device':
         return this.renderDevice();
     }

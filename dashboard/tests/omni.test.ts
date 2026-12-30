@@ -1,0 +1,87 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { locate } from '../src/chat/call-location';
+import { Omni } from '../src/views/omni';
+import { RemoteChatBackend } from '../src/chat/remote';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('one-shot device location', () => {
+  it('distinguishes unavailable, denial and both timeout paths', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', {});
+    expect((await locate()).status).toBe('unavailable');
+    const getCurrentPosition = vi.fn();
+    vi.stubGlobal('navigator', { geolocation: { getCurrentPosition } });
+    for (const [code, status] of [[1, 'denied'], [2, 'unavailable'], [3, 'timeout']]) {
+      getCurrentPosition.mockImplementationOnce((_, error) => error({ code }));
+      expect(await locate()).toEqual({ status });
+    }
+    const stalled = locate();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await stalled).toEqual({ status: 'timeout' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('limits precision before a fix leaves the device', async () => {
+    const coords = { latitude: 12.34567, longitude: 45.67891, accuracy: 9 };
+    vi.stubGlobal('navigator', { geolocation: { getCurrentPosition: (ok: PositionCallback) => ok({ coords } as GeolocationPosition) } });
+    expect(await locate(true)).toMatchObject({ status: 'granted', location: { lat: 12.35, lon: 45.68, approximate: true } });
+    expect(await locate()).toMatchObject({ location: { lat: 12.346, lon: 45.679 } });
+  });
+
+  it('requires explicit consent for text context and sends no fix after denial', async () => {
+    const getCurrentPosition = vi.fn(ok => ok({ coords: { latitude: 10, longitude: 20, accuracy: 5 } }));
+    vi.stubGlobal('navigator', { geolocation: { getCurrentPosition } });
+    vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
+    const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ share_chat_location: true, location_mode: 'ask' }));
+    vi.stubGlobal('fetch', send);
+    const backend = new RemoteChatBackend();
+    for (const client_msg_id of ['1', '2']) await backend.send('conv', { client_msg_id, text: 'nearby' });
+    expect(getCurrentPosition).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(send.mock.calls[1][1].body))).not.toHaveProperty('location');
+    expect(JSON.parse(String(send.mock.calls[3][1].body))).toMatchObject({ location: { lat: 10, lon: 20 } });
+  });
+});
+
+describe('Omni & Voice', () => {
+  it('loads settings, saves defaults, auditions and manages reference audio on the selected model', async () => {
+    const custom = { id: 'voice_a', builtin: false, language: 'en' };
+    const catalog = { model: 'node/omni', models: ['node/omni'], omni_models: ['node/omni'], voice: custom.id, voices: [custom] };
+    const fetch = vi.fn(async (url: string, init: RequestInit) => {
+      if (url.includes('/preview')) return new Response('RIFF');
+      return Response.json(url.endsWith('settings') ? JSON.parse(String(init.body || '{"input_mode":"vad"}')) : catalog);
+    });
+    const play = vi.fn(), pause = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    vi.stubGlobal('Audio', class {
+      constructor(public src: string) {}
+      play = play;
+      pause = pause;
+    });
+    vi.stubGlobal('confirm', () => true);
+    const page = new Omni();
+    Object.assign(page, { querySelector: () => null });
+    await page.load();
+    expect(page).toMatchObject({ prefs: { input_mode: 'vad' }, catalog });
+    await page.save({ input_mode: 'ptt' });
+    expect(page).toMatchObject({ prefs: { input_mode: 'ptt' } });
+    expect(fetch.mock.calls[2][1].method).toBe('PATCH');
+    await page.preview(custom);
+    expect(play).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[3][0]).toBe('/v1/chat-app/omni/voices/preview?model=node%2Fomni');
+    expect(JSON.parse(String(fetch.mock.calls[3][1].body))).toEqual({ voice: custom.id, language: 'en' });
+    await page.create('Voice A', 'en', new File(['RIFF'], 'voice.wav'));
+    expect(JSON.parse(String(fetch.mock.calls[4][1].body))).toEqual({
+      name: 'Voice A', language: 'en', id: custom.id, reference_audio: 'UklGRg==',
+    });
+    await page.deleteVoice({ ...custom, builtin: true });
+    await page.deleteVoice(custom);
+    expect(fetch.mock.calls[6][0]).toBe('/v1/chat-app/omni/voices/voice_a?model=node%2Fomni');
+    expect(fetch.mock.calls[6][1].method).toBe('DELETE');
+    expect(pause).toHaveBeenCalledOnce();
+  });
+});

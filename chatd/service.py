@@ -39,7 +39,7 @@ from tandemapp.call_readiness import availability, runtime
 from chatd import attach as attach_mod
 from chatd import compaction as comp
 from chatd import context as ctx_mod
-from chatd import render
+from chatd import location, render
 from chatd import tools as tools_mod
 from chatd.agent import AgentMixin
 from chatd.panes import PanesMixin
@@ -60,6 +60,16 @@ from chatd.events import RESET_BEHIND, Fanout, Subscriber, as_json
 from chatd.ids import iso, now_ms, ulid
 from chatd.runs import FLUSH_S, Run
 from chatd.store import Store, dumps
+
+OMNI_DEFAULTS = {
+    "default_model": "", "default_voice": "default", "input_mode": "vad",
+    "interruption_mode": "speaker_safe", "thinking_default": True, "tools_default": True,
+    "camera_default": True, "location_mode": "off", "preferred_mic_id": None,
+    "preferred_speaker_id": None, "background_model": None, "approximate": False,
+    "share_chat_location": False,
+}
+OMNI_MODES = {"input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),
+              "location_mode": ("off", "ask", "call")}
 
 DEFAULT_SETTINGS = {
     "model": "", "profile": None, "effort": "auto", "thinking": True,
@@ -476,6 +486,11 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                 return None
             return self.emit(self.conv(conv.parent_id), {**ev, "task_id": conv.task_id},
                              run_id=run_id, persist=persist)
+        if getattr(conv.run, "location_fix", None):
+            # A coordinate can span several deltas. Only persist complete redacted parts.
+            if ev["type"] in BATCHED_EVENTS:
+                persist = False
+            ev = location.redact(ev, conv.run.location_numbers)
         data = as_json(ev)
         with conv.lock:
             seq = None
@@ -812,6 +827,50 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         self.store.run("INSERT INTO folders VALUES (?, ?, ?)", (f["id"], f["name"], now_ms()))
         return f
 
+    # ================================================================== call preferences
+    def omni_settings(self) -> dict:
+        row = self.store.one("SELECT value FROM meta WHERE key='omni_settings'")
+        return {**OMNI_DEFAULTS, **(json.loads(row["value"]) if row else {})}
+
+    def patch_omni_settings(self, patch: dict) -> dict:
+        clean = {}
+        for key, value in patch.items():
+            if key not in OMNI_DEFAULTS:
+                raise ApiError(400, "bad_request", "Unknown Omni setting")
+            default = OMNI_DEFAULTS[key]
+            if key in OMNI_MODES:
+                valid = value in OMNI_MODES[key]
+            elif isinstance(default, bool):
+                valid = isinstance(value, bool)
+            else:
+                valid = (value is None and default is None) or (
+                    isinstance(value, str) and len(value) <= 512 and value.isprintable())
+                if valid and isinstance(value, str):
+                    value = value.strip() or default
+            if not valid:
+                raise ApiError(400, "bad_request", f"Invalid {key}")
+            clean[key] = value
+        # Discover outside the transaction. Bind an automatic selection to the actual speech
+        # route too, so another machine with a similarly named preset never inherits it.
+        scope = None
+        if clean.get("default_voice", "default") != "default":
+            requested = clean.get("default_model", self.omni_settings()["default_model"])
+            meta, _, _, _ = self.calls._admission(requested, None)
+            scope = list(meta["speech_backend"])
+        with self.store.tx() as db:
+            settings = self.omni_settings()
+            if clean.get("default_model", settings["default_model"]) != settings["default_model"]:
+                clean.setdefault("default_voice", "default")
+            settings.update(clean)
+            if "default_voice" in clean:
+                settings.pop("voice_scope", None)
+                if scope:
+                    if settings["default_model"] != requested:
+                        raise ApiError(409, "conflict", "Conversation model changed. Refresh and retry.")
+                    settings["voice_scope"] = scope
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('omni_settings', ?)", (dumps(settings),))
+        return settings
+
     # ================================================================== permission modes
     def permission_default(self) -> str:
         """The mode a new chat gets (and a chat from before the modes runs in): auto unless the
@@ -935,7 +994,12 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                                       "done", client_msg_id=cmid, attachments=atts or None)
             self._title_from(conv, row, text)
             self.emit(conv, {"type": "message.created", "message": self._wire_message(um, {})})
-            run = self._start_run(conv, um["id"], viewer)
+            shared = None
+            if body.get("location"):
+                prefs = self.omni_settings()
+                if prefs["share_chat_location"] and prefs["location_mode"] != "off":
+                    shared = location.fix(body["location"], prefs["approximate"])
+            run = self._start_run(conv, um["id"], viewer, shared=shared)
             return {"message_id": um["id"], "run_id": run.id}
 
     def _dup(self, cid: str, cmid: str) -> dict | None:
@@ -982,7 +1046,7 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
 
     def _start_run(self, conv: Conv, user_mid: str, viewer: str | None, *,
                    continue_mid: str | None = None, parent: Run | None = None,
-                   task: dict | None = None) -> Run:
+                   task: dict | None = None, shared=None) -> Run:
         """Under the conversation's lock: the assistant message, the run row, `run.started`,
         `message.created`, then the thread. `parent` and `task`: a worker's run on its task
         conversation (chatd/tasks.py), at most the task's model calls, Continue included."""
@@ -1003,6 +1067,22 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
             int(settings.get("max_steps") or DEFAULT_SETTINGS["max_steps"])
         run = Run(self, conv, user_message_id=user_mid, message_id=mid, max_steps=steps,
                   started_by=viewer, continue_final=bool(continue_mid), parent=parent, task=task)
+        if shared:
+            run.location_fix = shared
+            run.location_numbers = location.coordinates(shared)
+            run.location_results = set()
+            expires = time.monotonic() + 300
+
+            def current_location():
+                prefs = self.omni_settings()
+                if (time.monotonic() >= expires or not prefs["share_chat_location"]
+                        or prefs["location_mode"] == "off"):
+                    return location.DISABLED
+                if "available" not in run.location_fix:
+                    run.location_fix = location.describe(run.location_fix)
+                return run.location_fix
+
+            run.client_location = current_location
         run.permission_mode = self.permission_mode(settings)
         if parent is None:
             # read once: a switch during the run applies to the next one (the prompt's head)
@@ -1144,7 +1224,9 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                     db.execute("UPDATE conversations SET updated = ? WHERE id = ?", (t, conv.id))
                 if conv.live is not None:
                     db.execute("UPDATE messages SET parts = ?, status = ? WHERE id = ?",
-                               (dumps(conv.live["parts"]), conv.live["status"], conv.live["id"]))
+                               (dumps(location.redact(conv.live["parts"], conv.run.location_numbers) if getattr(
+                                   conv.run, "location_fix", None) else conv.live["parts"]),
+                                conv.live["status"], conv.live["id"]))
             conv.pending_events.clear()
             if conv.live is not None:
                 conv.persisted_at = time.monotonic()
@@ -1172,7 +1254,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
         try:
             self.store.run("UPDATE runs SET state = ?, ended = ?, error = ?, step = ? "
                            "WHERE id = ?",
-                           (outcome, now_ms(), run.error, run.step, run.id))
+                           (outcome, now_ms(), location.redact(run.error, getattr(run, "location_numbers", None)),
+                            run.step, run.id))
         except Exception as exc2:                                       # noqa: BLE001
             self.log(f"[run] {run.id}: the forced runs write failed too: {type(exc2).__name__}")
         try:
@@ -1290,7 +1373,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
             self.store.run("UPDATE messages SET stats = ? WHERE id = ?",
                            (dumps(stats), run.message_id))
             self.store.run("UPDATE runs SET state = ?, ended = ?, error = ?, step = ? WHERE id = ?",
-                           (outcome, now_ms(), run.error, run.step, run.id))
+                           (outcome, now_ms(), location.redact(run.error, getattr(run, "location_numbers", None)),
+                            run.step, run.id))
             self.store.run("UPDATE conversations SET updated = ? WHERE id = ?", (now_ms(), conv.id))
             if status == "error":
                 self.emit(conv, {"type": "run.error", "run_id": run.id,
@@ -1745,6 +1829,10 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
             if status == 200 and isinstance(doc, dict) and doc.get("state") in (
                     "standby", "waking", "loading", "busy", "unavailable", "failed", "ready"):
                 if doc["state"] != "ready" or doc.get("ready") is True:
+                    if doc.get("speech_backend"):
+                        model["speech_backend"] = (doc["speech_backend"], speech)
+                    if isinstance(doc.get("speech_streaming"), bool):
+                        model["speech_streaming"] = doc["speech_streaming"]
                     return dict(doc, ready=doc["state"] == "ready")
             return availability("unavailable", "gateway_unavailable")
 

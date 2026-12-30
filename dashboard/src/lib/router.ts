@@ -20,6 +20,7 @@ export type View =
   | 'health'
   | 'sparks'
   | 'models'
+  | 'omni'
   | 'ocr'
   | 'setup'
   | 'api'
@@ -33,7 +34,7 @@ export type View =
   | 'app'
   | 'account'
   | 'access';
-export const VIEWS: View[] = ['chat', 'overview', 'performance', 'usage', 'hardware', 'system', 'events', 'health', 'sparks', 'models', 'ocr', 'setup', 'api', 'backends', 'conductor', 'playground', 'dev', 'add-engine', 'add-spark', 'start', 'app', 'account', 'access'];
+export const VIEWS: View[] = ['chat', 'overview', 'performance', 'usage', 'hardware', 'system', 'events', 'health', 'sparks', 'models', 'omni', 'ocr', 'setup', 'api', 'backends', 'conductor', 'playground', 'dev', 'add-engine', 'add-spark', 'start', 'app', 'account', 'access'];
 /** the page an unknown or empty hash opens (Usage before VIS-242) */
 export const HOME: View = 'overview';
 
