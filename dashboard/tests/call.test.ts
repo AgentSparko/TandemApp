@@ -3,6 +3,10 @@
 // call-capture.ts helpers, and call-session.ts state machine + epoch-filtered barge-in.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QseChat } from '../src/chat/view';
+import { QseChatComposer } from '../src/chat/composer';
+import { CallAudioRuntime } from '../src/chat/call-audio-runtime';
+import type { TemplateResult } from 'lit';
 import {
   BIN_MIC_AUDIO,
   BIN_TTS_AUDIO,
@@ -2213,5 +2217,518 @@ describe('Turn ownership, acknowledgement, and local playback', () => {
     await stage.sendNudge(new Event('submit'));
     expect(stage.nudgeText).toBe('');
     await ctrl.end();
+  });
+});
+
+// Exercise the real audio engine, including its synchronous Web Audio calls.
+function audioBrowser(initialState = 'running') {
+  const events: string[] = [];
+  const contexts: Context[] = [];
+  const tracks: ReturnType<typeof makeFakeTrack>[] = [];
+  const session = { type: 'ambient' };
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const graphNode = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+  const bufferSource = () => ({
+    ...graphNode(), buffer: null, onended: null as (() => void) | null,
+    start: vi.fn((_when: number) => {}), stop: vi.fn(),
+  });
+  class Context {
+    state = initialState;
+    currentTime = 0;
+    sampleRate = 48000;
+    destination = {};
+    onstatechange: (() => void) | null = null;
+    nodes: ReturnType<typeof bufferSource>[] = [];
+    throwStart = false;
+    constructor(...args: unknown[]) {
+      expect(args).toEqual([]);
+      events.push('create');
+      contexts.push(this);
+    }
+    change(state: string) {
+      this.state = state;
+      this.onstatechange?.();
+    }
+    close = vi.fn(async () => { this.state = 'closed'; });
+    resume = vi.fn(async () => { events.push('resume'); });
+    createBuffer = vi.fn((_channels: number, length: number, rate: number) => ({
+      duration: length / rate, getChannelData: () => new Float32Array(length),
+    }));
+    createBufferSource() {
+      const node = bufferSource();
+      if (this.throwStart) node.start.mockImplementation(() => { throw new Error('start failed'); });
+      this.nodes.push(node);
+      return node;
+    }
+    createGain = vi.fn(() => ({ ...graphNode(), gain: { value: 1 } }));
+    createMediaStreamSource = vi.fn(graphNode);
+    createScriptProcessor = vi.fn(() => ({ ...graphNode(), onaudioprocess: null }));
+  }
+  const getUserMedia = vi.fn(async () => {
+    const { track, stream } = makeFakeStream('audio');
+    tracks.push(track);
+    return stream;
+  });
+  vi.stubGlobal('navigator', { audioSession: session, mediaDevices: { getUserMedia } });
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { AudioContext: Context, isSecureContext: true }));
+  vi.stubGlobal('document', page);
+  return { events, contexts, session, page, tracks, getUserMedia };
+}
+
+function binding(template: TemplateResult, name: string) {
+  const index = template.strings.findIndex(part => part.endsWith(name + '='));
+  expect(index).toBeGreaterThanOrEqual(0);
+  return template.values[index];
+}
+
+function callView(backend: ChatBackend, existing = true) {
+  const conv = { id: 'conv_01', messages: [], settings: {} };
+  const view = new QseChat() as unknown as {
+    conv: typeof conv | null;
+    callOpen: boolean;
+    callAudio: CallAudioRuntime | null;
+    newChat(): Promise<typeof conv | undefined>;
+    loadCallStage(): Promise<unknown>;
+    startLiveCall(): Promise<void>;
+    closeCall(): void;
+    renderCallStage(): TemplateResult;
+    renderComposer(c: typeof conv | null): TemplateResult;
+  };
+  Object.assign(view, { backend, caps: { calls: { enabled: true }, defaults: {} }, conv: existing ? conv : null, say: vi.fn() });
+  return { view, conv };
+}
+
+describe('Call audio activation and handoff', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([true, false])('activates on the composer click before chat creation and lazy loading, existing=%s', async existing => {
+    const { backend, socket } = makeSessionRig();
+    const { view, conv } = callView(backend, existing);
+    const { events, contexts, session } = audioBrowser('suspended');
+    vi.stubGlobal('localStorage', { getItem: () => null });
+    const composer = new QseChatComposer();
+    const listener = binding(view.renderComposer(view.conv), '@ch-start-call') as () => void;
+    Object.assign(composer, {
+      caps: { calls: { enabled: true }, models: [] },
+      dispatchEvent: (ev: Event) => { if (ev.type === 'ch-start-call') listener(); },
+    });
+    const button = composer.render().values.find(v => markup(v).includes('ch-call-btn')) as TemplateResult;
+    const pending = vi.spyOn(view, 'startLiveCall');
+    view.newChat = async () => {
+      events.push('new');
+      await Promise.resolve();
+      view.conv = conv;
+      return conv;
+    };
+    const load = view.loadCallStage.bind(view);
+    view.loadCallStage = () => { events.push('import'); return load(); };
+    (binding(button, '@click') as () => void)();
+    expect(events).toEqual(['create', 'resume', existing ? 'import' : 'new']);
+    const ctx = contexts[0];
+    expect(ctx.nodes[0].start).toHaveBeenCalledWith(0);
+    ctx.change('running');
+    await pending.mock.results[0].value;
+    expect(events.at(-1)).toBe('import');
+    expect(view.callOpen).toBe(true);
+    const template = view.renderCallStage();
+    const runtime = binding(template, '.audioRuntime') as CallAudioRuntime;
+    expect(runtime.context).toBe(ctx);
+
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const stage = new TandemCallStage();
+    Object.assign(backend, { openCallSocket: () => socket });
+    vi.spyOn(CallMediaCapture.prototype, 'startCamera').mockResolvedValueOnce(makeFakeStream('video').stream);
+    Object.assign(stage, { backend, conversationId: conv.id, audioRuntime: runtime });
+    const mounted = stage as unknown as { ensureSession(): void; controller: CallSessionController; teardownSession(): void };
+    mounted.ensureSession();
+    await vi.waitFor(() => expect(mounted.controller.snapshot.micReady).toBe(true));
+    socket.onopen?.();
+    socket.emitServerBinary(encodeTtsAudio(0, TTS_SAMPLE_RATE, sineInt16(480, 0.3)));
+    expect(mounted.controller.snapshot).toMatchObject({ audioState: 'running', assistantAudioActive: true });
+    expect(ctx.createMediaStreamSource).toHaveBeenCalledOnce();
+    expect(ctx.nodes.at(-1)?.start).toHaveBeenCalledWith(0.045);
+    expect(contexts).toHaveLength(1);
+    mounted.teardownSession();
+    view.closeCall();
+    expect(ctx.close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+  });
+
+  it('cancels a pending new chat on disconnect without allowing a late response to mount the stage', async () => {
+    const { contexts, session } = audioBrowser('suspended');
+    const { backend } = makeSessionRig();
+    const { view, conv } = callView(backend, false);
+    let finish!: () => void;
+    Object.assign(backend, { createConversation: () => new Promise(resolve => { finish = () => resolve(conv); }) });
+    const load = vi.spyOn(view, 'loadCallStage');
+    const start = view.startLiveCall();
+    await view.startLiveCall();
+    expect(contexts).toHaveLength(1);
+    (view as unknown as QseChat).disconnectedCallback();
+    expect(contexts[0].close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+    finish();
+    await start;
+    expect(view.conv).toBeNull();
+    expect(load).not.toHaveBeenCalled();
+    expect(view.callOpen).toBe(false);
+  });
+
+  it.each(['new', 'empty', 'import', 'abandon', 'navigation'])('disposes the activated runtime on %s before mounting', async reason => {
+    const { contexts, session } = audioBrowser();
+    const { view } = callView(makeSessionRig().backend, !['new', 'empty'].includes(reason));
+    view.newChat = async () => {
+      if (reason === 'new') throw new Error('failed');
+      return undefined;
+    };
+    view.loadCallStage = async () => { if (reason === 'import') throw new Error('failed'); };
+    const start = view.startLiveCall();
+    expect(session.type).toBe('play-and-record');
+    if (reason === 'abandon') {
+      view.closeCall();
+      expect(contexts[0].close).toHaveBeenCalledOnce();
+    }
+    if (reason === 'navigation') view.conv = null;
+    await start;
+    expect(view.callOpen).toBe(false);
+    expect(view.callAudio).toBeNull();
+    expect(contexts[0].close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+  });
+
+  it('releases the handed-off context immediately if call admission fails and starts fresh on retry', async () => {
+    const { contexts, session } = audioBrowser();
+    const { backend, socket, capture } = makeSessionRig();
+    const runtime = new CallAudioRuntime();
+    runtime.activateFromGesture();
+    const ctrl = new CallSessionController({ backend, audioRuntime: runtime, createCapture: () => capture, createSocket: () => socket });
+    vi.mocked(backend.startCall).mockRejectedValueOnce(new Error('offline'));
+    await ctrl.start('conv_01');
+    expect(ctrl.snapshot).toMatchObject({ phase: 'error', audioState: 'disposed' });
+    expect(contexts[0].close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+    const retry = ctrl.start('conv_01');
+    expect(contexts).toHaveLength(2);
+    await retry;
+    await ctrl.end();
+    expect(contexts[1].close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+  });
+
+  it('restores the page audio session only after a replacement stage also tears down', () => {
+    const { contexts, session } = audioBrowser();
+    const first = new CallAudioRuntime();
+    const replacement = new CallAudioRuntime();
+    first.activateFromGesture();
+    replacement.activateFromGesture();
+    first.dispose();
+    expect(session.type).toBe('play-and-record');
+    replacement.dispose();
+    expect(session.type).toBe('ambient');
+    for (const ctx of contexts) expect(ctx.close).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Shared native-rate capture, playback and recovery', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const pcm = new Uint8Array(sineInt16(480, 0.3).buffer);
+  const tts = encodeTtsAudio(0, TTS_SAMPLE_RATE, sineInt16(480, 0.3));
+
+  function realSession(state = 'running') {
+    const browser = audioBrowser(state);
+    const { backend, socket, capture } = makeSessionRig();
+    const runtime = new CallAudioRuntime();
+    const ctrl = new CallSessionController({
+      backend, createSocket: () => socket, createCapture: () => capture, audioRuntime: runtime, pingIntervalMs: 0,
+    });
+    const start = ctrl.start('conv_01');
+    return { ...browser, ctrl, socket, capture, start, ctx: browser.contexts[0] };
+  }
+
+  async function recoveryButton(ctrl: CallSessionController, text: string) {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const stage = new TandemCallStage();
+    Object.assign(stage, { controller: ctrl, snap: ctrl.snapshot });
+    expect(markup(stage.render())).toContain(text);
+    stage.minimized = true;
+    const template = stage.render() as TemplateResult;
+    const banner = template.values.find(v => markup(v).includes(text)) as TemplateResult;
+    return binding(banner, '@click') as () => void;
+  }
+
+  it('isolates the silent mic sink, keeps TTS through stop/switch, and restores browser session exactly once', async () => {
+    const { contexts, session, tracks, getUserMedia } = audioBrowser();
+    const audio = new CallAudioEngine();
+    expect(audio.audioState).toBe('inactive');
+    await audio.startMic();
+    const ctx = contexts[0];
+    expect(session.type).toBe('play-and-record');
+    const sink = ctx.createGain.mock.results[0].value;
+    expect(sink.gain.value).toBe(0);
+    expect(sink.connect).toHaveBeenCalledWith(ctx.destination);
+    expect(ctx.createScriptProcessor.mock.results[0].value.connect).toHaveBeenCalledWith(sink);
+    audio.enqueuePcm(pcm);
+    const output = ctx.createGain.mock.results[1].value;
+    expect(output.connect).toHaveBeenCalledWith(ctx.destination);
+    expect(output.gain.value).toBe(1);
+    expect(ctx.nodes[0].connect).toHaveBeenCalledWith(output);
+    expect(ctx.createBuffer).toHaveBeenCalledWith(1, 480, TTS_SAMPLE_RATE);
+    audio.stopMic();
+    expect(sink.disconnect).toHaveBeenCalledOnce();
+    expect(tracks[0].stop).toHaveBeenCalledOnce();
+    await audio.startMic('second');
+    await audio.startMic('third');
+    expect(getUserMedia).toHaveBeenLastCalledWith(expect.objectContaining({ audio: expect.objectContaining({ deviceId: { exact: 'third' } }) }));
+    expect(contexts).toHaveLength(1);
+    expect(ctx.close).not.toHaveBeenCalled();
+    expect(output.disconnect).not.toHaveBeenCalled();
+    expect(audio.isPlaying()).toBe(true);
+    audio.enqueuePcm(pcm);
+    expect(ctx.nodes[1].connect).toHaveBeenCalledWith(output);
+    audio.dispose();
+    audio.dispose();
+    await audio.startMic();
+    audio.unlockPlayback();
+    expect(audio.audioState).toBe('disposed');
+    expect(contexts).toHaveLength(1);
+    expect(tracks).toHaveLength(3);
+    for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
+    expect(output.disconnect).toHaveBeenCalledOnce();
+    expect(ctx.close).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps buffers contiguous with only 2 ms left, then cushions a new burst after drain', () => {
+    const { contexts } = audioBrowser();
+    const audio = new CallAudioEngine();
+    audio.enqueuePcm(pcm);
+    const ctx = contexts[0];
+    expect(ctx.nodes[0].start).toHaveBeenCalledWith(0.045);
+    ctx.currentTime = 0.063;
+    audio.enqueuePcm(pcm);
+    expect(ctx.nodes[1].start.mock.calls[0][0]).toBeCloseTo(0.065, 9);
+    ctx.nodes[0].onended?.();
+    expect(audio.isPlaying()).toBe(true);
+    ctx.nodes[1].onended?.();
+    expect(audio.isPlaying()).toBe(false);
+    ctx.currentTime = 1;
+    audio.enqueuePcm(pcm);
+    expect(ctx.nodes[2].start).toHaveBeenCalledWith(1.045);
+    audio.dispose();
+  });
+
+  it('registers the worklet once across mic changes, even when the first install is still pending', async () => {
+    const { contexts, tracks } = audioBrowser();
+    const audio = new CallAudioEngine();
+    audio.unlockPlayback();
+    const ctx = contexts[0];
+    let finish!: () => void;
+    const addModule = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    Object.assign(ctx, { audioWorklet: { addModule } });
+    const worklets: { connect: ReturnType<typeof vi.fn> }[] = [];
+    vi.stubGlobal('AudioWorkletNode', class {
+      port = { onmessage: null };
+      connect = vi.fn();
+      disconnect = vi.fn();
+      constructor() { worklets.push(this); }
+    });
+    const first = audio.startMic();
+    await Promise.resolve();
+    const second = audio.startMic('replacement');
+    await Promise.resolve();
+    expect(addModule).toHaveBeenCalledOnce();
+    finish();
+    await Promise.all([first, second]);
+    expect(worklets).toHaveLength(1);
+    expect(worklets[0].connect).toHaveBeenCalledWith(ctx.createGain.mock.results[1].value);
+    expect(ctx.createScriptProcessor).not.toHaveBeenCalled();
+    expect(tracks[0].stop).toHaveBeenCalledOnce();
+    expect(tracks[1].stop).not.toHaveBeenCalled();
+    expect(ctx.close).not.toHaveBeenCalled();
+    audio.dispose();
+    expect(ctx.close).toHaveBeenCalledOnce();
+  });
+
+  it.each(['suspended', 'interrupted'])('never claims playback when %s and synchronously retries from the stage button', async state => {
+    const { ctrl, ctx, start, socket } = realSession();
+    await start;
+    socket.onopen?.();
+    ctx.change(state);
+    ctx.resume.mockRejectedValueOnce(new Error('blocked'));
+    const before = ctx.nodes.length;
+    const snapshots: boolean[] = [];
+    ctrl.subscribe(s => snapshots.push(s.assistantAudioActive));
+    socket.emitServerBinary(tts);
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    await Promise.resolve();
+    expect(ctx.nodes).toHaveLength(before);
+    expect(snapshots).not.toContain(true);
+    expect(ctrl.snapshot).toMatchObject({
+      audioState: state === 'suspended' ? 'blocked' : 'interrupted',
+      assistantAudioActive: false, outputBusy: false, micReady: false,
+    });
+    const tap = await recoveryButton(ctrl, 'Tap to enable audio');
+    ctx.resume.mockImplementationOnce(async () => { ctx.state = 'running'; });
+    tap();
+    expect(ctx.resume).toHaveBeenCalledTimes(2);
+    await Promise.resolve();
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'running', canListen: true });
+    expect(ctx.nodes).toHaveLength(before + 1); // Only the silent primer, never a stale turn.
+    socket.emitServerBinary(tts);
+    expect(ctrl.snapshot.assistantAudioActive).toBe(true);
+    ctx.nodes.at(-1)?.onended?.();
+    vi.advanceTimersByTime(650);
+    expect(ctrl.snapshot.canListen).toBe(true);
+    await ctrl.end();
+  });
+
+  it('does not lose the first chunk on successful async resume or play an interrupted queue later', async () => {
+    const { contexts } = audioBrowser('suspended');
+    const onPlaybackChange = vi.fn();
+    const audio = new CallAudioEngine({ onPlaybackChange });
+    audio.enqueuePcm(pcm);
+    audio.enqueuePcm(pcm);
+    const ctx = contexts[0];
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    expect(audio.isPlaying()).toBe(false);
+    ctx.change('running');
+    expect(ctx.nodes).toHaveLength(2);
+    expect(onPlaybackChange).toHaveBeenCalledExactlyOnceWith(true);
+    ctx.change('interrupted');
+    for (const node of ctx.nodes) expect(node.stop).toHaveBeenCalledOnce();
+    expect(onPlaybackChange).toHaveBeenLastCalledWith(false);
+    audio.enqueuePcm(pcm);
+    audio.flush();
+    ctx.change('running');
+    await Promise.resolve();
+    expect(ctx.nodes).toHaveLength(2);
+    expect(audio.isPlaying()).toBe(false);
+    audio.dispose();
+  });
+
+  it('clears every source and emits false if start throws, including midway through a burst', () => {
+    const { contexts } = audioBrowser();
+    const onPlaybackChange = vi.fn();
+    const audio = new CallAudioEngine({ onPlaybackChange });
+    audio.unlockPlayback();
+    const ctx = contexts[0];
+    ctx.throwStart = true;
+    audio.enqueuePcm(pcm);
+    expect(onPlaybackChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(audio.isPlaying()).toBe(false);
+    expect(audio.audioState).toBe('failed');
+    ctx.throwStart = false;
+    audio.unlockPlayback();
+    audio.enqueuePcm(pcm);
+    expect(audio.isPlaying()).toBe(true);
+    ctx.throwStart = true;
+    audio.enqueuePcm(pcm);
+    expect(audio.isPlaying()).toBe(false);
+    expect(onPlaybackChange).toHaveBeenLastCalledWith(false);
+    for (const i of [1, 3, 4]) {
+      expect(ctx.nodes[i].disconnect).toHaveBeenCalledOnce();
+      expect(ctx.nodes[i].onended).toBeNull();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    audio.dispose();
+  });
+
+  it('keeps VAD available on playback failure and plays again after a tap', async () => {
+    const { ctrl, ctx, socket, start } = realSession();
+    await start;
+    socket.onopen?.();
+    ctx.throwStart = true;
+    socket.emitServerBinary(tts);
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'failed', assistantAudioActive: false, outputBusy: false, canListen: true });
+    const tap = await recoveryButton(ctrl, 'Tap to enable audio');
+    ctx.throwStart = false;
+    tap();
+    expect(ctrl.snapshot.audioState).toBe('running');
+    socket.emitServerBinary(tts);
+    expect(ctrl.snapshot.assistantAudioActive).toBe(true);
+    await ctrl.end();
+  });
+
+  it('starts the camera while resume hangs, bounds activation and ignores late completion after end', async () => {
+    const { ctrl, ctx, socket, start, capture, tracks, session } = realSession();
+    let finish!: () => void;
+    ctx.state = 'suspended';
+    ctx.resume.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    await Promise.resolve();
+    expect(capture.startCamera).toHaveBeenCalledOnce();
+    await start;
+    socket.onopen?.();
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'activating', micReady: false });
+    socket.emitServerBinary(tts);
+    vi.advanceTimersByTime(2000);
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'blocked', outputBusy: false });
+    await ctrl.end();
+    finish();
+    await Promise.resolve();
+    expect(ctrl.snapshot.audioState).toBe('disposed');
+    expect(ctx.close).toHaveBeenCalledOnce();
+    expect(tracks[0].stop).toHaveBeenCalledOnce();
+    expect(capture.dispose).toHaveBeenCalledOnce();
+    expect(session.type).toBe('ambient');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('releases playback on interruption, retries on foreground, and detaches listeners on end', async () => {
+    const { ctrl, ctx, start, socket, page } = realSession();
+    await start;
+    socket.onopen?.();
+    socket.emitServerBinary(tts);
+    page.hidden = true;
+    ctx.change('interrupted');
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(ctx.resume).not.toHaveBeenCalled();
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'interrupted', assistantAudioActive: false, micReady: false });
+    expect(ctx.nodes.at(-1)?.stop).toHaveBeenCalledOnce();
+    page.hidden = false;
+    ctx.resume.mockImplementationOnce(async () => { ctx.state = 'running'; });
+    page.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    vi.advanceTimersByTime(650);
+    expect(ctrl.snapshot).toMatchObject({ audioState: 'running', canListen: true });
+    await ctrl.end();
+    expect(ctx.onstatechange).toBeNull();
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('handles hardware mute, unmute, disconnect and explicit mic reacquisition without rebuilding playback', async () => {
+    const { ctrl, ctx, tracks, contexts, socket, start } = realSession();
+    await start;
+    socket.onopen?.();
+    const track = tracks[0] as unknown as MediaStreamTrack;
+    const event = new Event('mute');
+    track.onmute?.(event);
+    expect(ctrl.snapshot).toMatchObject({ micReady: false, canListen: false, micNotice: expect.stringMatching(/interrupted/) });
+    expect(socket.sentText).toContainEqual({ type: 'media.clear', audio: true });
+    track.onunmute?.(event);
+    expect(ctrl.snapshot).toMatchObject({ micReady: true, canListen: true, micNotice: null });
+    socket.emitServerBinary(tts);
+    track.onended?.(event);
+    expect(ctrl.snapshot).toMatchObject({ micReady: false, assistantAudioActive: true, micNotice: expect.stringMatching(/disconnected/) });
+    expect(track.onmute).toBeNull();
+    const tap = await recoveryButton(ctrl, 'Retry microphone');
+    tap();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tracks).toHaveLength(2);
+    expect(ctrl.snapshot).toMatchObject({ micReady: true, micNotice: null, assistantAudioActive: true });
+    expect(contexts).toHaveLength(1);
+    expect(ctx.close).not.toHaveBeenCalled();
+    await ctrl.end();
+    expect(tracks[1].onended).toBeNull();
   });
 });

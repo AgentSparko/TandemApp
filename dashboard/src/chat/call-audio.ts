@@ -1,6 +1,7 @@
 // WebAudio microphone capture (16 kHz mono PCM16 via AudioWorklet with ScriptProcessor fallback)
 // and 24 kHz gapless WebAudio TTS playback queue with instant (< 10 ms) barge-in flush.
 
+import { CallAudioRuntime, type CallAudioState } from './call-audio-runtime';
 import { MIC_SAMPLE_RATE, TTS_SAMPLE_RATE } from './call-wire';
 import { computeMeterBars, computeRms } from './call-vad';
 
@@ -134,13 +135,19 @@ function floatToInt16(sample: number): number {
   return clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
 }
 
+export type MicState = 'ready' | 'muted' | 'ended';
+
 export interface CallAudioCallbacks {
+  onAudioState?: (state: CallAudioState) => void;
+  onMicChange?: (state: MicState) => void;
   onMicChunk?: (pcm16: Int16Array) => void;
   onOutputLevel?: (rms: number, bars: number[]) => void;
   onPlaybackChange?: (playing: boolean) => void;
 }
 
 export interface CallAudioController {
+  readonly audioState?: CallAudioState;
+  readonly contextRunning?: boolean;
   unlockPlayback?(): void;
   startMic(deviceId?: string): Promise<void>;
   stopMic(): void;
@@ -153,24 +160,12 @@ export interface CallAudioController {
   dispose(): void;
 }
 
-function createAudioContext(sampleRate?: number): AudioContext {
-  const Ctor = (typeof window !== 'undefined' ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext : undefined);
-  if (!Ctor) throw new Error('WebAudio API is not available in this browser');
-  try {
-    return sampleRate ? new Ctor({ sampleRate }) : new Ctor();
-  } catch {
-    return new Ctor();
-  }
-}
-
 export class CallAudioEngine implements CallAudioController {
-  private callbacks: CallAudioCallbacks;
-
   // Mic capture resources
   private acquisitionGen = 0;
   private disposed = false;
   private micStream: MediaStream | null = null;
-  private micCtx: AudioContext | null = null;
+  private workletModule?: Promise<void>;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micWorklet: AudioWorkletNode | null = null;
   private micScript: ScriptProcessorNode | null = null;
@@ -181,7 +176,7 @@ export class CallAudioEngine implements CallAudioController {
   private micAccumPos = 0;
 
   // TTS playback resources
-  private playCtx: AudioContext | null = null;
+  private pending: { pcm: Uint8Array; sampleRate: number }[] = [];
   private playGain: GainNode | null = null;
   private activeNodes = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
@@ -192,14 +187,40 @@ export class CallAudioEngine implements CallAudioController {
   private outBars = new Array<number>(12).fill(0);
   private outDecayTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(callbacks: CallAudioCallbacks = {}) {
-    this.callbacks = callbacks;
+  constructor(
+    private readonly callbacks: CallAudioCallbacks = {},
+    private readonly runtime = new CallAudioRuntime(),
+  ) {
+    runtime.onChange = (state) => {
+      if (!this.contextRunning) this.resetMicSamples();
+      if (state !== 'running' && this.playing) this.flush();
+      if (state !== 'activating' && state !== 'running') this.pending = [];
+      callbacks.onAudioState?.(state);
+      if (state === 'running') {
+        const queued = this.pending;
+        this.pending = [];
+        for (const chunk of queued) this.enqueuePcm(chunk.pcm, chunk.sampleRate);
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibility);
   }
 
+  get contextRunning(): boolean {
+    return this.runtime.context?.state === 'running';
+  }
+
+  get audioState(): CallAudioState {
+    return this.runtime.state;
+  }
+
+  private onVisibility = (): void => {
+    if (!document.hidden && !this.disposed) this.runtime.activate(true);
+  };
+
   async startMic(deviceId?: string): Promise<void> {
+    if (this.disposed) return;
     this.stopMic();
-    this.disposed = false;
-    const gen = ++this.acquisitionGen;
+    const gen = this.acquisitionGen;
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone access requires a browser with mediaDevices support');
     }
@@ -216,61 +237,46 @@ export class CallAudioEngine implements CallAudioController {
       return;
     }
 
-    // Store stream immediately before AudioContext creation/resume so stopMic()/dispose()
-    // can stop tracks synchronously even if ctx.resume() stays pending.
     this.micStream = stream;
-    for (const t of stream.getAudioTracks()) t.enabled = !this.micMuted;
-
-    let ctx: AudioContext;
+    const track = stream.getAudioTracks()[0];
     try {
-      ctx = createAudioContext();
-    } catch (err) {
-      for (const t of stream.getTracks()) t.stop();
-      if (this.micStream === stream) this.micStream = null;
-      throw err;
-    }
-    // Store ctx immediately before awaiting ctx.resume() so stopMic()/dispose() closes it synchronously.
-    this.micCtx = ctx;
-
-    if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => undefined);
-    }
-    if (gen !== this.acquisitionGen || this.disposed || this.micStream !== stream || this.micCtx !== ctx) {
-      for (const t of stream.getTracks()) t.stop();
-      void ctx.close().catch(() => undefined);
-      if (this.micStream === stream) this.micStream = null;
-      if (this.micCtx === ctx) this.micCtx = null;
-      return;
-    }
-
-    let source: MediaStreamAudioSourceNode;
-    let silent: GainNode;
-    try {
-      source = ctx.createMediaStreamSource(stream);
-      this.micSource = source;
-
-      // Silent sink prevents feedback while keeping ScriptProcessorNode active
-      silent = ctx.createGain();
+      if (!track || track.readyState === 'ended') throw new Error('Microphone disconnected');
+      track.enabled = !this.micMuted;
+      track.onended = () => {
+        if (this.micStream !== stream) return;
+        this.stopMic();
+        this.callbacks.onMicChange?.('ended');
+      };
+      // Build the graph even during a pending resume. The runtime bounds activation
+      // independently, so a blocked context can start capturing on the next tap.
+      if (!this.contextRunning) this.runtime.activate();
+      const ctx = this.runtime.context;
+      if (!ctx) throw new Error('Web Audio unavailable');
+      const source = this.micSource = ctx.createMediaStreamSource(stream);
+      const silent = this.micSilentGain = ctx.createGain();
       silent.gain.value = 0;
       silent.connect(ctx.destination);
-      this.micSilentGain = silent;
+      const onRaw = (samples: Float32Array) => {
+        if (this.micStream === stream && !track.muted && ctx.state === 'running') this.handleMicFloat(samples, ctx.sampleRate);
+      };
+      const installed = await this.tryInstallWorklet(ctx, source, silent, onRaw, gen);
+      if (gen !== this.acquisitionGen) return;
+      if (!installed) this.installScriptProcessor(ctx, source, silent, onRaw);
+      track.onmute = () => {
+        if (this.micStream !== stream) return;
+        this.resetMicSamples();
+        this.callbacks.onMicChange?.('muted');
+      };
+      track.onunmute = () => {
+        if (this.micStream !== stream) return;
+        if (!this.contextRunning) this.runtime.activate();
+        this.callbacks.onMicChange?.('ready');
+      };
+      this.callbacks.onMicChange?.(track.muted ? 'muted' : 'ready');
     } catch (err) {
+      if (gen !== this.acquisitionGen) return;
       this.stopMic();
       throw err;
-    }
-
-    const onRaw = (samples: Float32Array) => this.handleMicFloat(samples, ctx.sampleRate);
-
-    const installedWorklet = await this.tryInstallWorklet(ctx, source, silent, onRaw, gen, stream);
-    if (gen !== this.acquisitionGen || this.disposed || this.micStream !== stream || this.micCtx !== ctx) {
-      for (const t of stream.getTracks()) t.stop();
-      void ctx.close().catch(() => undefined);
-      if (this.micStream === stream) this.micStream = null;
-      if (this.micCtx === ctx) this.micCtx = null;
-      return;
-    }
-    if (!installedWorklet) {
-      this.installScriptProcessor(ctx, source, silent, onRaw);
     }
   }
 
@@ -280,21 +286,19 @@ export class CallAudioEngine implements CallAudioController {
     sink: GainNode,
     onRaw: (samples: Float32Array) => void,
     gen: number,
-    stream: MediaStream,
   ): Promise<boolean> {
     if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') {
       return false;
     }
     let blobUrl: string | null = null;
     try {
-      blobUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
-      await ctx.audioWorklet.addModule(blobUrl);
-      // Capture may have been stopped or disposed while addModule awaited
-      if (gen !== this.acquisitionGen || this.disposed || this.micCtx !== ctx) {
-        for (const t of stream.getTracks()) t.stop();
-        void ctx.close().catch(() => undefined);
-        return true;
+      // A processor name can only be registered once per context, including mic switches.
+      if (!this.workletModule) {
+        blobUrl = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }));
+        this.workletModule = ctx.audioWorklet.addModule(blobUrl);
       }
+      await this.workletModule;
+      if (gen !== this.acquisitionGen) return false;
       const node = new AudioWorkletNode(ctx, WORKLET_NAME, { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
       node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
         if (ev.data instanceof Float32Array) onRaw(ev.data);
@@ -380,22 +384,23 @@ export class CallAudioEngine implements CallAudioController {
       this.micSilentGain = null;
     }
     if (this.micStream) {
-      for (const track of this.micStream.getTracks()) track.stop();
+      for (const track of this.micStream.getTracks()) {
+        track.onended = track.onmute = track.onunmute = null;
+        track.stop();
+      }
       this.micStream = null;
     }
-    if (this.micCtx) {
-      const ctx = this.micCtx;
-      this.micCtx = null;
-      void ctx.close().catch(() => undefined);
-    }
+    this.resetMicSamples();
+  }
+
+  private resetMicSamples(): void {
     this.micAccumPos = 0;
     this.micResampler.reset();
   }
 
   setMicMuted(muted: boolean): void {
     this.micMuted = muted;
-    this.micAccumPos = 0;
-    this.micResampler.reset();
+    this.resetMicSamples();
     if (this.micStream) {
       for (const t of this.micStream.getAudioTracks()) t.enabled = !muted;
     }
@@ -403,69 +408,58 @@ export class CallAudioEngine implements CallAudioController {
 
   // ---- 24 kHz Gapless TTS Playback ------------------------------------------------------------
 
-  /** Synchronously create and unlock the playback AudioContext inside a user gesture (critical for iOS Safari). */
   unlockPlayback(): void {
-    const ctx = this.ensurePlaybackContext();
-    if (!ctx) return;
-    try {
-      // Prime iOS Safari WebKit audio output synchronously within the user tap
-      const silent = ctx.createBuffer(1, 1, ctx.sampleRate || TTS_SAMPLE_RATE);
-      const src = ctx.createBufferSource();
-      src.buffer = silent;
-      src.connect(this.playGain ?? ctx.destination);
-      src.start(0);
-    } catch {
-      /* ignore */
-    }
-  }
-
-  private ensurePlaybackContext(): AudioContext | null {
-    if (this.playCtx) {
-      if (this.playCtx.state !== 'running') void this.playCtx.resume().catch(() => undefined);
-      return this.playCtx;
-    }
-    try {
-      // Use the device's native hardware sample rate (e.g. 48 kHz on iOS) instead of forcing 24 kHz
-      // so playback does not conflict with the 48 kHz microphone AudioSession on iOS Safari.
-      const ctx = createAudioContext();
-      const gain = ctx.createGain();
-      gain.gain.value = this.speakerMuted ? 0 : this.volume;
-      gain.connect(ctx.destination);
-      ctx.onstatechange = () => {
-        if (this.playCtx === ctx && this.playing && ctx.state !== 'running') {
-          void ctx.resume().catch(() => undefined);
-        }
-      };
-      this.playCtx = ctx;
-      this.playGain = gain;
-      if (ctx.state !== 'running') void ctx.resume().catch(() => undefined);
-      return ctx;
-    } catch {
-      return null;
-    }
+    if (!this.disposed) this.runtime.activateFromGesture();
   }
 
   enqueuePcm(pcm: Uint8Array, sampleRate = TTS_SAMPLE_RATE): void {
-    if (!pcm.byteLength) return;
-    const ctx = this.ensurePlaybackContext();
-    if (!ctx || !this.playGain) return;
+    if (pcm.byteLength < 2 || this.disposed || this.audioState === 'failed') return;
+    if (this.runtime.context?.state !== 'running' || this.audioState !== 'running') {
+      this.runtime.activate();
+    }
+    const ctx = this.runtime.context;
+    if (!ctx || ctx.state !== 'running' || this.audioState !== 'running') {
+      // Only retain this burst during the bounded resume attempt. A failed
+      // activation, epoch change or interrupt discards it without claiming VAD.
+      if (this.audioState === 'activating') this.pending.push({ pcm, sampleRate });
+      return;
+    }
     const sr = Math.max(8000, Math.round(sampleRate || TTS_SAMPLE_RATE));
     const floats = pcm16BytesToFloat32(pcm);
-    if (!floats.length) return;
-
-    const buffer = ctx.createBuffer(1, floats.length, sr);
-    buffer.getChannelData(0).set(floats);
-
-    const node = ctx.createBufferSource();
-    node.buffer = buffer;
-    node.connect(this.playGain);
-
-    const now = ctx.currentTime;
-    // 45 ms cushion on the first chunk of a burst prevents iOS Safari underruns, then exact gapless scheduling
-    const startAt = this.nextStartTime > now + 0.005 ? this.nextStartTime : now + 0.045;
-    this.nextStartTime = startAt + buffer.duration;
-
-    this.activeNodes.add(node);
+    try {
+      if (!this.playGain) {
+        const gain = ctx.createGain();
+        gain.gain.value = this.speakerMuted ? 0 : this.volume;
+        gain.connect(ctx.destination);
+        this.playGain = gain;
+      }
+      const buffer = ctx.createBuffer(1, floats.length, sr);
+      buffer.getChannelData(0).set(floats);
+      const node = ctx.createBufferSource();
+      this.activeNodes.add(node);
+      node.buffer = buffer;
+      node.connect(this.playGain);
+      node.onended = () => {
+        if (!this.activeNodes.delete(node)) return;
+        try { node.disconnect(); } catch { /* already disconnected */ }
+        if (!this.activeNodes.size) this.flush();
+      };
+      const now = ctx.currentTime;
+      const startAt = this.nextStartTime > now ? this.nextStartTime : now + 0.045;
+      node.start(startAt);
+      if (!this.contextRunning || this.audioState !== 'running') {
+        this.flush();
+        this.runtime.activate();
+        return;
+      }
+      this.nextStartTime = startAt + buffer.duration;
+    } catch {
+      const wasPlaying = this.playing;
+      this.flush();
+      if (!wasPlaying) this.callbacks.onPlaybackChange?.(false);
+      this.runtime.fail();
+      return;
+    }
     if (!this.playing) {
       this.playing = true;
       this.callbacks.onPlaybackChange?.(true);
@@ -480,34 +474,11 @@ export class CallAudioEngine implements CallAudioController {
     }
     this.callbacks.onOutputLevel?.(this.outRms, this.outBars.slice());
     this.ensureDecayTimer();
-
-    node.onended = () => {
-      this.activeNodes.delete(node);
-      try {
-        node.disconnect();
-      } catch {
-        /* ignore */
-      }
-      if (this.activeNodes.size === 0) {
-        this.playing = false;
-        this.nextStartTime = 0;
-        this.outRms = 0;
-        this.outBars.fill(0);
-        this.callbacks.onOutputLevel?.(0, this.outBars.slice());
-        this.callbacks.onPlaybackChange?.(false);
-        this.stopDecayTimer();
-      }
-    };
-
-    try {
-      node.start(startAt);
-    } catch {
-      this.activeNodes.delete(node);
-    }
   }
 
   /** Instant (< 10 ms) barge-in flush: stops all active and queued TTS nodes synchronously. */
   flush(): void {
+    this.pending = [];
     const nodes = Array.from(this.activeNodes);
     this.activeNodes.clear();
     for (const node of nodes) {
@@ -527,11 +498,11 @@ export class CallAudioEngine implements CallAudioController {
     this.outRms = 0;
     this.outBars.fill(0);
     this.stopDecayTimer();
-    this.callbacks.onOutputLevel?.(0, this.outBars.slice());
     if (this.playing) {
       this.playing = false;
       this.callbacks.onPlaybackChange?.(false);
     }
+    this.callbacks.onOutputLevel?.(0, this.outBars.slice());
   }
 
   setSpeakerMuted(muted: boolean): void {
@@ -576,8 +547,9 @@ export class CallAudioEngine implements CallAudioController {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    this.acquisitionGen += 1;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibility);
     this.stopMic();
     this.flush();
     if (this.playGain) {
@@ -588,10 +560,6 @@ export class CallAudioEngine implements CallAudioController {
       }
       this.playGain = null;
     }
-    if (this.playCtx) {
-      const ctx = this.playCtx;
-      this.playCtx = null;
-      void ctx.close().catch(() => undefined);
-    }
+    this.runtime.dispose();
   }
 }

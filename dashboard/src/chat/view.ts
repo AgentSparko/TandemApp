@@ -47,6 +47,7 @@ import type { SettingsSection } from './settings';
 import { SECTIONS } from './settings';
 import { clientMsgId, localId, type Attachment, type Capabilities, type ChatSettings, type Conversation, type ConversationSummary, type ConversationUi, type Folder, type PaneKind, type PaneRef, type Preset, type PackageInfo, type Prompt, type SandboxFile, type StampedEvent, type ToolInfo, type WebSearchProvider } from './types';
 import { RunToken } from '../lib/run-token';
+import { CallAudioRuntime } from './call-audio-runtime';
 import { onAccountDraftsCleared } from '../lib/account-drafts';
 import { firstMessage } from '../lib/router';
 
@@ -114,6 +115,7 @@ export class QseChat extends LightElement {
   @state() private callMinimized = false;
   @state() private callStageReady = false;
   @state() private callConvId: string | null = null;
+  private callAudio: CallAudioRuntime | null = null;
   @query('qse-chat-composer') private composer!: QseChatComposer | null;
 
   /** the list of chats in the shell's left panel, the Context panel in its right sidebar, and each
@@ -182,11 +184,12 @@ export class QseChat extends LightElement {
     this.listPoll?.stop();
     if (this.tick) clearInterval(this.tick);
     this.stopReprobe();
-    if (this.callOpen) this.closeCall();
+    if (this.callOpen || this.callAudio) this.closeCall();
     super.disconnectedCallback();
   }
 
   updated(changed: Map<string, unknown>): void {
+    if (this.callAudio && (this.section || this.down || this.needSignIn)) this.closeCall();
     if ((changed.has('path') || changed.has('params')) && this.backend) void this.openFromRoute();
     if (changed.has('list') || changed.has('unread')) badge(this.list.filter((x) => x.status === 'waiting' || x.unread || this.unread.has(x.id)).length);
     this.updateSides();
@@ -462,6 +465,7 @@ export class QseChat extends LightElement {
   private async openFromRoute(): Promise<void> {
     if (this.section) return;
     const id = this.path[0] ?? lsGet(LS.last) ?? null;
+    if (this.callAudio && !this.callOpen && id !== this.conv?.id) this.closeCall();
     if (!id) {
       this.detach();
       this.conv = null;
@@ -622,9 +626,9 @@ export class QseChat extends LightElement {
     this.closeDrawer();
   }
 
-  private async newChat(settings?: Partial<ChatSettings>): Promise<Conversation | undefined> {
+  private async newChat(settings?: Partial<ChatSettings>, call?: CallAudioRuntime): Promise<Conversation | undefined> {
     const c = await this.guard(() => this.backend!.createConversation(settings), 'New chat');
-    if (!c) return undefined;
+    if (!c || (call && this.callAudio !== call)) return undefined;
     this.list = [{ ...c }, ...this.list];
     this.conv = c;
     this.detach();
@@ -793,25 +797,41 @@ export class QseChat extends LightElement {
     this.goto(this.conv?.id ?? null);
   }
 
+  private loadCallStage() {
+    return import('./call-stage');
+  }
+
   private async startLiveCall(): Promise<void> {
     if (!this.backend || !this.caps?.calls?.enabled) return;
     if (this.callOpen && this.callConvId === this.conv?.id) {
       this.callMinimized = false;
       return;
     }
-    let c = this.conv;
-    if (!c) c = (await this.newChat()) ?? null;
-    if (!c) return;
-    if (!this.callStageReady) {
-      await import('./call-stage');
-      this.callStageReady = true;
+    if (this.callAudio && !this.callOpen) return; // Ignore double taps during startup.
+    this.closeCall();
+    const audio = this.callAudio = new CallAudioRuntime();
+    audio.activateFromGesture(); // Still on the composer's click stack, before either async boundary.
+    try {
+      const c = this.conv ?? await this.newChat(undefined, audio);
+      if (!c || this.callAudio !== audio) return;
+      if (!this.callStageReady) {
+        await this.loadCallStage();
+        this.callStageReady = true;
+      }
+      if (this.callAudio !== audio || this.conv?.id !== c.id || this.section || this.down || this.needSignIn) return;
+      this.callConvId = c.id;
+      this.callMinimized = false;
+      this.callOpen = true;
+    } catch {
+      if (this.callAudio === audio) this.say('warn', 'Could not open the call. Please retry.');
+    } finally {
+      if (this.callAudio === audio && !this.callOpen) this.closeCall();
     }
-    this.callConvId = c.id;
-    this.callMinimized = false;
-    this.callOpen = true;
   }
 
   private closeCall(): void {
+    this.callAudio?.dispose();
+    this.callAudio = null;
     this.callOpen = false;
     this.callMinimized = false;
     this.callConvId = null;
@@ -1060,6 +1080,7 @@ export class QseChat extends LightElement {
       .backend=${this.backend}
       .caps=${this.caps}
       .conversationId=${cid}
+      .audioRuntime=${this.callAudio}
       .defaultModel=${c?.settings.model ?? this.caps?.defaults.model ?? ''}
       .defaultThinking=${c?.settings.thinking ?? this.caps?.defaults.thinking ?? true}
       .minimized=${this.callMinimized}

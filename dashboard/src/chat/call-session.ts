@@ -3,8 +3,9 @@
 // client-side epoch filtering, live thinking + tool execution chips, inline permission replies,
 // and leak-free teardown.
 
+import type { CallAudioRuntime, CallAudioState } from './call-audio-runtime';
 import type { ChatBackend } from './backend';
-import { CallAudioEngine, type CallAudioCallbacks, type CallAudioController } from './call-audio';
+import { CallAudioEngine, type CallAudioCallbacks, type CallAudioController, type MicState } from './call-audio';
 import { CallMediaCapture, checkMediaSupport, diagnoseMediaError, type CallCaptureController, type CapturedFrame, type MediaDeviceOption } from './call-capture';
 import { VoiceActivityDetector, type VadOptions } from './call-vad';
 import {
@@ -94,6 +95,8 @@ export interface CallSnapshot {
   pttActive: boolean;
   micMuted: boolean;
   micReady: boolean;
+  micNotice: string | null;
+  audioState: CallAudioState;
   speakerMuted: boolean;
   cameraOn: boolean;
   screenOn: boolean;
@@ -127,6 +130,7 @@ export interface CallSnapshot {
 export interface CallSessionDeps {
   backend: ChatBackend;
   createSocket?: (url: string) => CallSocket;
+  audioRuntime?: CallAudioRuntime;
   createAudio?: (cbs: CallAudioCallbacks) => CallAudioController;
   createCapture?: (opts: { onChange: () => void }) => CallCaptureController;
   vadOptions?: VadOptions;
@@ -174,6 +178,8 @@ function initialSnapshot(): CallSnapshot {
     pttActive: false,
     micMuted: false,
     micReady: false,
+    micNotice: null,
+    audioState: 'inactive',
     speakerMuted: false,
     cameraOn: false,
     screenOn: false,
@@ -208,7 +214,10 @@ function initialSnapshot(): CallSnapshot {
 export class CallSessionController {
   private readonly backend: ChatBackend;
   private readonly createSocket: (url: string) => CallSocket;
-  private readonly audio: CallAudioController;
+  private audio: CallAudioController;
+  private readonly createAudio: () => CallAudioController;
+  private micState: MicState | null = null;
+  private startingMic = false;
   private readonly capture: CallCaptureController;
   private readonly vad: VoiceActivityDetector;
   private readonly pingIntervalMs: number;
@@ -312,8 +321,16 @@ export class CallSessionController {
       },
     });
 
-    const audioFactory = deps.createAudio ?? ((cbs) => new CallAudioEngine(cbs));
-    this.audio = audioFactory({
+    const callbacks: CallAudioCallbacks = {
+      onAudioState: (audioState) => {
+        if (this.ended) return;
+        this.patch({ audioState });
+      },
+      onMicChange: (state) => {
+        if (this.ended) return;
+        this.micState = state;
+        this.patch({ micNotice: state === 'ended' ? 'Microphone disconnected.' : state === 'muted' ? 'Microphone interrupted.' : null });
+      },
       onMicChunk: (pcm16) => this.handleMicChunk(pcm16),
       onOutputLevel: (rms, bars) => {
         this.lastOutputRms = rms;
@@ -339,7 +356,10 @@ export class CallSessionController {
         }
         this.patch({ assistantAudioActive: playing });
       },
-    });
+    };
+    this.createAudio = () => deps.createAudio?.(callbacks) ?? new CallAudioEngine(callbacks);
+    this.audio = deps.audioRuntime && deps.audioRuntime.state !== 'disposed'
+      ? new CallAudioEngine(callbacks, deps.audioRuntime) : this.createAudio();
 
     const captureFactory = deps.createCapture ?? ((opts) => new CallMediaCapture(opts));
     this.capture = captureFactory({
@@ -374,6 +394,14 @@ export class CallSessionController {
     }
     this.snap = { ...this.snap, ...p };
     const s = this.snap;
+    // A failed output source need not stop a healthy mic on the same context.
+    const micReady = this.micState === 'ready' && this.audio.contextRunning !== false && !this.ended;
+    if (s.micReady && !micReady && !this.ended) {
+      this.clearPartialAudio();
+      s.micSpeaking = s.pttActive = false;
+      s.inputBars = emptyBars();
+    }
+    s.micReady = micReady;
     if (s.activeTurnId === null) this.activeCommitId = null;
     s.turnBusy = this.pendingCommit !== null || s.activeTurnId !== null;
     s.outputBusy = s.assistantAudioActive || this.echoTailActive;
@@ -391,8 +419,10 @@ export class CallSessionController {
     if (this.snap.phase !== 'idle' && this.snap.phase !== 'ended' && this.snap.phase !== 'error') {
       await this.end();
     }
-    // Unlock playback AudioContext synchronously within the user gesture before any awaits (iOS Safari)
-    this.audio.unlockPlayback?.();
+    if (this.audio.audioState === 'disposed') this.audio = this.createAudio();
+    // The view already activated its runtime on the original tap. Direct starts
+    // and reconnects still have an opportunity to unlock on their own click.
+    if (!this.audio.audioState || this.audio.audioState === 'inactive') this.audio.unlockPlayback?.();
     this.ended = false;
     this.admissionGeneration++;
     this.pollCount = 0;
@@ -413,6 +443,7 @@ export class CallSessionController {
     const wantVideo = opts.video_enabled ?? opts.mode !== 'audio';
     this.patch({
       ...initialSnapshot(),
+      audioState: this.audio.audioState ?? 'inactive',
       phase: 'connecting',
       conversationId,
       model: opts.model ?? '',
@@ -430,14 +461,20 @@ export class CallSessionController {
     return this.admit(this.admissionGeneration);
   }
 
+  private failAdmission(error: string): void {
+    this.audio.dispose();
+    this.patch({ phase: 'error', audioState: 'disposed', error });
+  }
+
   private waitForModel(a: CallAvailability): void {
     const failed = a.state === 'failed' || a.state === 'unavailable';
-    this.patch({
-      availability: a,
-      phase: failed ? 'error' : 'waiting',
-      error: failed ? (a.state === 'failed' ? 'The model failed to start. Please retry.' : 'The call model is unavailable. Please retry.') : null,
-    });
-    if (failed || a.state === 'standby' || this.ended) return;
+    if (failed) {
+      this.patch({ availability: a });
+      this.failAdmission(a.state === 'failed' ? 'The model failed to start. Please retry.' : 'The call model is unavailable. Please retry.');
+      return;
+    }
+    this.patch({ availability: a, phase: 'waiting', error: null });
+    if (a.state === 'standby' || this.ended) return;
     const generation = this.admissionGeneration;
     const seconds = Math.max(1, Math.min(15, a.retry_after_s || 2 ** Math.min(this.pollCount, 4)));
     this.pollCount++;
@@ -457,7 +494,10 @@ export class CallSessionController {
       await this.backend.wakeCallNode(a.node_id);
       if (generation === this.admissionGeneration) this.waitForModel(waking);
     } catch {
-      if (generation === this.admissionGeneration) this.patch({ phase: 'error', availability: null, error: 'Could not wake the workstation. Check your access and retry.' });
+      if (generation === this.admissionGeneration) {
+        this.patch({ availability: null });
+        this.failAdmission('Could not wake the workstation. Check your access and retry.');
+      }
     }
   }
 
@@ -470,7 +510,7 @@ export class CallSessionController {
       view = await this.backend.startCall(conversationId, this.admissionOptions);
     } catch {
       if (generation === this.admissionGeneration) {
-        this.patch({ phase: 'error', error: 'Could not reach the call service. Please retry.' });
+        this.failAdmission('Could not reach the call service. Please retry.');
       }
       return null;
     }
@@ -484,7 +524,7 @@ export class CallSessionController {
       this.admissionOptions.model = model;
       this.patch({ model });
       if (view.availability) this.waitForModel(view.availability);
-      else this.patch({ phase: 'error', error: 'Could not confirm model readiness. Please retry.' });
+      else this.failAdmission('Could not confirm model readiness. Please retry.');
       return null;
     }
 
@@ -529,55 +569,58 @@ export class CallSessionController {
       this.patch({ mediaNotice: support.message, micReady: false });
       return;
     }
-    const notices: string[] = [];
-    try {
-      if (this.snap.audioIn) await this.audio.startMic();
-      if (this.ended) {
-        this.disposeMediaAndSocket();
-        return;
-      }
-      this.patch({ micReady: this.snap.audioIn });
-    } catch (err) {
-      if (!this.ended) {
-        notices.push(diagnoseMediaError(err, 'microphone').message);
-        this.patch({ micReady: false });
-      }
-    }
-
-    if (wantVideo && !this.ended) {
-      try {
-        await this.capture.startCamera();
-        if (this.ended) {
-          this.disposeMediaAndSocket();
-          return;
-        }
-        if (this.capture.activeStream || this.capture.cameraStream) {
-          this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
-        }
-      } catch (err) {
-        if (!this.ended) {
-          notices.push(diagnoseMediaError(err, 'camera').message);
-        }
-      }
-    }
-
+    await Promise.all([
+      this.snap.audioIn && this.startMicrophone(),
+      wantVideo && this.startCamera(),
+    ]);
+    if (this.ended) return;
+    const devices = await this.capture.listDevices().catch(() => ({ cameras: [], mics: [] }));
     if (!this.ended) {
-      // Re-ensure playback AudioContext stays unlocked after iOS Safari getUserMedia AudioSession transition
-      this.audio.unlockPlayback?.();
-      const devices = await this.capture.listDevices().catch(() => ({ cameras: [], mics: [] }));
-      if (this.ended) {
-        this.disposeMediaAndSocket();
-        return;
-      }
       this.patch({
         cameras: devices.cameras,
         mics: devices.mics,
         selectedCameraId: this.capture.cameraDeviceId,
         cameraOn: Boolean(this.capture.cameraStream),
         screenOn: Boolean(this.capture.screenStream),
-        mediaNotice: notices.length ? notices.join(' ') : null,
       });
     }
+  }
+
+  private async startCamera(): Promise<void> {
+    try {
+      await this.capture.startCamera();
+      if (!this.ended && (this.capture.activeStream || this.capture.cameraStream)) {
+        this.capture.startSampling((f) => this.sendVideoFrame(f), this.videoSampleMs);
+      }
+    } catch (err) {
+      if (!this.ended) this.patch({ mediaNotice: diagnoseMediaError(err, 'camera').message });
+    }
+  }
+
+  private async startMicrophone(): Promise<void> {
+    if (this.startingMic || this.ended) return;
+    this.startingMic = true;
+    const audio = this.audio;
+    this.micState = null;
+    this.patch({ micNotice: null });
+    try {
+      await audio.startMic();
+      if (this.ended || audio !== this.audio) return;
+      this.micState ??= 'ready';
+      this.patch({});
+    } catch (err) {
+      if (this.ended || audio !== this.audio) return;
+      this.micState = 'ended';
+      this.patch({ micNotice: diagnoseMediaError(err, 'microphone').message });
+    } finally {
+      if (audio === this.audio) this.startingMic = false;
+    }
+  }
+
+  enableAudio(): void {
+    if (this.ended) return;
+    this.audio.unlockPlayback?.();
+    if (this.snap.audioIn && this.snap.micNotice) void this.startMicrophone();
   }
 
   private connectSocket(view: CallSessionView): void {
@@ -685,6 +728,8 @@ export class CallSessionController {
       cameraOn: false,
       screenOn: false,
       micReady: false,
+      micNotice: null,
+      audioState: 'disposed',
       micSpeaking: false,
       pttActive: false,
       assistantAudioActive: false,
@@ -703,6 +748,8 @@ export class CallSessionController {
     this.switchingCamera = false;
     this.unbindUnload();
     this.stopPing();
+    this.micState = null;
+    this.startingMic = false;
     this.capture.dispose();
     this.audio.dispose();
     this.vad.reset();
@@ -1321,6 +1368,7 @@ export class CallSessionController {
   }
 
   setMicMuted(muted: boolean): void {
+    if (!muted) this.enableAudio();
     this.audio.setMicMuted(muted);
     if (muted) {
       this.clearPartialAudio();

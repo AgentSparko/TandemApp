@@ -107,6 +107,7 @@ export function fitDimensions(srcW: number, srcH: number, maxW: number, maxH: nu
 export class CallMediaCapture implements CallCaptureController {
   private acquisitionGen = 0;
   private cameraGen = 0;
+  private pendingCamera: Promise<MediaStream> | null = null;
   private screenGen = 0;
   private captureGen = 0;
   private disposed = false;
@@ -175,6 +176,19 @@ export class CallMediaCapture implements CallCaptureController {
   }
 
   async startCamera(opts?: { deviceId?: string; facingMode?: 'user' | 'environment' }): Promise<MediaStream> {
+    // Media initialization and a manual camera start can now overlap.
+    // Share a pending default request, but never swallow a device switch.
+    if (!opts && this.pendingCamera) return this.pendingCamera;
+    const request = this.acquireCamera(opts);
+    if (!opts) this.pendingCamera = request;
+    try {
+      return await request;
+    } finally {
+      if (this.pendingCamera === request) this.pendingCamera = null;
+    }
+  }
+
+  private async acquireCamera(opts?: { deviceId?: string; facingMode?: 'user' | 'environment' }): Promise<MediaStream> {
     const diag = checkMediaSupport(false);
     if (diag) throw Object.assign(new Error(diag.message), { diagnostic: diag });
 
@@ -214,6 +228,7 @@ export class CallMediaCapture implements CallCaptureController {
   }
 
   stopCamera(): void {
+    this.pendingCamera = null;
     this.cameraGen += 1;
     this.captureGen += 1;
     if (!this._cameraStream) return;

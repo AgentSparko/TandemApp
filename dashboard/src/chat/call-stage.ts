@@ -6,6 +6,7 @@ import { html, nothing, svg, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
+import type { CallAudioRuntime } from './call-audio-runtime';
 import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
 
@@ -84,6 +85,7 @@ function fmtElapsed(startedAtMs: number | null, nowMs: number): string {
 @customElement('tandem-call-stage')
 export class TandemCallStage extends LightElement {
   @property({ attribute: false }) backend: ChatBackend | null = null;
+  @property({ attribute: false }) audioRuntime?: CallAudioRuntime;
   @property({ attribute: false }) caps: Capabilities | null = null;
   @property({ type: String }) conversationId = '';
   @property({ type: String }) defaultModel = '';
@@ -142,7 +144,7 @@ export class TandemCallStage extends LightElement {
     if (!this.backend || !this.conversationId || this.controller) return;
     this.startedForConv = this.conversationId;
     this.noticeDismissed = false;
-    const ctrl = new CallSessionController({ backend: this.backend });
+    const ctrl = new CallSessionController({ backend: this.backend, audioRuntime: this.audioRuntime });
     this.controller = ctrl;
     this.snap = ctrl.snapshot;
     this.unsub = ctrl.subscribe((s) => {
@@ -205,8 +207,9 @@ export class TandemCallStage extends LightElement {
   }
 
   private async handleEnd(): Promise<void> {
-    if (this.controller) await this.controller.end();
-    this.fire('call-closed');
+    const ctrl = this.controller;
+    await ctrl?.end();
+    if (ctrl === this.controller) this.fire('call-closed');
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -260,14 +263,26 @@ export class TandemCallStage extends LightElement {
     return this.renderFullStage(snap);
   }
 
+  private renderAudioRecovery(s: CallSnapshot) {
+    const blocked = s.audioState === 'blocked' || s.audioState === 'interrupted' || s.audioState === 'failed';
+    if ((!blocked && !s.micNotice) || s.phase === 'ended' || s.phase === 'error') return nothing;
+    return html`<div class="cs-notice cs-notice-warn" role="alert">
+      ${!this.minimized && s.micNotice ? html`<span>${s.micNotice}</span>` : nothing}
+      <button type="button" class="btn btn-primary" @click=${() => this.controller?.enableAudio()}>
+        ${blocked ? 'Tap to enable audio' : 'Retry microphone'}
+      </button>
+    </div>`;
+  }
+
   private renderMinimizedBar(s: CallSnapshot): TemplateResult {
     const busy = s.turnBusy || s.assistantAudioActive;
+    const recovery = this.renderAudioRecovery(s);
     return html`<div class="cs-mini" role="region" aria-label="Active live call">
       <span class="cs-status cs-st-${s.phase}">
         <span class="cs-status-dot" aria-hidden="true"></span>
         <span>${stateLabel(s)}</span>
       </span>
-      <span class="cs-mini-model">${s.model || 'Live call'}</span>
+      ${recovery === nothing ? html`<span class="cs-mini-model">${s.model || 'Live call'}</span>` : recovery}
       <span class="cs-mini-time num">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
       ${s.pendingPermission ? html`<span class="cs-mini-perm">Permission needed</span>` : nothing}
       <span class="grow"></span>
@@ -367,6 +382,7 @@ export class TandemCallStage extends LightElement {
                 </div>`}
 
             <div class="cs-stage-overlays">
+              ${this.renderAudioRecovery(s)}
               ${s.mediaNotice && !this.noticeDismissed
                 ? html`<div class="cs-notice cs-notice-warn" role="status">
                     ${I.warn()}
