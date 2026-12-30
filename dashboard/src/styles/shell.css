@@ -1553,3 +1553,10 @@ qse-fleet-page {
     display: none;
   }
 }
+
+/* Let the live call own the phone viewport until minimized or closed. */
+@media (max-width: 640px), (max-height: 500px) and (max-width: 960px) {
+  .shell[data-view='chat']:has(.has-expanded-call) :is(.topbar, .lnav, .ctx, .bottombar, .scopebar, qse-workspace, .content > .banner) {
+    display: none;
+  }
+}

@@ -63,6 +63,10 @@ function stateLabel(s: CallSnapshot): string {
   }
 }
 
+function audioBlocked(s: CallSnapshot): boolean {
+  return s.audioState === 'blocked' || s.audioState === 'interrupted' || s.audioState === 'failed';
+}
+
 function captionHint(s: CallSnapshot): string {
   if (s.phase === 'ended') return 'This call has ended.';
   if (s.phase === 'error') return 'Input paused. Retry to reconnect.';
@@ -70,7 +74,8 @@ function captionHint(s: CallSnapshot): string {
   if (s.phase === 'tool_running') return s.detail || 'Running tools...';
   if (s.turnBusy || s.outputBusy) return stateLabel(s) + '...';
   if (!s.canListen) return 'Type a message below.';
-  if (s.inputMode === 'ptt') return s.pttActive ? 'Listening (hold-to-talk)...' : 'Hold Space or Talk to speak.';
+  if (s.pttActive) return 'Release to send.';
+  if (s.inputMode === 'ptt') return 'Hold Space or Talk to speak.';
   return s.micSpeaking ? 'Hearing you...' : 'Speak naturally or type below.';
 }
 
@@ -93,6 +98,8 @@ export class TandemCallStage extends LightElement {
   @property({ type: Boolean }) minimized = false;
 
   @state() private snap: CallSnapshot | null = null;
+  @state() private moreOpen = false;
+  @state() private fitPreview = false;
   @state() private drawerOpen = false;
   @state() private thinkingExpanded = false;
   @state() private nudgeText = '';
@@ -128,11 +135,18 @@ export class TandemCallStage extends LightElement {
     super.disconnectedCallback();
   }
 
+  willUpdate(changed: Map<string, unknown>): void {
+    // Let the native dialog restore focus to the invoking button before Lit removes it.
+    if (changed.has('moreOpen') && !this.moreOpen) this.querySelector('dialog')?.close();
+  }
+
   updated(changed: Map<string, unknown>): void {
     if ((changed.has('backend') || changed.has('conversationId')) && this.backend && this.conversationId && this.startedForConv !== this.conversationId) {
       this.teardownSession();
       this.ensureSession();
     }
+    if (changed.has('moreOpen') && this.moreOpen) this.querySelector('dialog')?.showModal();
+    if (changed.has('drawerOpen') && this.drawerOpen) this.querySelector<HTMLButtonElement>('.cs-drawer-head button')?.focus();
     this.syncVideoElements();
     if (changed.has('snap')) {
       const cap = this.querySelector<HTMLElement>('.cs-captions-text');
@@ -148,9 +162,16 @@ export class TandemCallStage extends LightElement {
     this.controller = ctrl;
     this.snap = ctrl.snapshot;
     this.unsub = ctrl.subscribe((s) => {
-      const prevNotice = this.snap?.mediaNotice;
+      const prev = this.snap;
+      if ((s.pendingPermission && s.pendingPermission.id !== prev?.pendingPermission?.id)
+        || (s.error && s.error !== prev?.error)
+        || (s.micNotice && s.micNotice !== prev?.micNotice)
+        || (audioBlocked(s) && prev && !audioBlocked(prev))) {
+        this.moreOpen = this.drawerOpen = false;
+        this.querySelector?.('.cs-stage-overlays')?.scrollTo(0, 0);
+      }
       this.snap = s;
-      if (s.mediaNotice && s.mediaNotice !== prevNotice) this.noticeDismissed = false;
+      if (s.mediaNotice && s.mediaNotice !== prev?.mediaNotice) this.noticeDismissed = false;
     });
 
     const omniModels = this.caps?.calls?.omni_models ?? [];
@@ -213,11 +234,13 @@ export class TandemCallStage extends LightElement {
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (e.code !== 'Space' || e.repeat || this.minimized) return;
+    if (this.minimized || this.moreOpen) return;
+    if (e.key === 'Escape') this.drawerOpen = false;
+    if (e.code !== 'Space' || e.repeat) return;
     const snap = this.snap;
-    if (!snap || snap.inputMode !== 'ptt' || snap.phase === 'ended') return;
-    const el = e.target as HTMLElement | null;
-    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+    const el = e.target instanceof HTMLElement ? e.target : null;
+    if (!snap || snap.phase === 'ended' || el?.isContentEditable || el?.closest('input, textarea, select, summary')) return;
+    if (!el?.closest('.cs-ptt-btn') && (snap.inputMode !== 'ptt' || el?.closest('button'))) return;
     e.preventDefault();
     this.spaceHeld = true;
     this.controller?.beginPtt();
@@ -264,7 +287,7 @@ export class TandemCallStage extends LightElement {
   }
 
   private renderAudioRecovery(s: CallSnapshot) {
-    const blocked = s.audioState === 'blocked' || s.audioState === 'interrupted' || s.audioState === 'failed';
+    const blocked = audioBlocked(s);
     if ((!blocked && !s.micNotice) || s.phase === 'ended' || s.phase === 'error') return nothing;
     return html`<div class="cs-notice cs-notice-warn" role="alert">
       ${!this.minimized && s.micNotice ? html`<span>${s.micNotice}</span>` : nothing}
@@ -300,7 +323,9 @@ export class TandemCallStage extends LightElement {
     const models = this.sortedModels();
     const hasVideo = Boolean(ctrl.mediaCapture.activeStream);
     const hasPip = Boolean(ctrl.mediaCapture.pipStream);
-    const mirrorMain = s.cameraOn && !s.screenOn && ctrl.mediaCapture.facingMode === 'user';
+    const facing = ctrl.mediaCapture.facingMode;
+    const cameraLabel = facing === 'user' ? 'Front camera' : facing === 'environment' ? 'Back camera' : 'Camera';
+    const cameraClass = `${facing === 'user' ? ' is-mirror' : ''}${this.fitPreview ? ' is-fit' : ''}`;
     const busy = s.turnBusy || s.assistantAudioActive;
     const ended = s.phase === 'ended';
     const failed = s.phase === 'error';
@@ -314,6 +339,57 @@ export class TandemCallStage extends LightElement {
       : 'Loading the voice and vision model…';
     const activeBars = s.assistantAudioActive || s.phase === 'speaking' ? s.outputBars : s.inputBars;
     const barTone = s.assistantAudioActive || s.phase === 'speaking' ? 'out' : s.micSpeaking || s.pttActive ? 'in' : 'idle';
+
+    const perm = s.pendingPermission;
+    const minimize = () => {
+      if (s.pttActive) ctrl.endPtt();
+      this.moreOpen = this.drawerOpen = false;
+      this.fire('call-minimize', { minimized: true });
+    };
+    const more = html`<button type="button" class="cs-ctl cs-more" aria-haspopup="dialog" aria-expanded=${this.moreOpen}
+      aria-label="More call controls" @click=${() => (this.moreOpen = true)}><span aria-hidden="true">⋯</span><span>More</span></button>`;
+    const telemetry = html`<div class="cs-telemetry num" aria-label="Live telemetry">
+      <span class="cs-tel-item" title="Call duration">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
+      ${s.ttfaMs != null ? html`<span class="cs-tel-item" title="Time to first audio">TTFA <strong>${s.ttfaMs} ms</strong></span>` : nothing}
+      ${s.ttsRtf != null ? html`<span class="cs-tel-item" title="TTS real-time factor">RTF <strong>${s.ttsRtf.toFixed(2)}x</strong></span>` : nothing}
+      ${!disabled && !s.ttsAvailable ? html`<span class="cs-tel-item cs-tel-warn" title="Text-only fallback (TTS unavailable)">text-only</span>` : nothing}
+    </div>`;
+    const picker = s.cameras.length ? html`<select class="cs-cam-select" aria-label="Camera device" @change=${(e: Event) => void ctrl.switchCamera((e.target as HTMLSelectElement).value)}>
+      ${s.cameras.map((c) => html`<option value=${c.deviceId} ?selected=${c.deviceId === s.selectedCameraId}>${c.label}</option>`)}
+    </select>` : nothing;
+    const fit = html`<button class="cs-ctl" title="Fit or fill camera preview"
+      @click=${() => (this.fitPreview = !this.fitPreview)}>${this.fitPreview ? 'Fill' : 'Fit'} preview</button>`;
+    const share = canShareScreen ? html`<button type="button" class="cs-ctl ${s.screenOn ? 'is-on' : ''}" ?disabled=${disabled || !s.vision} aria-pressed=${s.screenOn} title=${s.screenOn ? 'Stop screen share' : 'Share screen'} @click=${() => void ctrl.toggleScreen()}>
+      ${I.screen()}
+      <span>Screen</span>
+    </button>` : nothing;
+    const secondary = html`
+      <div class="cs-seg" role="radiogroup" aria-label="Voice input mode">
+        <button type="button" role="radio" aria-checked=${s.inputMode === 'vad'} class="cs-seg-btn ${s.inputMode === 'vad' ? 'is-on' : ''}" ?disabled=${disabled} title="Automatic voice activity detection" @click=${() => ctrl.setInputMode('vad')}>VAD</button>
+        <button type="button" role="radio" aria-checked=${s.inputMode === 'ptt'} class="cs-seg-btn ${s.inputMode === 'ptt' ? 'is-on' : ''}" ?disabled=${disabled} title="Hold Space or Talk button to speak" @click=${() => ctrl.setInputMode('ptt')}>PTT</button>
+      </div>
+      <button type="button" class="cs-pill-ctl ${s.thinking ? 'is-on' : ''}" ?disabled=${disabled} aria-pressed=${s.thinking} title="Toggle live thinking stream" @click=${() => ctrl.updateSettings({ thinking: !s.thinking })}>
+        ${I.think()}
+        <span>Thinking</span>
+      </button>
+      <button type="button" class="cs-pill-ctl ${s.toolsEnabled ? 'is-on' : ''}" ?disabled=${disabled} aria-pressed=${s.toolsEnabled} title="Toggle mid-call tools" @click=${() => ctrl.updateSettings({ tools: !s.toolsEnabled })}>
+        ${I.tools()}
+        <span>Tools</span>
+      </button>
+      ${s.inputMode === 'vad'
+        ? html`<button
+            type="button"
+            class="cs-pill-ctl ${s.autoBargeIn ? 'is-on' : ''}"
+            ?disabled=${disabled}
+            aria-pressed=${s.autoBargeIn}
+            title=${s.autoBargeIn ? 'Voice barge-in on (best with headphones)' : 'Speaker-safe mode: tap Interrupt to cut in, or enable for headphones'}
+            @click=${() => ctrl.setAutoBargeIn(!s.autoBargeIn)}
+          >
+            ${I.ptt()}
+            <span>Barge-in</span>
+          </button>`
+        : nothing}
+    `;
 
     return html`<section class="cs-shell" role="region" aria-label="Live video and voice call">
       <header class="cs-topbar">
@@ -334,35 +410,50 @@ export class TandemCallStage extends LightElement {
           ${s.node ? html`<span class="cs-badge cs-node-badge" title="Serving node / backend">${s.node}</span>` : nothing}
         </div>
         <div class="cs-topbar-right">
-          <div class="cs-telemetry num" aria-label="Live telemetry">
-            <span class="cs-tel-item" title="Call duration">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
-            ${s.ttfaMs != null ? html`<span class="cs-tel-item" title="Time to first audio">TTFA <strong>${s.ttfaMs} ms</strong></span>` : nothing}
-            ${s.ttsRtf != null ? html`<span class="cs-tel-item" title="TTS real-time factor">RTF <strong>${s.ttsRtf.toFixed(2)}x</strong></span>` : nothing}
-            ${!disabled && !s.ttsAvailable ? html`<span class="cs-tel-item cs-tel-warn" title="Text-only fallback (TTS unavailable)">text-only</span>` : nothing}
-          </div>
+          ${telemetry}
           <button type="button" class="btn btn-ghost btn-icon cs-top-btn ${s.speakerMuted ? 'is-muted' : ''}" title=${s.speakerMuted ? 'Unmute audio output' : 'Mute audio output'} aria-label=${s.speakerMuted ? 'Unmute audio output' : 'Mute audio output'} aria-pressed=${s.speakerMuted} @click=${() => ctrl.setSpeakerMuted(!s.speakerMuted)}>
             ${s.speakerMuted ? I.speakerOff() : I.speaker()}
           </button>
-          <button type="button" class="btn btn-ghost btn-icon cs-top-btn ${this.drawerOpen ? 'is-on' : ''}" title="Transcript drawer" aria-label="Transcript drawer" aria-pressed=${this.drawerOpen} @click=${() => (this.drawerOpen = !this.drawerOpen)}>
+          <button type="button" class="btn btn-ghost btn-icon cs-top-btn cs-wide ${this.drawerOpen ? 'is-on' : ''}" title="Transcript drawer" aria-label="Transcript drawer" aria-pressed=${this.drawerOpen} @click=${() => (this.drawerOpen = !this.drawerOpen)}>
             ${I.drawer()}
             ${s.transcript.length ? html`<span class="cs-top-count num">${s.transcript.length}</span>` : nothing}
           </button>
-          <button type="button" class="btn btn-ghost btn-icon cs-top-btn" title="Minimize call" aria-label="Minimize call" @click=${() => this.fire('call-minimize', { minimized: true })}>
+          <button type="button" class="btn btn-ghost btn-icon cs-top-btn cs-wide" title="Minimize call" aria-label="Minimize call" @click=${minimize}>
             ${I.min()}
           </button>
-          <button type="button" class="btn btn-ghost btn-icon cs-top-btn" title="Close and end call" aria-label="Close and end call" @click=${() => void this.handleEnd()}>
+          <button type="button" class="btn btn-ghost btn-icon cs-top-btn cs-wide" title="Close and end call" aria-label="Close and end call" @click=${() => void this.handleEnd()}>
             ${I.x()}
           </button>
+          ${more}
         </div>
       </header>
 
       <div class="cs-body ${this.drawerOpen ? 'has-drawer' : ''}">
         <div class="cs-stage-col">
           <div class="cs-stage ${hasVideo ? 'is-video' : 'is-audio'}">
-            ${hasVideo
-              ? html`<video class="cs-video ${mirrorMain ? 'is-mirror' : ''}" muted playsinline autoplay></video>
-                  ${hasPip ? html`<video class="cs-pip is-mirror" muted playsinline autoplay aria-label="Camera preview"></video>` : nothing}`
-              : waiting ? html`<div class="cs-acoustic cs-preparing" role="status">
+            ${hasVideo ? html`<video class="cs-video ${s.screenOn ? 'is-screen' : `is-camera${cameraClass}`}" muted playsinline autoplay></video>` : nothing}
+            <div class="cs-stage-overlays">
+              ${perm
+                ? html`<div class="cs-perm-card" role="alertdialog" aria-label="Tool permission required">
+                    <div class="cs-perm-head">
+                      <span class="cs-perm-title">${toolLabel(perm.name)}</span>
+                      <span class="cs-risk-tag">${perm.risk}</span>
+                    </div>
+                    <p class="cs-perm-summary">${perm.summary}</p>
+                    <div class="cs-perm-actions">
+                      <button type="button" class="btn btn-primary btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'allow')}>Allow</button>
+                      <button type="button" class="btn btn-ghost btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'deny')}>Deny</button>
+                    </div>
+                  </div>`
+                : nothing}
+              ${s.error
+                ? html`<div class="cs-notice cs-notice-err" role="alert">
+                    ${I.warn()}
+                    <span>${s.error}</span>
+                  </div>`
+                : nothing}
+              ${this.renderAudioRecovery(s)}
+              ${waiting ? html`<div class="cs-acoustic cs-preparing" role="status">
                   <strong>Preparing your video call</strong>
                   <span>${preparing}</span>
                   ${a?.state === 'standby'
@@ -370,19 +461,7 @@ export class TandemCallStage extends LightElement {
                       ? html`<button class="btn" @click=${() => void ctrl.wake()}>Wake workstation</button>`
                       : html`<span>Start the workstation, then retry.</span>`
                     : html`<span class="muted">A cold start can take a few minutes.</span>`}
-                </div>`
-              : html`<div class="cs-acoustic">
-                  <div class="cs-eq cs-eq-${barTone}" aria-hidden="true">
-                    ${activeBars.map((v) => html`<span class="cs-eq-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`)}
-                  </div>
-                  <div class="cs-acoustic-meta">
-                    <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s)}</span>
-                    <span class="cs-acoustic-sub muted">${disabled ? '' : !s.canListen ? 'Text input ready below' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : 'Hands-free voice detection active'}</span>
-                  </div>
-                </div>`}
-
-            <div class="cs-stage-overlays">
-              ${this.renderAudioRecovery(s)}
+                </div>` : nothing}
               ${s.mediaNotice && !this.noticeDismissed
                 ? html`<div class="cs-notice cs-notice-warn" role="status">
                     ${I.warn()}
@@ -391,27 +470,27 @@ export class TandemCallStage extends LightElement {
                   </div>`
                 : nothing}
 
-              ${s.error
-                ? html`<div class="cs-notice cs-notice-err" role="alert">
-                    ${I.warn()}
-                    <span>${s.error}</span>
-                  </div>`
-                : nothing}
-
               ${s.cameraOn && !disabled
                 ? html`<div class="cs-cam-tools">
-                    <span class="cs-source-tag">${s.screenOn ? 'Screen share' : 'Camera'}</span>
-                    ${s.cameras.length > 1
-                      ? html`<select class="cs-cam-select" aria-label="Camera device" @change=${(e: Event) => void ctrl.switchCamera((e.target as HTMLSelectElement).value)}>
-                          ${s.cameras.map((c) => html`<option value=${c.deviceId} ?selected=${c.deviceId === s.selectedCameraId}>${c.label}</option>`)}
-                        </select>`
-                      : nothing}
-                    <button type="button" class="btn btn-ghost btn-icon cs-cam-flip" title="Flip camera" aria-label="Flip camera" @click=${() => void ctrl.switchCamera()}>${I.flip()}</button>
+                    <label class="cs-cam-picker">
+                      <span>${cameraLabel}${picker !== nothing ? ' ▾' : ''}</span>
+                      ${picker}
+                    </label>
+                    <button type="button" class="btn btn-ghost cs-cam-flip" aria-label="Flip camera" @click=${() => void ctrl.switchCamera()}>${I.flip()} Flip</button>
+                    <div class="cs-wide">${fit}</div>
                   </div>`
-                : s.screenOn
-                  ? html`<div class="cs-cam-tools"><span class="cs-source-tag">Screen share</span></div>`
-                  : nothing}
+                : s.screenOn ? html`<div class="cs-cam-tools">Screen share</div>` : nothing}
               ${this.renderOverlayStrip(s)}
+              ${hasPip ? html`<video class="cs-pip${cameraClass}" muted playsinline autoplay aria-label="Camera preview"></video>` : nothing}
+              ${!hasVideo && !waiting ? html`<div class="cs-acoustic">
+                  <div class="cs-eq cs-eq-${barTone}" aria-hidden="true">
+                    ${activeBars.map((v) => html`<span class="cs-eq-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`)}
+                  </div>
+                  <div class="cs-acoustic-meta">
+                    <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s)}</span>
+                    <span class="cs-acoustic-sub muted">${disabled ? '' : !s.canListen ? 'Text input ready below' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : 'Hands-free voice detection active'}</span>
+                  </div>
+                </div>` : nothing}
             </div>
 
             <div class="cs-captions-bar">
@@ -433,79 +512,16 @@ export class TandemCallStage extends LightElement {
           </form>
 
           <footer class="cs-dock" aria-label="Call controls">
-            <div class="cs-dock-group">
-              <button type="button" class="cs-ctl ${s.micMuted ? 'is-off' : s.micSpeaking ? 'is-live' : ''}" ?disabled=${disabled || !s.audioIn} aria-pressed=${!s.micMuted} title=${s.micMuted ? 'Unmute mic' : 'Mute mic'} @click=${() => ctrl.setMicMuted(!s.micMuted)}>
-                ${s.micMuted ? I.micOff() : I.mic()}
-                <span>${s.micMuted ? 'Muted' : 'Mic'}</span>
-              </button>
-              <button type="button" class="cs-ctl ${s.cameraOn ? 'is-on' : ''}" ?disabled=${disabled || !s.vision} aria-pressed=${s.cameraOn} title=${s.cameraOn ? 'Turn camera off' : 'Turn camera on'} @click=${() => void ctrl.toggleCamera()}>
-                ${s.cameraOn ? I.cam() : I.camOff()}
-                <span>Camera</span>
-              </button>
-              ${canShareScreen ? html`<button type="button" class="cs-ctl ${s.screenOn ? 'is-on' : ''}" ?disabled=${disabled || !s.vision} aria-pressed=${s.screenOn} title=${s.screenOn ? 'Stop screen share' : 'Share screen'} @click=${() => void ctrl.toggleScreen()}>
-                ${I.screen()}
-                <span>Screen</span>
-              </button>` : nothing}
-            </div>
-
-            <div class="cs-dock-group">
-              <div class="cs-seg" role="radiogroup" aria-label="Voice input mode">
-                <button type="button" role="radio" aria-checked=${s.inputMode === 'vad'} class="cs-seg-btn ${s.inputMode === 'vad' ? 'is-on' : ''}" ?disabled=${disabled} title="Automatic voice activity detection" @click=${() => ctrl.setInputMode('vad')}>VAD</button>
-                <button type="button" role="radio" aria-checked=${s.inputMode === 'ptt'} class="cs-seg-btn ${s.inputMode === 'ptt' ? 'is-on' : ''}" ?disabled=${disabled} title="Hold Space or Talk button to speak" @click=${() => ctrl.setInputMode('ptt')}>PTT</button>
-              </div>
-              ${s.inputMode === 'ptt'
-                ? html`<button
-                    type="button"
-                    class="cs-ctl cs-ptt-btn ${s.pttActive ? 'is-live' : ''}"
-                    ?disabled=${disabled}
-                    title="Hold to talk (or hold Space)"
-                    @pointerdown=${(e: PointerEvent) => {
-                      e.preventDefault();
-                      ctrl.beginPtt();
-                    }}
-                    @pointerup=${() => ctrl.endPtt()}
-                    @pointercancel=${() => ctrl.endPtt()}
-                    @pointerleave=${() => {
-                      if (s.pttActive) ctrl.endPtt();
-                    }}
-                  >
-                    ${I.ptt()}
-                    <span>${s.pttActive ? 'Release to send' : 'Hold to talk'}</span>
-                  </button>`
-                : nothing}
-            </div>
-
-            <div class="cs-dock-group">
-              <button type="button" class="cs-pill-ctl ${s.thinking ? 'is-on' : ''}" ?disabled=${disabled} aria-pressed=${s.thinking} title="Toggle live thinking stream" @click=${() => ctrl.updateSettings({ thinking: !s.thinking })}>
-                ${I.think()}
-                <span>Thinking</span>
-              </button>
-              <button type="button" class="cs-pill-ctl ${s.toolsEnabled ? 'is-on' : ''}" ?disabled=${disabled} aria-pressed=${s.toolsEnabled} title="Toggle mid-call tools" @click=${() => ctrl.updateSettings({ tools: !s.toolsEnabled })}>
-                ${I.tools()}
-                <span>Tools</span>
-              </button>
-              ${s.inputMode === 'vad'
-                ? html`<button
-                    type="button"
-                    class="cs-pill-ctl ${s.autoBargeIn ? 'is-on' : ''}"
-                    ?disabled=${disabled}
-                    aria-pressed=${s.autoBargeIn}
-                    title=${s.autoBargeIn ? 'Voice barge-in on (best with headphones)' : 'Speaker-safe mode: tap Interrupt to cut in, or enable for headphones'}
-                    @click=${() => ctrl.setAutoBargeIn(!s.autoBargeIn)}
-                  >
-                    ${I.ptt()}
-                    <span>Barge-in</span>
-                  </button>`
-                : nothing}
-            </div>
-
-            <div class="cs-dock-group cs-dock-end">
-              ${busy && !ended
-                ? html`<button type="button" class="cs-ctl cs-btn-interrupt" title="Interrupt assistant (instant barge-in)" @click=${() => ctrl.interrupt()}>
-                    ${I.interrupt()}
-                    <span>Interrupt</span>
-                  </button>`
-                : nothing}
+            <button type="button" class="cs-ctl ${s.micMuted ? 'is-off' : s.micSpeaking ? 'is-live' : ''}" ?disabled=${disabled || !s.audioIn} aria-pressed=${!s.micMuted} title=${s.micMuted ? 'Unmute mic' : 'Mute mic'} @click=${() => ctrl.setMicMuted(!s.micMuted)}>
+              ${s.micMuted ? I.micOff() : I.mic()}
+              <span>${s.micMuted ? 'Muted' : 'Mic'}</span>
+            </button>
+            <button type="button" class="cs-ctl ${s.cameraOn ? 'is-on' : ''}" ?disabled=${disabled || !s.vision} aria-pressed=${s.cameraOn} title=${s.cameraOn ? 'Turn camera off' : 'Turn camera on'} @click=${() => void ctrl.toggleCamera()}>
+              ${s.cameraOn ? I.cam() : I.camOff()}
+              <span>Camera</span>
+            </button>
+            <div class="cs-dock-group cs-wide">${share}${secondary}</div>
+            <div class="cs-primary">
               ${ended || failed || (waiting && a?.state === 'standby')
                 ? html`<button type="button" class="cs-ctl is-on" title="Reconnect live call" @click=${() => {
                     this.teardownSession();
@@ -514,40 +530,60 @@ export class TandemCallStage extends LightElement {
                     ${I.cam()}
                     <span>${ended ? 'Reconnect' : 'Retry'}</span>
                   </button>`
-                : nothing}
-              <button type="button" class="cs-ctl cs-btn-end" title=${ended ? 'Close call view' : 'End live call'} @click=${() => void this.handleEnd()}>
-                ${I.end()}
-                <span>${ended ? 'Close' : waiting ? 'Cancel' : 'End call'}</span>
-              </button>
+                : busy && !disabled
+                  ? html`<button type="button" class="cs-ctl cs-btn-interrupt" title="Interrupt assistant (instant barge-in)" @click=${() => ctrl.interrupt()}>
+                      ${I.interrupt()}
+                      <span>Interrupt</span>
+                    </button>`
+                  : html`<button type="button" class="cs-ctl cs-ptt-btn ${s.pttActive ? 'is-live' : ''} ${s.inputMode === 'vad' ? 'cs-quick-talk' : ''}"
+                      ?disabled=${disabled || !s.audioIn || !s.micReady} title="Hold to talk"
+                      @pointerdown=${(e: PointerEvent) => {
+                        if (!e.isPrimary || e.button !== 0) return;
+                        e.preventDefault();
+                        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                        ctrl.beginPtt();
+                      }}
+                      @lostpointercapture=${() => ctrl.endPtt()}
+                      @pointerup=${() => ctrl.endPtt()}
+                      @pointercancel=${() => ctrl.endPtt()}>
+                      ${I.ptt()}<span>${s.pttActive ? 'Release' : 'Talk'}</span>
+                    </button>`}
             </div>
+            ${more}
+            <button type="button" class="cs-ctl cs-btn-end" title=${ended ? 'Close call view' : 'End live call'} @click=${() => void this.handleEnd()}>
+              ${I.end()}
+              <span>${ended ? 'Close' : waiting ? 'Cancel' : 'End call'}</span>
+            </button>
           </footer>
         </div>
 
         ${this.drawerOpen ? this.renderTranscriptDrawer(s) : nothing}
       </div>
+      ${this.moreOpen ? html`<dialog class="cs-sheet" aria-label="Call controls" @close=${() => (this.moreOpen = false)}
+        @click=${(e: Event) => { if (e.target === e.currentTarget) this.moreOpen = false; }}>
+        <div class="cs-sheet-grid">
+          <button class="cs-ctl" @click=${minimize}>${I.min()} Minimize call</button>
+          <button class="cs-ctl" @click=${() => (this.moreOpen = false)}>${I.x()} Close menu</button>
+          ${secondary}
+          ${share}
+          ${s.cameraOn ? html`${fit}<label>Camera device ${picker === nothing ? cameraLabel : picker}</label>` : nothing}
+          <button class="cs-ctl cs-transcript" @click=${() => {
+            this.moreOpen = false;
+            this.drawerOpen = !this.drawerOpen;
+          }}>${I.drawer()} ${this.drawerOpen ? 'Close transcript' : 'Transcript'}</button>
+          <details><summary>Diagnostics</summary>${telemetry}
+            <div>${s.node} · Audio ${s.audioState} · ${s.framesSent} frames</div>
+          </details>
+        </div>
+      </dialog>` : nothing}
     </section>`;
   }
 
   private renderOverlayStrip(s: CallSnapshot): TemplateResult | typeof nothing {
-    const showThinking = Boolean(s.liveThinking || s.phase === 'thinking');
-    const hasTools = s.liveTools.length > 0;
-    const perm = s.pendingPermission;
-    if (!showThinking && !hasTools && !perm) return nothing;
+    const showThinking = Boolean((s.turnBusy && s.liveThinking) || s.phase === 'thinking');
+    const hasTools = s.turnBusy && s.liveTools.length > 0;
+    if (!showThinking && !hasTools) return nothing;
     return html`<div class="cs-overlay-stack">
-      ${perm
-        ? html`<div class="cs-perm-card" role="alertdialog" aria-label="Tool permission required">
-            <div class="cs-perm-head">
-              <span class="cs-perm-title">${toolLabel(perm.name)}</span>
-              <span class="cs-risk-tag">${perm.risk}</span>
-            </div>
-            <p class="cs-perm-summary">${perm.summary}</p>
-            <div class="cs-perm-actions">
-              <button type="button" class="btn btn-primary btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'allow')}>Allow</button>
-              <button type="button" class="btn btn-ghost btn-sm" @click=${() => this.controller?.replyPermission(perm.id, 'deny')}>Deny</button>
-            </div>
-          </div>`
-        : nothing}
-
       ${showThinking
         ? html`<div class="cs-think-chip ${s.phase === 'thinking' ? 'is-live' : ''} ${this.thinkingExpanded ? 'is-open' : ''}">
             <button type="button" class="cs-think-head" aria-expanded=${this.thinkingExpanded} @click=${() => (this.thinkingExpanded = !this.thinkingExpanded)}>
@@ -586,6 +622,8 @@ export class TandemCallStage extends LightElement {
         <button type="button" class="btn btn-ghost btn-icon" aria-label="Close transcript" @click=${() => (this.drawerOpen = false)}>${I.x()}</button>
       </header>
       <div class="cs-drawer-body">
+        ${s.turnBusy && s.liveThinking ? html`<div class="cs-turn">Thinking<div class="cs-turn-pre">${s.liveThinking}</div></div>` : nothing}
+        ${s.turnBusy ? s.liveTools.map(t => this.renderToolChip(t)) : nothing}
         ${s.transcript.length === 0
           ? html`<p class="cs-drawer-empty muted small">Turns from this call appear here and sync automatically to the chat thread.</p>`
           : s.transcript.map((t) => this.renderTranscriptTurn(t))}

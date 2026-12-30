@@ -2,6 +2,7 @@
 // call-wire.ts codecs, call-audio.ts resampler/PCM, call-vad.ts speech/silence/barge-in,
 // call-capture.ts helpers, and call-session.ts state machine + epoch-filtered barge-in.
 
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QseChat } from '../src/chat/view';
 import { QseChatComposer } from '../src/chat/composer';
@@ -1952,7 +1953,7 @@ describe('Call readiness and terminal outcomes', () => {
       vi.stubGlobal('navigator', { mediaDevices: { getDisplayMedia: vi.fn() } });
       const html = markup(stage.render());
       expect(html).toContain('>Screen<');
-      expect(html).toMatch(/cs-stage-overlays[\s\S]*cs-notice-warn[\s\S]*cs-notice-err[\s\S]*cs-cam-tools[\s\S]*cs-captions-bar/);
+      expect(html).toMatch(/cs-stage-overlays[\s\S]*cs-notice-err[\s\S]*cs-notice-warn[\s\S]*cs-cam-tools[\s\S]*cs-captions-bar/);
       Object.assign(stage, { snap: { ...ctrl.snapshot, phase: 'error' } });
       expect(markup(stage.render())).toContain('Retry');
       expect(markup(stage.render())).not.toContain('Speak naturally');
@@ -2730,5 +2731,238 @@ describe('Shared native-rate capture, playback and recovery', () => {
     expect(ctx.close).not.toHaveBeenCalled();
     await ctrl.end();
     expect(tracks[1].onended).toBeNull();
+  });
+});
+
+describe('Responsive call stage and camera framing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  // Exercise the real sampler across an orientation change on the same live track.
+  it('draws the complete portrait and landscape frames at the same pixel budget', async () => {
+    const video = { videoWidth: 720, videoHeight: 1280, readyState: 4, play: async () => {} };
+    const drawImage = vi.fn();
+    const canvas = {
+      getContext: () => ({ drawImage }),
+      toBlob: (cb: BlobCallback) => cb(new Blob(['frame'])),
+    };
+    vi.stubGlobal('document', { createElement: (tag: string) => tag === 'video' ? video : canvas });
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: async () => makeFakeStream('video').stream } });
+    const capture = new CallMediaCapture();
+    await capture.startCamera();
+    for (const [videoWidth, videoHeight, width, height] of [[720, 1280, 360, 640], [1280, 720, 640, 360]]) {
+      Object.assign(video, { videoWidth, videoHeight });
+      expect(fitDimensions(videoWidth, videoHeight, 640, 360)).toEqual({ width, height });
+      expect(await capture.captureNow()).toMatchObject({ width, height });
+      expect(drawImage).toHaveBeenLastCalledWith(video, 0, 0, width, height);
+      expect(canvas).toMatchObject({ width, height });
+    }
+    capture.dispose();
+  });
+
+  async function stageRig() {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const rig = makeSessionRig();
+    const stage = new TandemCallStage();
+    const snap = { ...rig.ctrl.snapshot, phase: 'listening', cameraOn: true, canListen: true, micReady: true, audioIn: true };
+    Object.assign(stage, { controller: rig.ctrl, snap });
+    const render = () => stage.render() as TemplateResult;
+    const more = () => render().values.find(v => markup(v).includes('cs-more')) as TemplateResult;
+    const sheet = () => render().values.find(v => markup(v).includes('<dialog')) as TemplateResult;
+    return { ...rig, stage, snap, render, more, sheet };
+  }
+
+  it('uses the actual lens, switches sides instead of cycling rear devices and never inherits a mirror by ID', async () => {
+    const { backend, audio, socket, stage, render } = await stageRig();
+    const label = 'Vorderseitige Ultra-Weitwinkel-Kamera';
+    const cameras = ['front', 'rear', 'tele'].map(deviceId => ({ deviceId, kind: 'videoinput', label }));
+    const settings = [
+      { facingMode: 'user', deviceId: 'front' },
+      { facingMode: 'environment', deviceId: 'rear' },
+      { facingMode: 'user', deviceId: 'front' },
+      { facingMode: 'environment', deviceId: 'tele' },
+      { facingMode: 'user', deviceId: 'front' },
+      { deviceId: 'rear' },
+    ];
+    const getUserMedia = vi.fn(async (_constraints: MediaStreamConstraints) => {
+      const { track, stream } = makeFakeStream('video');
+      const current = settings.shift()!;
+      track.getSettings = () => current;
+      return stream;
+    });
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia, enumerateDevices: async () => cameras } });
+    const ctrl = new CallSessionController({ backend, createAudio: () => audio, createSocket: () => socket, pingIntervalMs: 0 });
+    const capture = ctrl.mediaCapture;
+    Object.assign(stage, { controller: ctrl });
+    ctrl.subscribe(snap => Object.assign(stage, { snap }));
+    await ctrl.start('conv_01', { mode: 'video', video_enabled: true });
+    socket.onopen?.();
+    expect(markup(render())).toMatch(/cs-video is-camera is-mirror/);
+    expect(markup(render())).toContain('Front camera ▾');
+    expect(markup(render())).toContain('>' + label + '</option>');
+    await ctrl.switchCamera('rear');
+    expect(getUserMedia.mock.calls[1][0].video).toMatchObject({ deviceId: { exact: 'rear' } });
+    expect(ctrl.snapshot.selectedCameraId).toBe('rear');
+    expect(capture.facingMode).toBe('environment');
+    expect(markup(render())).toContain('Back camera ▾');
+    expect(markup(render())).not.toContain('is-mirror');
+    for (const facingMode of ['user', 'environment', 'user']) {
+      await ctrl.switchCamera();
+      const request = getUserMedia.mock.calls.at(-1)![0].video;
+      expect(request).toMatchObject({ facingMode });
+      expect(request).not.toHaveProperty('deviceId');
+      expect(capture.facingMode).toBe(facingMode);
+    }
+    await ctrl.switchCamera('rear');
+    expect(capture.facingMode).toBeNull();
+    expect(markup(render())).toContain('>Camera ▾');
+    expect(markup(render())).not.toContain('is-mirror');
+    await ctrl.end();
+  });
+
+  it('alternates preferences without assuming a browser honored them when settings are absent', async () => {
+    const { track, stream } = makeFakeStream('video');
+    Object.assign(track, { getSettings: undefined });
+    const getUserMedia = vi.fn(async (_constraints: MediaStreamConstraints) => stream);
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    const capture = new CallMediaCapture();
+    await capture.startCamera();
+    await capture.flipCamera();
+    await capture.flipCamera();
+    expect(getUserMedia.mock.calls.map(([c]) => (c.video as MediaTrackConstraints).facingMode))
+      .toEqual(['user', 'environment', 'user']);
+    expect(capture.facingMode).toBeNull();
+    capture.dispose();
+  });
+
+  it('keeps screen framing independent of Fit and mirrors only a front-facing camera inset', async () => {
+    const { stage, snap, capture, render, more, sheet } = await stageRig();
+    const camera = makeFakeStream('video').stream;
+    Object.assign(capture, { activeStream: camera });
+    expect(markup(render())).not.toContain('is-fit');
+    (binding(more(), '@click') as () => void)();
+    const cameraControls = sheet().values.find(v => markup(v).includes('Fit preview')) as TemplateResult;
+    (binding(cameraControls.values[0] as TemplateResult, '@click') as () => void)();
+    expect(markup(render())).toContain('cs-video is-camera is-mirror is-fit');
+    expect(markup(sheet())).toContain('Fill preview');
+    Object.assign(capture, { pipStream: camera, activeStream: makeFakeStream('video').stream });
+    Object.assign(stage, { snap: { ...snap, screenOn: true } });
+    expect(markup(render())).toContain('class="cs-video is-screen"');
+    expect(markup(render())).toContain('cs-pip is-mirror');
+    Object.assign(capture, { facingMode: 'environment' });
+    expect(markup(render())).not.toContain('is-mirror');
+  });
+
+  it('opens and dismisses the shared controls sheet and gates both Screen actions on capability', async () => {
+    const { render, more, sheet } = await stageRig();
+    vi.stubGlobal('navigator', { mediaDevices: {} });
+    expect(sheet()).toBeUndefined();
+    expect(binding(more(), 'aria-expanded')).toBe(false);
+    (binding(more(), '@click') as () => void)();
+    expect(binding(more(), 'aria-expanded')).toBe(true);
+    for (const label of ['Thinking', 'Tools', 'VAD', 'PTT', 'Barge-in', 'Camera device', 'Fit preview', 'Transcript', 'Diagnostics', 'Minimize call']) {
+      expect(markup(sheet())).toContain(label);
+    }
+    expect(markup(render())).not.toContain('>Screen<');
+    vi.stubGlobal('navigator', { mediaDevices: { getDisplayMedia: vi.fn() } });
+    expect(markup(sheet())).toContain('>Screen<');
+    expect(markup(render()).split('<dialog')[0]).toContain('>Screen<');
+    (binding(sheet(), '@close') as () => void)();
+    expect(sheet()).toBeUndefined();
+  });
+
+  it('keeps controls in the compact grid, captions outside the scroll area and chrome scoped to an expanded call', () => {
+    const css = readFileSync(new URL('../src/styles/chat.css', import.meta.url), 'utf8');
+    const shell = readFileSync(new URL('../src/styles/shell.css', import.meta.url), 'utf8');
+    const [compact, wide] = css.slice(css.indexOf('tandem-call-stage.cs-host {')).split('@container call (min-width: 800px)');
+    expect(compact).toMatch(/\.cs-topbar-left \{[^}]*grid-template-columns: auto minmax\(0, 1fr\) auto/);
+    expect(compact).not.toMatch(/\.cs-topbar[\w-]* \{[^}]*(flex-wrap: wrap|overflow: hidden)/);
+    expect(compact).toMatch(/\.cs-stage \{[^}]*grid-template: minmax\(0, 1fr\) auto/);
+    expect(compact).toMatch(/\.cs-stage-overlays \{[^}]*overflow-y: auto/);
+    expect(compact).toMatch(/\.cs-cam-tools \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto/);
+    expect(compact).toMatch(/\.cs-cam-flip \{[^}]*height: 40px/);
+    expect(compact).toMatch(/\.cs-video\.is-camera \{[^}]*object-fit: cover/);
+    expect(compact).toMatch(/\.cs-video\.is-camera\.is-fit,[^{]*\.cs-video\.is-screen \{\s*object-fit: contain/);
+    expect(compact).toMatch(/\.cs-dock \{\s*display: grid;\s*grid-template-columns:(?: minmax\([^)]+\)){5};/);
+    expect(compact).toMatch(/\.cs-dock \.cs-ctl \{[^}]*height: 48px/);
+    expect(compact).toMatch(/\.cs-wide,\s*\.cs-overlay-stack \{\s*display: none/);
+    expect(wide).toMatch(/\.cs-wide,\s*\.cs-overlay-stack \{\s*display: flex/);
+    expect(css).toMatch(/\.has-expanded-call tandem-call-stage\.cs-host\.is-open \{\s*position: fixed/);
+    for (const edge of ['top', 'right', 'bottom', 'left']) expect(css).toContain('env(safe-area-inset-' + edge + ')');
+    expect(shell).toMatch(/:has\(\.has-expanded-call\)[^{]*\.topbar[^{]*\.bottombar[^{]*\{\s*display: none/);
+  });
+
+  it('reserves one action between Camera and More, keeping End last across turn transitions', async () => {
+    const { stage, snap, render } = await stageRig();
+    const docks = ['listening', 'thinking', 'speaking'].map(phase => {
+      Object.assign(stage, { snap: { ...snap, phase, turnBusy: phase === 'thinking', assistantAudioActive: phase === 'speaking' } });
+      const dock = markup(render()).split('<footer class="cs-dock"')[1].split('</footer>')[0];
+      expect(dock).toMatch(/>Mic<.*>Camera<.*cs-primary.*cs-more.*cs-btn-end.*End call<\/span>\s*<\/button>\s*$/s);
+      const [before, action] = dock.split('<div class="cs-primary">');
+      const [slot, after] = action.split('</div>');
+      expect(slot.match(/<button/g)).toHaveLength(1);
+      expect(slot).toContain(phase === 'listening' ? '>Talk<' : '>Interrupt<');
+      return before + after;
+    });
+    expect(new Set(docks).size).toBe(1);
+  });
+
+  it('commits a manual Talk hold once and preserves hands-free mode on release', async () => {
+    vi.stubGlobal('navigator', { mediaDevices: {} });
+    const { ctrl, socket } = makeSessionRig();
+    await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
+    socket.onopen?.();
+    ctrl.beginPtt();
+    expect(ctrl.snapshot).toMatchObject({ pttActive: true, inputMode: 'vad' });
+    ctrl.handleMicChunk(sineInt16(1600, 0.1));
+    ctrl.endPtt();
+    ctrl.endPtt();
+    expect(ctrl.snapshot).toMatchObject({ pttActive: false, inputMode: 'vad' });
+    expect(socket.sentBinary).toHaveLength(1);
+    expect(socket.sentText.filter(m => (m as { type: string }).type === 'input.commit')).toHaveLength(1);
+    await ctrl.end();
+  });
+
+  it('orders urgent overlays first and makes the full live reasoning available in the drawer', async () => {
+    const { stage, render, snap } = await stageRig();
+    const liveThinking = 'A long line of live reasoning. '.repeat(20);
+    Object.assign(stage, { snap: {
+      ...snap, turnBusy: true, liveThinking, pendingPermission: { id: 'tool', name: 'tool', risk: 'low', summary: 'Permission needed' },
+      audioState: 'blocked', error: 'Action required', mediaNotice: 'Camera status',
+    } });
+    const overlay = markup(render()).split('cs-stage-overlays')[1].split('cs-captions-bar')[0];
+    expect(overlay).toMatch(/Permission needed.*Action required.*Tap to enable audio.*Camera status.*cs-cam-tools.*cs-overlay-stack/s);
+    expect(overlay).not.toContain(liveThinking);
+    Object.assign(stage, { drawerOpen: true });
+    expect(markup(render()).split('cs-drawer-body')[1]).toContain(liveThinking);
+  });
+
+  it('restores chat chrome on minimize and expands the same mounted session', async () => {
+    const { backend, stage, render } = await stageRig();
+    const { view, conv } = callView(backend);
+    Object.assign(conv, { ui: {} });
+    Object.assign(view, { callOpen: true, callStageReady: true, callConvId: conv.id, renderChat: () => view.renderCallStage() });
+    const chat = () => markup((view as unknown as QseChat).render());
+    expect(chat()).toContain('has-expanded-call');
+    Object.assign(stage, { dispatchEvent: (e: CustomEvent) => {
+      (binding(view.renderCallStage(), '@call-minimize') as (e: CustomEvent) => void)(e);
+      stage.minimized = binding(view.renderCallStage(), '.minimized') as boolean;
+    } });
+    const clickAfter = (label: string) => {
+      const t = render();
+      const i = t.strings.findIndex(part => part.includes(label) && part.endsWith('@click='));
+      expect(i).toBeGreaterThanOrEqual(0);
+      (t.values[i] as () => void)();
+    };
+    clickAfter('Minimize call');
+    expect(chat()).not.toContain('has-expanded-call');
+    expect(chat()).toContain('cs-host is-minimized');
+    expect(markup(render())).toContain('cs-mini');
+    clickAfter('Expand live call');
+    expect(chat()).toContain('has-expanded-call');
+    expect(chat()).toContain('cs-host is-open');
+    expect(view.callOpen).toBe(true);
   });
 });

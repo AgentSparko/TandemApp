@@ -24,7 +24,7 @@ export interface CallCaptureController {
   readonly screenStream: MediaStream | null;
   readonly activeStream: MediaStream | null;
   readonly pipStream: MediaStream | null;
-  readonly facingMode: 'user' | 'environment';
+  readonly facingMode: 'user' | 'environment' | null;
   readonly cameraDeviceId: string | null;
   listDevices(): Promise<{ cameras: MediaDeviceOption[]; mics: MediaDeviceOption[] }>;
   startCamera(opts?: { deviceId?: string; facingMode?: 'user' | 'environment' }): Promise<MediaStream>;
@@ -95,9 +95,10 @@ export function diagnoseMediaError(err: unknown, what: 'camera' | 'microphone' |
 }
 
 /** Fit source dimensions inside a max bounding box while keeping aspect ratio and even pixels. */
-export function fitDimensions(srcW: number, srcH: number, maxW: number, maxH: number): { width: number; height: number } {
+export function fitDimensions(srcW: number, srcH: number, maxW = 640, maxH = 360): { width: number; height: number } {
   const w = Math.max(1, srcW);
   const h = Math.max(1, srcH);
+  if (h > w && maxW > maxH) [maxW, maxH] = [maxH, maxW];
   const scale = Math.min(1, maxW / w, maxH / h);
   const outW = Math.max(2, Math.round(w * scale) & ~1);
   const outH = Math.max(2, Math.round(h * scale) & ~1);
@@ -113,7 +114,8 @@ export class CallMediaCapture implements CallCaptureController {
   private disposed = false;
   private _cameraStream: MediaStream | null = null;
   private _screenStream: MediaStream | null = null;
-  private _facingMode: 'user' | 'environment' = 'user';
+  private _facingMode: CallCaptureController['facingMode'] = null;
+  private preferredFacing: 'user' | 'environment' = 'user';
   private _cameraDeviceId: string | null = null;
 
   private samplerVideo: HTMLVideoElement | null = null;
@@ -144,7 +146,7 @@ export class CallMediaCapture implements CallCaptureController {
     return this._screenStream && this._cameraStream ? this._cameraStream : null;
   }
 
-  get facingMode(): 'user' | 'environment' {
+  get facingMode(): CallCaptureController['facingMode'] {
     return this._facingMode;
   }
 
@@ -196,7 +198,7 @@ export class CallMediaCapture implements CallCaptureController {
     this.disposed = false;
     const gen = ++this.cameraGen;
     const dispGen = this.acquisitionGen;
-    const facing = opts?.facingMode ?? this._facingMode;
+    const facing = opts?.facingMode ?? this.preferredFacing;
     const videoConstraint: MediaTrackConstraints = {
       width: { ideal: 1280 },
       height: { ideal: 720 },
@@ -209,9 +211,13 @@ export class CallMediaCapture implements CallCaptureController {
     }
     this.captureGen += 1;
     this._cameraStream = stream;
-    this._facingMode = facing;
     const track = stream.getVideoTracks()[0];
-    this._cameraDeviceId = track?.getSettings?.().deviceId ?? opts?.deviceId ?? null;
+    const settings = track?.getSettings?.();
+    const actual = settings?.facingMode;
+    // Browsers can ignore a facing preference. Mirror only a confirmed front camera.
+    this._facingMode = actual === 'user' || actual === 'environment' ? actual : null;
+    this.preferredFacing = this._facingMode ?? facing;
+    this._cameraDeviceId = settings?.deviceId || opts?.deviceId || null;
     if (track) {
       track.onended = () => {
         if (this._cameraStream === stream) {
@@ -243,19 +249,9 @@ export class CallMediaCapture implements CallCaptureController {
   }
 
   async flipCamera(): Promise<MediaStream | null> {
-    this.captureGen += 1;
-    const gen = this.cameraGen;
-    const dispGen = this.acquisitionGen;
-    const { cameras } = await this.listDevices();
-    if (gen !== this.cameraGen || dispGen !== this.acquisitionGen || this.disposed) {
-      return null;
-    }
-    if (cameras.length > 1 && this._cameraDeviceId) {
-      const idx = cameras.findIndex((c) => c.deviceId === this._cameraDeviceId);
-      const next = cameras[(idx + 1) % cameras.length];
-      return this.startCamera({ deviceId: next.deviceId });
-    }
-    const nextFacing = this._facingMode === 'user' ? 'environment' : 'user';
+    if (this.disposed) return null;
+    // Leave selection among multiple lenses on the same side to the device picker.
+    const nextFacing = this.preferredFacing === 'user' ? 'environment' : 'user';
     return this.startCamera({ facingMode: nextFacing });
   }
 
@@ -370,7 +366,9 @@ export class CallMediaCapture implements CallCaptureController {
     const gen = this.captureGen;
     try {
       const isScreen = stream === this._screenStream;
-      const { width, height } = fitDimensions(v.videoWidth, v.videoHeight, isScreen ? 768 : 640, isScreen ? 432 : 360);
+      const { width, height } = isScreen
+        ? fitDimensions(v.videoWidth, v.videoHeight, 768, 432)
+        : fitDimensions(v.videoWidth, v.videoHeight);
       if (!this.samplerCanvas) this.samplerCanvas = document.createElement('canvas');
       const canvas = this.samplerCanvas;
       if (canvas.width !== width) canvas.width = width;

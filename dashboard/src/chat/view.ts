@@ -1013,7 +1013,8 @@ export class QseChat extends LightElement {
     const panes = this.openPanes;
     const panesOpen = !!c && panes.length > 0 && !!c.ui.active && !section;
     void this.sidesTick;
-    return html`<div class="view ch ${panesOpen ? 'is-panes' : ''}" data-backend=${this.backend?.kind ?? ''} @dragover=${(e: DragEvent) => e.preventDefault()} @drop=${(e: DragEvent) => {
+    const expandedCall = this.callOpen && !this.callMinimized && !section;
+    return html`<div class="view ch ${panesOpen ? 'is-panes' : ''} ${expandedCall ? 'has-expanded-call' : ''}" data-backend=${this.backend?.kind ?? ''} @dragover=${(e: DragEvent) => e.preventDefault()} @drop=${(e: DragEvent) => {
       e.preventDefault();
       if (e.dataTransfer?.files.length) this.composer?.acceptFiles(e.dataTransfer.files);
     }}>

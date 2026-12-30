@@ -1124,7 +1124,7 @@ export class CallSessionController {
   handleMicChunk(pcm16: Int16Array): void {
     if (!this.micAvailable) return;
     if (this.snap.outputBusy && !this.snap.assistantAudioActive && !this.echoTailActive) this.patch({});
-    if (this.snap.inputMode === 'ptt') {
+    if (this.snap.inputMode === 'ptt' || this.snap.pttActive) {
       // In PTT mode, compute live meter levels without auto-committing
       this.vad.process(pcm16, MIC_SAMPLE_RATE, { enabled: false, assistantSpeaking: false });
       if (this.snap.pttActive && this.snap.canListen) {
@@ -1347,13 +1347,20 @@ export class CallSessionController {
     this.sendJson({ type: 'media.clear', audio: true });
   }
 
+  /** A deliberate Talk hold can take one turn without changing the selected input mode. */
   beginPtt(): void {
-    if (!this.acceptsInput || !this.snap.audioIn || !this.snap.micReady || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
+    if (!this.acceptsInput || !this.snap.audioIn || !this.snap.micReady || this.snap.pttActive) return;
+    if (this.snap.inputMode === 'vad') {
+      this.vad.reset();
+      this.preRoll = [];
+    }
     this.audio.unlockPlayback?.();
     if (this.snap.micMuted) this.setMicMuted(false);
     if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
     this.resetCooldown(); // Holding PTT is an explicit request to speak immediately.
-    this.pttSentChunks = 0;
+    // Keep any speech already uploaded by VAD as part of this same turn.
+    this.pttSentChunks = this.vadSentChunks;
+    this.vadSentChunks = 0;
     this.patch({ pttActive: true, micSpeaking: true });
   }
 

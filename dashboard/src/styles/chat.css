@@ -4056,6 +4056,7 @@ qse-chat-context {
 
 /* ---- Live interactive video + voice call stage (<tandem-call-stage>) -------------------------- */
 tandem-call-stage.cs-host {
+  container: call / inline-size;
   display: block;
   min-width: 0;
   min-height: 0;
@@ -4075,6 +4076,7 @@ tandem-call-stage.cs-host.is-minimized {
 }
 .cs-mini {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
@@ -4111,23 +4113,28 @@ tandem-call-stage.cs-host.is-minimized {
   min-height: 0;
   background: var(--bg);
 }
+/* Allow only the model column to shrink. Keep both action targets in the row. */
+.cs-topbar,
+.cs-topbar-left {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  gap: 6px;
+}
 .cs-topbar {
   flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 44px;
-  padding: 6px 12px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--rule);
   background: var(--bg-2);
 }
-.cs-topbar-left,
+.cs-topbar-left {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
 .cs-topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  gap: 4px;
 }
 .cs-status {
   display: inline-flex;
@@ -4186,7 +4193,9 @@ tandem-call-stage.cs-host.is-minimized {
   max-width: 220px;
 }
 .cs-model-select {
-  height: 26px;
+  min-width: 0;
+  width: 100%;
+  height: 34px;
   max-width: 100%;
   padding: 0 8px;
   border: 1px solid var(--rule-strong);
@@ -4197,7 +4206,10 @@ tandem-call-stage.cs-host.is-minimized {
   font-family: var(--font-ui);
 }
 .cs-badge {
-  display: inline-flex;
+  min-width: 0;
+  max-width: 160px;
+  overflow: clip;
+  text-overflow: ellipsis;
   align-items: center;
   height: 24px;
   padding: 0 7px;
@@ -4229,9 +4241,9 @@ tandem-call-stage.cs-host.is-minimized {
 }
 .cs-top-btn {
   position: relative;
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
+  width: 40px;
+  height: 40px;
+  justify-content: center;
   padding: 0;
 }
 .cs-top-btn.is-on {
@@ -4262,42 +4274,51 @@ tandem-call-stage.cs-host.is-minimized {
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-}
-.cs-body.has-drawer {
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-rows: minmax(0, 1fr) auto auto;
 }
 .cs-stage-col {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
+  display: contents;
+}
+.cs-body.has-drawer .cs-stage {
+  display: none;
+}
+.cs-drawer {
+  grid-row: 1;
 }
 .cs-stage {
   position: relative;
-  flex: 1;
   min-width: 0;
-  min-height: 220px;
-  overflow: hidden;
+  min-height: 0;
   background: var(--bg-inset);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  padding: 8px;
+  gap: 8px;
 }
 .cs-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
   background: #04070c;
+}
+.cs-video.is-camera {
+  object-fit: cover;
+  object-position: center;
+}
+.cs-video.is-camera.is-fit,
+.cs-pip.is-fit,
+.cs-video.is-screen {
+  object-fit: contain;
 }
 .cs-video.is-mirror,
 .cs-pip.is-mirror {
   transform: scaleX(-1);
 }
 .cs-pip {
-  position: absolute;
-  left: 14px;
-  bottom: 72px;
-  width: 172px;
+  width: min(32%, 172px);
+  margin-top: auto;
+  align-self: start;
   aspect-ratio: 16 / 9;
   object-fit: cover;
   border-radius: var(--ch-r);
@@ -4306,69 +4327,74 @@ tandem-call-stage.cs-host.is-minimized {
   box-shadow: var(--shadow-pop);
   z-index: 4;
 }
-.cs-preparing {
-  text-align: center;
-  padding: 18px;
-  gap: 10px;
-}
+/* One scrollable flow above a separate caption row, even with a long prompt. */
 .cs-stage-overlays {
-  position: absolute;
-  inset: 12px 12px auto;
-  z-index: 8;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  position: relative;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  max-height: calc(100% - 88px);
+  min-height: 0;
   overflow-y: auto;
-  pointer-events: none;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
 }
 .cs-stage-overlays > * {
+  flex: none;
   min-width: 0;
   max-width: 100%;
-  pointer-events: auto;
-  box-sizing: border-box;
 }
 .cs-cam-tools {
-  justify-self: start;
-  display: flex;
+  align-self: start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
+  gap: 4px;
+  padding: 3px 5px;
   border-radius: var(--radius);
   border: 1px solid var(--rule-strong);
   background: var(--bg-glass);
   backdrop-filter: blur(8px);
+  font-size: var(--fs-sm);
 }
-.cs-source-tag {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-2);
-  padding: 0 4px;
+.cs-cam-picker {
+  position: relative;
+  min-width: 0;
+  padding: 0 8px;
+  line-height: 40px;
+  white-space: nowrap;
+}
+.cs-cam-picker:focus-within {
+  outline: 2px solid var(--cobalt);
 }
 .cs-cam-select {
+  width: 100%;
   min-width: 0;
-  height: 24px;
-  max-width: 150px;
-  padding: 0 6px;
+  height: 40px;
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   background: var(--bg-2);
   color: var(--ink);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
+}
+.cs-cam-picker .cs-cam-select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
 }
 .cs-cam-flip {
-  width: 24px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0;
+  height: 40px;
+  padding: 0 9px;
+  border-left-color: var(--rule-strong);
 }
 .cs-acoustic {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 18px;
-  padding: 24px;
+  margin: auto;
+  gap: 12px;
+  padding: 10px;
   text-align: center;
 }
 .cs-eq {
@@ -4409,7 +4435,7 @@ tandem-call-stage.cs-host.is-minimized {
   font-size: var(--fs-xs);
 }
 .cs-notice {
-  justify-self: center;
+  align-self: center;
   overflow-wrap: anywhere;
   display: flex;
   align-items: center;
@@ -4431,13 +4457,15 @@ tandem-call-stage.cs-host.is-minimized {
   color: var(--err);
 }
 .cs-overlay-stack {
-  justify-self: end;
+  align-self: end;
   width: min(340px, 100%);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .cs-perm-card {
+  align-self: center;
+  width: min(440px, 100%);
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--warn) 65%, transparent);
   border-left: 3px solid var(--warn-ink);
@@ -4630,11 +4658,7 @@ tandem-call-stage.cs-host.is-minimized {
   -webkit-line-clamp: 2;
 }
 .cs-captions-bar {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 12px;
-  z-index: 5;
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -4711,28 +4735,31 @@ tandem-call-stage.cs-host.is-minimized {
   padding: 0 10px;
 }
 .cs-dock {
-  flex: none;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(40px, 1fr) minmax(48px, 1.15fr) minmax(72px, 1.45fr) minmax(40px, 1fr) minmax(48px, 1.1fr);
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 5px;
+  padding: 6px 8px;
   border-top: 1px solid var(--rule);
   background: var(--bg-2);
 }
 .cs-dock-group {
-  display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
-.cs-dock-end {
-  margin-left: auto;
+.cs-primary > button {
+  width: 100%;
+}
+.cs-ptt-btn {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .cs-ctl,
 .cs-pill-ctl {
   display: inline-flex;
+  justify-content: center;
   align-items: center;
   gap: 6px;
   height: 34px;
@@ -4916,43 +4943,202 @@ tandem-call-stage.cs-host.is-minimized {
   color: var(--ink-2);
 }
 
-@media (max-width: 768px) {
-  .cs-topbar {
-    flex-wrap: wrap;
-    padding: 6px 8px;
+.cs-sheet {
+  width: min(380px, 96vw);
+  overflow-y: auto;
+  max-height: 90vh;
+  max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);
+  margin: auto auto max(8px, env(safe-area-inset-bottom));
+  border: 1px solid var(--rule-strong);
+  border-radius: 16px;
+  padding: 0;
+  background: var(--bg-2);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  box-shadow: var(--shadow-pop);
+  overscroll-behavior: contain;
+}
+.cs-sheet::backdrop {
+  background: rgb(0 0 0 / 48%);
+}
+.cs-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.cs-sheet button,
+.cs-sheet summary,
+.cs-perm-actions button {
+  min-height: 40px;
+}
+.cs-sheet .cs-seg-btn {
+  flex: 1;
+}
+.cs-sheet .cs-transcript,
+.cs-sheet label,
+.cs-sheet details {
+  grid-column: 1 / -1;
+}
+.cs-sheet summary {
+  line-height: 40px;
+  cursor: pointer;
+}
+.cs-sheet .cs-telemetry {
+  flex-wrap: wrap;
+}
+.cs-topbar .cs-telemetry,
+.cs-node-badge,
+.cs-wide,
+.cs-overlay-stack {
+  display: none;
+}
+.cs-more span:first-child {
+  font-size: 20px;
+  line-height: 18px;
+}
+.cs-topbar .cs-more span:last-child {
+  display: none;
+}
+.cs-more {
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+}
+.cs-dock .cs-ctl {
+  flex-direction: column;
+  height: 48px;
+  padding: 0;
+  gap: 2px;
+  font-size: 11px;
+}
+.cs-nudge input {
+  font-size: 16px;
+}
+
+/* Compact by default, including browsers without size queries. */
+@media (min-height: 501px), (min-width: 961px) {
+  @container call (min-width: 1000px) {
+    .cs-node-badge {
+      display: block;
+    }
   }
-  .cs-node-badge,
-  .cs-telemetry {
+  @container call (min-width: 800px) {
+    .cs-topbar .cs-telemetry,
+    .cs-wide,
+    .cs-overlay-stack {
+      display: flex;
+    }
+    .cs-more,
+    .cs-dock .cs-quick-talk {
+      display: none;
+    }
+    .cs-body {
+      grid-template-rows: minmax(0, 1fr);
+    }
+    .cs-body.has-drawer {
+      grid-template-columns: minmax(0, 1fr) 320px;
+    }
+    .cs-drawer {
+      grid-column: 2;
+    }
+    .cs-stage-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .cs-body.has-drawer .cs-stage {
+      display: grid;
+    }
+    .cs-stage {
+      flex: 1;
+      padding: 12px;
+    }
+    .cs-cam-tools {
+      grid-template-columns: minmax(0, 1fr) auto auto;
+    }
+    .cs-dock {
+      grid-template-columns: auto auto minmax(0, 1fr) 108px auto;
+      padding: 8px 12px;
+      gap: 8px;
+    }
+    .cs-dock .cs-ctl {
+      flex-direction: row;
+      height: 34px;
+      padding: 0 10px;
+      gap: 6px;
+      font-size: var(--fs-xs);
+    }
+    .cs-dock-group {
+      justify-content: center;
+    }
+    .cs-nudge input {
+      font-size: var(--fs-sm);
+    }
+    .has-drawer .cs-dock {
+      display: flex;
+      flex-wrap: wrap;
+    }
+    .has-drawer .cs-primary {
+      width: 108px;
+      margin-left: auto;
+    }
+  }
+  @supports not (container-type: inline-size) {
+    @media (min-width: 1000px) {
+      .cs-wide,
+      .cs-overlay-stack {
+        display: flex;
+      }
+      .cs-more,
+      .cs-dock .cs-quick-talk {
+        display: none;
+      }
+      .cs-dock {
+        display: flex;
+        flex-wrap: wrap;
+      }
+      .cs-cam-tools {
+        grid-template-columns: minmax(0, 1fr) auto auto;
+      }
+    }
+  }
+}
+
+@media (max-width: 640px), (max-height: 500px) and (max-width: 960px) {
+  .ch.has-expanded-call {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+  }
+  .has-expanded-call .ch-head,
+  .has-expanded-call .ch-threadwrap > :not(.cs-host) {
     display: none;
   }
-  .cs-body.has-drawer {
-    grid-template-columns: minmax(0, 1fr);
-    position: relative;
+  .has-expanded-call tandem-call-stage.cs-host.is-open {
+    position: fixed;
+    z-index: 80;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
-  .cs-body.has-drawer .cs-drawer {
-    position: absolute;
-    inset: 0;
-    z-index: 12;
-    border-left: 0;
+}
+@media (max-height: 500px) {
+  .cs-topbar,
+  .cs-dock,
+  .cs-nudge,
+  .cs-captions-bar {
+    padding-block: 3px;
   }
-  .cs-pip {
-    width: 112px;
-    bottom: 66px;
+  .cs-stage {
+    padding-block: 4px;
+    gap: 4px;
   }
-  .cs-overlay-stack {
-    width: 100%;
+  .cs-captions-text {
+    max-height: 36px;
   }
-  .cs-dock {
-    padding: 6px 8px;
-    gap: 6px;
-  }
-  .cs-ctl,
-  .cs-pill-ctl {
-    height: 36px;
-    padding: 0 8px;
-  }
-  .cs-nudge input {
-    font-size: 16px;
+  .cs-eq {
+    height: 38px;
   }
 }
 
