@@ -579,6 +579,8 @@ class Service:
             else:
                 # The public model may be an alias or move between fleet members.
                 chat["speech_backend"] = route.backend
+                if isinstance(features.get("realtime_duplex"), bool):
+                    chat["realtime_duplex"] = features["realtime_duplex"]
                 if isinstance(features.get("speech_streaming"), bool):
                     chat["speech_streaming"] = features["speech_streaming"]
         return chat

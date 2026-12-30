@@ -62,6 +62,7 @@ from chatd.runs import FLUSH_S, Run
 from chatd.store import Store, dumps
 
 OMNI_DEFAULTS = {
+    "call_mode": "turn_based", "aec_mode": "auto",
     "default_model": "", "default_voice": "default", "input_mode": "vad",
     "interruption_mode": "speaker_safe", "thinking_default": True, "tools_default": True,
     "camera_default": True, "location_mode": "off", "preferred_mic_id": None,
@@ -70,6 +71,7 @@ OMNI_DEFAULTS = {
 }
 OMNI_MODES = {"input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),
               "location_mode": ("off", "ask", "call")}
+OMNI_MODES.update(call_mode=("turn_based", "full_duplex"), aec_mode=("auto", "on", "off"))
 
 DEFAULT_SETTINGS = {
     "model": "", "profile": None, "effort": "auto", "thinking": True,
@@ -1831,6 +1833,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
                 if doc["state"] != "ready" or doc.get("ready") is True:
                     if doc.get("speech_backend"):
                         model["speech_backend"] = (doc["speech_backend"], speech)
+                    if isinstance(doc.get("realtime_duplex"), bool):
+                        model["realtime_duplex"] = doc["realtime_duplex"]
                     if isinstance(doc.get("speech_streaming"), bool):
                         model["speech_streaming"] = doc["speech_streaming"]
                     return dict(doc, ready=doc["state"] == "ready")
@@ -1846,6 +1850,8 @@ class Service(AgentMixin, PanesMixin, PreviewMixin, TerminalsMixin, SkillsMixin,
             features = doc.get("features") if isinstance(doc.get("features"), dict) else {}
             if features.get("audio_in") is not True or features.get("tts", features.get("audio_out")) is not True:
                 return availability("unavailable", "unsupported_modalities")
+            if isinstance(features.get("realtime_duplex"), bool):
+                model["realtime_duplex"] = features["realtime_duplex"]
             result["vision"] = features.get("vision") is True
         else:
             status, health = self.engine.get_json("/health", timeout=2)

@@ -1,4 +1,5 @@
 import { html, nothing } from 'lit';
+import { callModes, aecModes } from '../chat/call-duplex';
 import { customElement, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import { call } from '../chat/remote';
@@ -6,6 +7,8 @@ import { locate, type LocationMode } from '../chat/call-location';
 import type { CallAvailability, Voice } from '../chat/call-wire';
 
 interface Settings {
+  call_mode: string;
+  aec_mode: string;
   default_model: string;
   default_voice: string;
   background_model: string | null;
@@ -256,6 +259,8 @@ export class Omni extends LightElement {
         <section class="panel">
           <h3 class="panel-title">Call defaults</h3>
           <div class="toolbar">
+            ${select('call_mode', 'Conversation Mode', callModes)}
+            ${select('aec_mode', 'Software Echo Cancellation', aecModes)}
             ${select('input_mode', 'Input', [['vad', 'VAD · Hands-free'], ['ptt', 'PTT · Hold to talk']])}
             ${select('interruption_mode', 'Interruptions', [['speaker_safe', 'Speaker-safe'], ['headphones', 'Headphones — Auto barge-in']])}
           </div>

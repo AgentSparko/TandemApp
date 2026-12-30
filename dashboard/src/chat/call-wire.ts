@@ -6,6 +6,8 @@
 //   Server -> Client:
 //     0x03 + uint32 epoch (BE) + uint32 sample_rate (BE) + pcm16_mono_bytes (LE signed 16-bit)
 
+import type { AecMode } from './call-aec';
+import type { CallMode, DuplexEvent } from './call-duplex';
 import type { LocationMode, LocationResult } from './call-location';
 
 export const CALL_PROTOCOL_VERSION = 2;
@@ -62,6 +64,8 @@ export interface CallStartOptions {
   preferred_speaker_id?: string | null;
   approximate?: boolean;
   location_mode?: LocationMode;
+  call_mode?: CallMode;
+  aec_mode?: AecMode;
   input_mode?: 'vad' | 'ptt';
   interruption_mode?: 'headphones' | 'speaker_safe';
   model?: string;
@@ -110,6 +114,8 @@ export interface CallSessionView {
   preferred_speaker_id?: string | null;
   approximate?: boolean;
   location_mode?: LocationMode;
+  call_mode?: CallMode;
+  aec_mode?: AecMode;
   input_mode?: 'vad' | 'ptt';
   interruption_mode?: 'headphones' | 'speaker_safe';
   voices?: (string | Voice)[];
@@ -154,6 +160,8 @@ export type CallClientMsg =
   | { type: 'turn.cancel'; origin?: 'barge_in' | 'new_turn' }
   | {
       type: 'call.settings';
+      call_mode?: CallMode;
+      aec_mode?: AecMode;
       location_mode?: LocationMode;
       thinking?: boolean;
       tools?: boolean;
@@ -163,6 +171,9 @@ export type CallClientMsg =
       clear_video?: boolean;
       speak_tool_cues?: boolean;
     }
+  | { type: 'duplex.interrupt'; reason: 'barge_in' | 'user_interrupt' }
+  | { type: 'duplex.text_inject'; text: string }
+  | { type: 'duplex.reset' }
   | { type: 'media.clear'; audio?: boolean; video?: boolean }
   | { type: 'permission.reply'; id: string; decision: 'allow' | 'deny' }
   | { type: 'ping'; t?: number };
@@ -206,6 +217,11 @@ export type CallServerMsg =
   | { type: 'location.request'; id: string; mode: LocationMode }
   | {
       type: 'session.ready';
+      call_mode?: CallMode;
+      aec_mode?: AecMode;
+      restart_duplex?: boolean;
+      epoch?: number;
+      mode_notice?: string;
       voice?: string | null;
       voices?: (string | Voice)[];
       speech_streaming?: boolean | null;
@@ -223,6 +239,7 @@ export type CallServerMsg =
       available_tools?: CallAvailableTool[];
       protocol_version: number;
     }
+  | DuplexEvent
   | { type: 'state'; state: CallLiveState; epoch: number; detail?: string }
   | { type: 'turn.start'; commit_id?: string; turn_id: string; epoch: number; user_message_id: string; has_audio: boolean; frames_attached: number }
   | { type: 'thinking.delta'; epoch: number; text: string }
@@ -327,8 +344,10 @@ export function decodeServerBinary(data: ArrayBuffer | Uint8Array): ServerBinary
   }
   if (bytes.byteLength < TTS_HDR_BYTES) throw new RangeError('truncated tts audio header');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const epoch = view.getUint32(1, false);
-  const sampleRate = view.getUint32(5, false);
+  // Native realtime sends the same payload with a little-endian 24 kHz header.
+  const native = view.getUint32(5, true) === TTS_SAMPLE_RATE;
+  const epoch = view.getUint32(1, native);
+  const sampleRate = view.getUint32(5, native);
   const usable = (bytes.byteLength - TTS_HDR_BYTES) & ~1;
   return {
     type: BIN_TTS_AUDIO,

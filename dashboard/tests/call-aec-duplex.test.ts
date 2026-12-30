@@ -1,0 +1,139 @@
+import { describe, expect, it, vi } from 'vitest';
+import { CallEchoCanceller } from '../src/chat/call-aec';
+import { DuplexUnitFramer } from '../src/chat/call-duplex';
+import { decodeServerBinary, encodeTtsAudio } from '../src/chat/call-wire';
+import { CallSessionController, type CallSocket } from '../src/chat/call-session';
+import type { ChatBackend } from '../src/chat/backend';
+
+describe('playback-reference AEC', () => {
+  it('cancels delayed 24 kHz playback and freezes through double-talk', () => {
+    const aec = new CallEchoCanceller('on');
+    let seed = 12, lp = 0;
+    const noise = () => ((seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 2 ** 32 - 0.5);
+    const playback = Float32Array.from({ length: 24000 * 5 }, () => lp = lp * 0.68 + noise() * 0.52);
+    const source = (i: number) => i < 0 ? 0 : playback[Math.floor(i * 1.5)];
+    const bleed = (i: number) => (source(i) + source(i - 1) + source(i + 1)) / 3;
+    let input = 0, output = 0, voice = 0, distortion = 0;
+    const delay = 1373;
+    for (let frame = 0; frame < 50; frame++) {
+      // Schedule one second at a time, ahead of capture, with a second reflection 4 ms later.
+      if (!(frame % 10)) aec.feedPlayback(playback.subarray(frame * 2400, frame * 2400 + 24000), 24000, 2 + frame / 10);
+      const talking = frame >= 30 && frame < 40;
+      const near = Int16Array.from({ length: 1600 }, (_, i) => talking ? 10500 * Math.sin(i * 0.109) : 0);
+      const mic = Int16Array.from(near, (v, i) => {
+        const t = frame * 1600 + i - delay;
+        return v + 32768 * (0.36 * bleed(t) + 0.082 * bleed(t - 64)) + noise() * 12;
+      });
+      const clean = aec.processMic(mic, 2 + (frame + 1) / 10);
+      if (frame < 10) continue;
+      expect(aec.metrics.doubleTalk).toBe(talking);
+      for (let i = 0; i < clean.length; i++) {
+        if (talking) {
+          voice += near[i] ** 2;
+          distortion += (near[i] - clean[i]) ** 2;
+        } else {
+          input += mic[i] ** 2;
+          output += clean[i] ** 2;
+        }
+      }
+    }
+    const erle = 10 * Math.log10(input / output);
+    console.log(`Synthetic ERLE ${erle.toFixed(2)} dB, near-end SNR ${(10 * Math.log10(voice / distortion)).toFixed(2)} dB`);
+    expect(erle).toBeGreaterThanOrEqual(12);
+    expect(voice / distortion).toBeGreaterThan(100);
+    expect(Math.abs(aec.metrics.delayMs - delay / 16)).toBeLessThan(0.2);
+  });
+
+  it('bypasses disabled, inactive and headphone paths without copying', () => {
+    const mic = new Int16Array([21, -32]);
+    const aec = new CallEchoCanceller('off');
+    for (const mode of ['off', 'auto'] as const) {
+      aec.configure(mode, false);
+      aec.feedPlayback(mic, 16000);
+      expect(aec.processMic(mic)).toBe(mic);
+      expect(aec.metrics.active).toBe(false);
+    }
+    aec.configure('auto', true);
+    expect(aec.processMic(mic)).toBe(mic);
+  });
+});
+
+describe('native realtime wire', () => {
+  it('frames continuous arbitrary chunks with exact PCM boundaries, latest JPEG and one-shot flags', () => {
+    const units: Uint8Array[] = [];
+    const f = new DuplexUnitFramer(u => units.push(u));
+    const pcm = Int16Array.from({ length: 48000 }, (_, i) => i - 25000);
+    f.push(pcm.subarray(0, 15999));
+    expect(units).toHaveLength(0);
+    f.setVideo(new Uint8Array([0]));
+    f.setVideo(new Uint8Array([255, 216, 255, 217]));
+    f.interrupt();
+    f.push(pcm.subarray(15999, 17411));
+    f.setVideo();
+    f.endUtterance();
+    f.push(pcm.subarray(17411));
+    expect(units).toHaveLength(3);
+    for (const [i, unit] of units.entries()) {
+      const header = new DataView(unit.buffer);
+      expect(unit[0]).toBe(17);
+      expect([1, 5, 9, 13].map(p => header.getUint32(p, true))).toEqual([i + 1, [3, 4, 0][i], 32000, i ? 0 : 4]);
+      expect(unit.length).toBe(i ? 32017 : 32021);
+      const expected = new Uint8Array(pcm.buffer, i * 32000, 32000);
+      expect(unit.subarray(17, 32017).every((v, j) => v === expected[j])).toBe(true);
+    }
+    expect([...units[0].slice(-4)]).toEqual([255, 216, 255, 217]);
+  });
+
+  it('reads native little-endian PCM and legacy network-order PCM', () => {
+    const native = new Uint8Array([3, 7, 0, 0, 0, 192, 93, 0, 0, 42, 0]);
+    expect(decodeServerBinary(native)).toEqual(decodeServerBinary(encodeTtsAudio(7, 24000, new Int16Array([42]))));
+  });
+
+  it('keeps sending while speaking, interrupts locally, drops stale audio and returns to turns', async () => {
+    vi.stubGlobal('navigator', { mediaDevices: {} });
+    const send = vi.fn(), flush = vi.fn(), enqueuePcm = vi.fn();
+    const socket = { readyState: 1, send, close: vi.fn() } as unknown as CallSocket;
+    const view = { call_id: 'c', conversation_id: 'v', ws_path: '/', model: 'voice', audio_in: true,
+      call_mode: 'full_duplex', video_enabled: false, state: 'listening', epoch: 0 };
+    const backend = { startCall: async () => view, openCallSocket: () => socket, endCall: async () => view } as unknown as ChatBackend;
+    const ctrl = new CallSessionController({ backend, pingIntervalMs: 0, createAudio: () => ({
+      startMic: async () => {}, stopMic() {}, flush, enqueuePcm, setMicMuted() {}, setSpeakerMuted() {},
+      setVolume() {}, isPlaying: () => false, dispose() {},
+    }) });
+    const event = (obj: object) => socket.onmessage?.({ data: JSON.stringify(obj) });
+    try {
+      await ctrl.start('v');
+      socket.onopen?.();
+      event({ type: 'session.ready', ...view });
+      event({ type: 'duplex.state', state: 'speaking', gen_epoch: 7, p_speak: 0.81 });
+      expect(ctrl.snapshot).toMatchObject({ phase: 'speaking', pSpeak: 0.81, canListen: true });
+      const audio = new Uint8Array([3, 7, 0, 0, 0, 192, 93, 0, 0, 42, 0]);
+      socket.onmessage?.({ data: audio.buffer });
+      ctrl.handleMicChunk(new Int16Array(16000));
+      expect(send.mock.calls[0][0].length).toBe(32017);
+      flush.mockClear();
+      ctrl.interrupt();
+      expect(flush).toHaveBeenCalledOnce();
+      expect(JSON.parse(send.mock.calls[1][0])).toEqual({ type: 'duplex.interrupt', reason: 'user_interrupt' });
+      socket.onmessage?.({ data: audio.buffer });
+      expect(enqueuePcm).toHaveBeenCalledOnce();
+      ctrl.handleMicChunk(new Int16Array(16000));
+      expect(send.mock.calls[2][0][5]).toBe(1);
+      await ctrl.commitInput('hello');
+      expect(JSON.parse(send.mock.calls[3][0]).type).toBe('duplex.text_inject');
+      event({ type: 'duplex.state', state: 'speaking', gen_epoch: 8 });
+      event({ type: 'duplex.text.delta', delta: 'live caption', gen_epoch: 8 });
+      expect(ctrl.snapshot.liveCaptions).toBe('live caption');
+      for (let i = 0; i < 10; i++) ctrl.handleMicChunk(new Int16Array(1600).fill(5000));
+      expect(JSON.parse(send.mock.calls[4][0])).toEqual({ type: 'duplex.interrupt', reason: 'barge_in' });
+      expect(send.mock.calls[5][0][5] & 1).toBe(1);
+      event({ type: 'duplex.context_limit' });
+      expect(JSON.parse(send.mock.calls[6][0]).type).toBe('duplex.reset');
+      event({ type: 'session.ready', ...view, call_mode: 'turn_based', mode_notice: 'Using turns' });
+      expect(ctrl.snapshot).toMatchObject({ callMode: 'turn_based', mediaNotice: 'Using turns' });
+    } finally {
+      await ctrl.end();
+      vi.unstubAllGlobals();
+    }
+  });
+});

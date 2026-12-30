@@ -1,6 +1,7 @@
 // WebAudio microphone capture (16 kHz mono PCM16 via AudioWorklet with ScriptProcessor fallback)
 // and 24 kHz gapless WebAudio TTS playback queue with instant (< 10 ms) barge-in flush.
 
+import { CallEchoCanceller } from './call-aec';
 import { CallAudioRuntime, type CallAudioState } from './call-audio-runtime';
 import { MIC_SAMPLE_RATE, TTS_SAMPLE_RATE } from './call-wire';
 import { computeMeterBars, computeRms } from './call-vad';
@@ -149,6 +150,7 @@ export interface CallAudioCallbacks {
 }
 
 export interface CallAudioController {
+  readonly aec?: CallEchoCanceller;
   readonly audioState?: CallAudioState;
   readonly contextRunning?: boolean;
   unlockPlayback?(): void;
@@ -165,6 +167,7 @@ export interface CallAudioController {
 }
 
 export class CallAudioEngine implements CallAudioController {
+  readonly aec = new CallEchoCanceller();
   // Mic capture resources
   private acquisitionGen = 0;
   private disposed = false;
@@ -352,7 +355,7 @@ export class CallAudioEngine implements CallAudioController {
       if (this.micAccumPos >= MIC_FRAME_SAMPLES) {
         const frame = this.micAccum.slice();
         this.micAccumPos = 0;
-        this.callbacks.onMicChunk?.(frame);
+        this.callbacks.onMicChunk?.(this.aec.processMic(frame, this.runtime.context?.currentTime));
       }
     }
   }
@@ -455,12 +458,13 @@ export class CallAudioEngine implements CallAudioController {
         if (!this.activeNodes.size) {
           this.observeStart();
           this.callbacks.onPlaybackDrain?.(Math.max(0, ctx.currentTime - this.nextStartTime) * 1000);
-          this.flush();
+          this.flush(true);
         }
       };
       const now = ctx.currentTime;
       const startAt = this.nextStartTime > now ? this.nextStartTime : now + 0.045;
       node.start(startAt);
+      if (!this.speakerMuted && this.volume) this.aec.feedPlayback(floats, sr, startAt);
       if (!this.contextRunning || this.audioState !== 'running') {
         this.flush();
         this.runtime.activate();
@@ -508,7 +512,9 @@ export class CallAudioEngine implements CallAudioController {
   }
 
   /** Instant (< 10 ms) barge-in flush: stops all active and queued TTS nodes synchronously. */
-  flush(): void {
+  flush(drained = false): void {
+    // At a natural drain the last samples can still be in the acoustic path.
+    if (!drained) this.aec.reset();
     this.observeStart();
     this.burstStart = 0;
     this.pending = [];
@@ -540,6 +546,7 @@ export class CallAudioEngine implements CallAudioController {
 
   setSpeakerMuted(muted: boolean): void {
     this.speakerMuted = muted;
+    if (muted) this.aec.reset();
     if (this.playGain) {
       this.playGain.gain.value = muted ? 0 : this.volume;
     }

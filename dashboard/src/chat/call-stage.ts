@@ -7,6 +7,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
 import type { CallAudioRuntime } from './call-audio-runtime';
+import { callModes, aecModes } from './call-duplex';
 import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
 
@@ -367,7 +368,7 @@ export class TandemCallStage extends LightElement {
         ${I.tools()}
         <span>Tools</span>
       </button>
-      ${s.inputMode === 'vad'
+      ${s.callMode !== 'full_duplex' && s.inputMode === 'vad'
         ? html`<button
             type="button"
             class="cs-pill-ctl ${s.autoBargeIn ? 'is-on' : ''}"
@@ -389,6 +390,7 @@ export class TandemCallStage extends LightElement {
             <span class="cs-status-dot" aria-hidden="true"></span>
             <span class="cs-status-word">${stateLabel(s)}</span>
           </span>
+          ${s.callMode === 'full_duplex' ? html`<span class="cs-badge">Full-duplex</span>` : nothing}
           ${models.length
             ? html`<label class="cs-model-wrap" title="Call model">
                 <span class="sr-only">Model</span>
@@ -573,6 +575,16 @@ export class TandemCallStage extends LightElement {
             </select>
             <small>Model + rounded area for OpenStreetMap.</small>
           </label>
+          <label class="field field-block">Conversation Mode
+            <select ?disabled=${disabled} @change=${(e: Event) => ctrl.updateSettings({ call_mode: (e.target as HTMLSelectElement).value as CallSnapshot['callMode'] })}>
+              ${callModes.map(([id, title]) => html`<option value=${id} ?selected=${s.callMode === id}>${title}</option>`)}
+            </select>
+          </label>
+          <label class="field field-block">Software Echo Cancellation
+            <select ?disabled=${disabled} @change=${(e: Event) => ctrl.updateSettings({ aec_mode: (e.target as HTMLSelectElement).value as CallSnapshot['aecMode'] })}>
+              ${aecModes.map(([id, title]) => html`<option value=${id} ?selected=${s.aecMode === id}>${title}</option>`)}
+            </select>
+          </label>
           ${secondary}
           ${share}
           ${s.cameraOn ? html`${fit}<label>Camera device ${picker === nothing ? cameraLabel : picker}</label>` : nothing}
@@ -581,6 +593,8 @@ export class TandemCallStage extends LightElement {
             this.drawerOpen = !this.drawerOpen;
           }}>${I.drawer()} ${this.drawerOpen ? 'Close transcript' : 'Transcript'}</button>
           <details><summary>Diagnostics</summary>
+            <div class="num">AEC ${s.aec?.active ? `${s.aec.erleDb.toFixed(1)} dB ERLE · ${s.aec.delayMs.toFixed(1)} ms` : s.aecMode === 'off' ? 'off' : 'idle'}
+              ${s.callMode === 'full_duplex' ? ` · p_speak ${s.pSpeak?.toFixed(2) ?? '—'}` : nothing}</div>
             <div>${waiting ? 'Preparing model' : s.micNotice ? 'Microphone blocked' : audioBlocked(s) ? 'Audio suspended' : !s.ttsAvailable ? 'Speech unavailable' : s.micReady ? 'Ready' : 'Waiting for microphone'}
               · ${s.voice} · ${s.speechStreaming === true ? 'PCM 24 kHz' : s.speechStreaming === false ? 'WAV' : 'Auto'}</div>${telemetry}
             <div>${s.node} · Audio ${s.audioState} · ${s.framesSent} frames</div>
