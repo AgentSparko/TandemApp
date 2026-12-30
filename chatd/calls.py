@@ -30,6 +30,8 @@ from chatd.call_memory import CallMemory
 from chatd.call_tasks import CallTasks, Progress
 from chatd.call_speech import (
     ClauseChunker,
+    _CJK,
+    _CJK_SOFT,
     _spoken_units,
     pcm16_to_wav,
     raw_pcm16_chunks,
@@ -495,6 +497,15 @@ class _CallToolCtx(ToolCtx):
 
     def output(self, text: str) -> None:
         self._out.append(text)
+
+
+def _prepare_tts_clause(text: str) -> str:
+    """Give the speech model a sentence boundary without changing the transcript."""
+    text = text.strip().rstrip(" \t\r\n:,;-—–" + _CJK_SOFT).rstrip()
+    unquoted = text.rstrip("\"'”’“‘»«」』)）")
+    if not text or unquoted.endswith((".", "!", "?", "。", "！", "？", "…")):
+        return text
+    return text + ("。" if re.fullmatch(rf"[{_CJK}]", text[-1]) else ".")
 
 
 # ---------------------------------------------------------------------- TTS content-type check
@@ -2740,9 +2751,12 @@ class CallSession:
             if stale:
                 continue
 
+            speech_text = _prepare_tts_clause(clause)
+            if not speech_text:
+                continue
             body: dict = {
                 "model": turn.tts_model,
-                "input": clause,
+                "input": speech_text,
                 "response_format": "wav",
             }
             if turn.voice:

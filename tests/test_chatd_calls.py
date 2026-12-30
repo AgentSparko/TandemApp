@@ -51,6 +51,7 @@ from chatd.call_wire import (
 )
 from chatd.calls import (
     CallSession,
+    _prepare_tts_clause,
     enforce_multimodal_limits,
     inspect_model_modalities,
     select_call_model,
@@ -419,6 +420,22 @@ def test_v8_to_v9_migration_and_idempotency():
 
 
 # ================================================================== 2. ClauseChunker & WAV helpers
+def test_prepare_tts_clause_preserves_terminal_punctuation():
+    for text in ("Done.", "Stop!", "Ready?", "你好。", "是吗？", "好！", "Wait…",
+                 "“Ready?”", "„Fertig!“", '"Done."', "(Finished.)", "「完了。」"):
+        assert _prepare_tts_clause(f"  {text}\n") == text
+
+
+def test_prepare_tts_clause_completes_fragments():
+    for suffix in ("", ":", ",", ";", "-", "—", "–", "  —", ", —"):
+        assert _prepare_tts_clause(f"  Some options{suffix}  ") == "Some options."
+    assert _prepare_tts_clause("你好") == "你好。"
+    assert _prepare_tts_clause("続き、") == "続き。"
+    assert _prepare_tts_clause("안녕,") == "안녕。"
+    assert _prepare_tts_clause("  —  ") == ""
+    assert _prepare_tts_clause("  ") == ""
+
+
 def test_clause_chunker_fast_first_clause_and_filtering():
     ch = ClauseChunker()
     emitted: list[str] = []
@@ -694,7 +711,7 @@ def test_live_call_thinking_content_and_streaming_tts():
             assert tstart["frames_attached"] == 1
             tdone = next(e for e in turn_evs if e["type"] == "turn.done")
             assert tdone["interrupted"] is False
-            assert "see your desk" in tdone["text"]
+            assert "see your desk clearly today." in tdone["text"]
             assert "Let me think briefly" in tdone["reasoning"]
             assert tdone["ttfa_ms"] is not None and tdone["ttfa_ms"] >= 0
             assert tdone["assistant_message_id"]
@@ -705,7 +722,7 @@ def test_live_call_thinking_content_and_streaming_tts():
             assert all(p["epoch"] == tstart["epoch"] and p["sample_rate"] == 24000 for _, p in turn_bins)
             # Each clause gets a separate 2,880-sample mock WAV.
             assert [r["input"] for r in eng.speech_requests] == [
-                "Hello there, I can hear you and see your desk", "clearly today.",
+                "Hello there, I can hear you and see your desk.", "clearly today.",
             ]
             assert sum(len(p["pcm"]) for _, p in turn_bins) == 2 * 2880 * 2
 
