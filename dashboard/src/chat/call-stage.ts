@@ -6,7 +6,7 @@ import { html, nothing, svg, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
-import { CallSessionController, type CallLiveTool, type CallPhase, type CallSnapshot, type CallTranscriptTurn } from './call-session';
+import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
 
 function glyph(path: TemplateResult): TemplateResult {
@@ -36,14 +36,17 @@ const I = {
   ptt: () => glyph(svg`<path d="M5 10a5 5 0 0 1 10 0M7.5 10a2.5 2.5 0 0 1 5 0M10 10v6"/>`),
 };
 
-function stateLabel(phase: CallPhase): string {
-  switch (phase) {
+function stateLabel(s: CallSnapshot): string {
+  switch (s.phase) {
     case 'waiting':
       return 'Preparing';
     case 'connecting':
       return 'Connecting';
+    case 'cooldown':
+      return 'Finishing audio';
     case 'listening':
-      return 'Listening';
+      if (s.micMuted) return 'Muted';
+      return s.canListen && (s.inputMode === 'vad' || s.pttActive) ? 'Listening' : 'Ready';
     case 'thinking':
       return 'Thinking';
     case 'tool_running':
@@ -57,6 +60,17 @@ function stateLabel(phase: CallPhase): string {
     default:
       return 'Ready';
   }
+}
+
+function captionHint(s: CallSnapshot): string {
+  if (s.phase === 'ended') return 'This call has ended.';
+  if (s.phase === 'error') return 'Input paused. Retry to reconnect.';
+  if (s.phase === 'waiting' || s.phase === 'connecting') return 'Microphone and camera paused.';
+  if (s.phase === 'tool_running') return s.detail || 'Running tools...';
+  if (s.turnBusy || s.outputBusy) return stateLabel(s) + '...';
+  if (!s.canListen) return 'Type a message below.';
+  if (s.inputMode === 'ptt') return s.pttActive ? 'Listening (hold-to-talk)...' : 'Hold Space or Talk to speak.';
+  return s.micSpeaking ? 'Hearing you...' : 'Speak naturally or type below.';
 }
 
 function fmtElapsed(startedAtMs: number | null, nowMs: number): string {
@@ -213,12 +227,14 @@ export class TandemCallStage extends LightElement {
     this.controller?.endPtt();
   };
 
-  private sendNudge(e: Event): void {
+  private async sendNudge(e: Event): Promise<void> {
     e.preventDefault();
-    const text = this.nudgeText.trim();
-    if (!text || !this.controller) return;
-    this.nudgeText = '';
-    void this.controller.sendText(text);
+    const draft = this.nudgeText;
+    const controller = this.controller;
+    if (!draft.trim() || !controller) return;
+    if (await controller.sendText(draft.trim()) && controller === this.controller && draft === this.nudgeText) {
+      this.nudgeText = '';
+    }
   }
 
   private sortedModels(): { model: ModelInfo; isOmni: boolean }[] {
@@ -245,11 +261,11 @@ export class TandemCallStage extends LightElement {
   }
 
   private renderMinimizedBar(s: CallSnapshot): TemplateResult {
-    const busy = s.phase === 'thinking' || s.phase === 'tool_running' || s.phase === 'speaking' || s.assistantAudioActive;
+    const busy = s.turnBusy || s.assistantAudioActive;
     return html`<div class="cs-mini" role="region" aria-label="Active live call">
       <span class="cs-status cs-st-${s.phase}">
         <span class="cs-status-dot" aria-hidden="true"></span>
-        <span>${stateLabel(s.phase)}</span>
+        <span>${stateLabel(s)}</span>
       </span>
       <span class="cs-mini-model">${s.model || 'Live call'}</span>
       <span class="cs-mini-time num">${fmtElapsed(s.startedAtMs, this.nowMs)}</span>
@@ -270,7 +286,7 @@ export class TandemCallStage extends LightElement {
     const hasVideo = Boolean(ctrl.mediaCapture.activeStream);
     const hasPip = Boolean(ctrl.mediaCapture.pipStream);
     const mirrorMain = s.cameraOn && !s.screenOn && ctrl.mediaCapture.facingMode === 'user';
-    const busy = s.phase === 'thinking' || s.phase === 'tool_running' || s.phase === 'speaking' || s.assistantAudioActive;
+    const busy = s.turnBusy || s.assistantAudioActive;
     const ended = s.phase === 'ended';
     const failed = s.phase === 'error';
     const waiting = s.phase === 'waiting';
@@ -289,7 +305,7 @@ export class TandemCallStage extends LightElement {
         <div class="cs-topbar-left">
           <span class="cs-status cs-st-${s.phase}">
             <span class="cs-status-dot" aria-hidden="true"></span>
-            <span class="cs-status-word">${stateLabel(s.phase)}</span>
+            <span class="cs-status-word">${stateLabel(s)}</span>
           </span>
           ${models.length
             ? html`<label class="cs-model-wrap" title="Call model">
@@ -345,8 +361,8 @@ export class TandemCallStage extends LightElement {
                     ${activeBars.map((v) => html`<span class="cs-eq-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`)}
                   </div>
                   <div class="cs-acoustic-meta">
-                    <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s.phase)}</span>
-                    <span class="cs-acoustic-sub muted">${disabled ? '' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : s.micReady ? 'Hands-free voice detection active' : 'Text input ready below'}</span>
+                    <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s)}</span>
+                    <span class="cs-acoustic-sub muted">${disabled ? '' : !s.canListen ? 'Text input ready below' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : 'Hands-free voice detection active'}</span>
                   </div>
                 </div>`}
 
@@ -389,7 +405,7 @@ export class TandemCallStage extends LightElement {
               <div class="cs-captions-text" aria-live="polite">
                 ${s.liveCaptions
                   ? html`<p class="cs-caption-line">${s.liveCaptions}</p>`
-                  : html`<p class="cs-caption-hint muted">${ended ? 'This call has ended.' : failed ? 'Input paused. Retry to reconnect.' : disabled ? 'Microphone and camera paused.' : !s.audioIn ? 'Type a message below.' : s.pttActive ? 'Listening (hold-to-talk)...' : s.micSpeaking ? 'Hearing you...' : s.phase === 'thinking' ? 'Thinking...' : s.phase === 'tool_running' ? s.detail || 'Running tools...' : 'Speak naturally or type below.'}</p>`}
+                  : html`<p class="cs-caption-hint muted">${captionHint(s)}</p>`}
               </div>
             </div>
           </div>

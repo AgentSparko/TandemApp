@@ -24,7 +24,7 @@ import {
   type CallToolSummary,
 } from './call-wire';
 
-export type CallPhase = 'idle' | 'connecting' | 'waiting' | CallLiveState;
+export type CallPhase = 'idle' | 'connecting' | 'waiting' | 'cooldown' | CallLiveState;
 export type CallInputMode = 'vad' | 'ptt';
 
 export interface CallSocket {
@@ -102,6 +102,9 @@ export interface CallSnapshot {
   selectedCameraId: string | null;
   availableTools: CallAvailableTool[];
   activeTurnId: string | null;
+  turnBusy: boolean;
+  outputBusy: boolean;
+  canListen: boolean;
   liveThinking: string;
   liveCaptions: string;
   liveTools: CallLiveTool[];
@@ -138,7 +141,9 @@ export interface CallSessionDeps {
 }
 
 const WS_OPEN = 1;
-const PRE_ROLL_CHUNKS = 3; // ~300 ms pre-roll so initial speech syllables are never clipped
+const PRE_ROLL_CHUNKS = 4; // 400 ms covers the 320 ms headphone barge-in detector.
+const COMMIT_ACK_MS = 10_000;
+const CAPTURE_BUDGET_MS = 250;
 const DEFAULT_ECHO_TAIL_MS = 650; // Acoustic + hardware buffer tail after TTS ends on speakers
 
 function emptyBars(): number[] {
@@ -177,6 +182,9 @@ function initialSnapshot(): CallSnapshot {
     selectedCameraId: null,
     availableTools: [],
     activeTurnId: null,
+    turnBusy: false,
+    outputBusy: false,
+    canListen: false,
     liveThinking: '',
     liveCaptions: '',
     liveTools: [],
@@ -223,7 +231,13 @@ export class CallSessionController {
   private vadSentChunks = 0;
   private pttSentChunks = 0;
   private pendingUserText: string | null = null;
-  private awaitingTurnStart = false;
+  private pendingModel: string | null = null;
+  private activeCommitId: string | null = null;
+  private pendingCommit: { id: string; generation: number; sentAt: number } | null = null;
+  private commitGeneration = 0;
+  private cancelCapture: (() => void) | null = null;
+  private ackTimer: ReturnType<typeof setTimeout> | null = null;
+  private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private lastOutputRms = 0;
   private playbackCooldownUntilMs = 0;
   private recordedAssistantTurns = new Set<string>();
@@ -234,8 +248,34 @@ export class CallSessionController {
   private pollCount = 0;
 
   private get acceptsInput(): boolean {
-    return !this.ended && !!this.snap.callId && this.snap.phase !== 'error'
-      && this.snap.phase !== 'waiting' && this.snap.phase !== 'connecting';
+    const sessionReady = !this.ended && !!this.snap.callId && this.ws?.readyState === WS_OPEN;
+    const modelReady = this.pendingModel === null && this.snap.phase !== 'error' && this.snap.phase !== 'waiting'
+      && this.snap.phase !== 'connecting' && this.snap.availability?.ready !== false;
+    return sessionReady && modelReady;
+  }
+
+  private get micAvailable(): boolean {
+    return this.acceptsInput && this.snap.audioIn && this.snap.micReady && !this.snap.micMuted;
+  }
+
+  private get echoTailActive(): boolean {
+    return this.playbackCooldownUntilMs > this.nowFn();
+  }
+
+  private resetCooldown(): void {
+    if (this.cooldownTimer !== null) clearTimeout(this.cooldownTimer);
+    this.cooldownTimer = null;
+    this.playbackCooldownUntilMs = 0;
+  }
+
+  private invalidateCommit(): void {
+    this.commitGeneration++;
+    this.cancelCapture?.();
+    this.cancelCapture = null;
+    if (this.ackTimer !== null) clearTimeout(this.ackTimer);
+    this.ackTimer = null;
+    this.pendingCommit = null;
+    this.pendingUserText = null;
   }
 
   constructor(deps: CallSessionDeps) {
@@ -280,14 +320,16 @@ export class CallSessionController {
         this.patch({ outputBars: bars });
       },
       onPlaybackChange: (playing) => {
-        if (!playing) {
+        if (playing) this.resetCooldown();
+        if (!playing && this.snap.assistantAudioActive) {
           this.lastOutputRms = 0;
           if (!this.ended && this.echoTailMs > 0) {
-            // Absorb speaker reverb / iOS hardware buffer tail so echo never triggers a phantom turn
-            this.playbackCooldownUntilMs = Math.max(
-              this.playbackCooldownUntilMs,
-              this.nowFn() + (this.snap.autoBargeIn ? Math.min(300, this.echoTailMs) : this.echoTailMs),
-            );
+            const tail = this.snap.autoBargeIn ? Math.min(300, this.echoTailMs) : this.echoTailMs;
+            this.playbackCooldownUntilMs = this.nowFn() + tail;
+            this.cooldownTimer = setTimeout(() => {
+              this.cooldownTimer = null;
+              this.patch({});
+            }, tail);
           }
           if (!this.snap.autoBargeIn) {
             this.vad.reset();
@@ -327,11 +369,19 @@ export class CallSessionController {
       this.vad.reset();
       this.preRoll = [];
       this.vadSentChunks = this.pttSentChunks = 0;
-      this.pendingUserText = null;
-      this.awaitingTurnStart = false;
+      this.invalidateCommit();
       p = { ...p, micSpeaking: false, pttActive: false, inputBars: emptyBars() };
     }
     this.snap = { ...this.snap, ...p };
+    const s = this.snap;
+    if (s.activeTurnId === null) this.activeCommitId = null;
+    s.turnBusy = this.pendingCommit !== null || s.activeTurnId !== null;
+    s.outputBusy = s.assistantAudioActive || this.echoTailActive;
+    s.canListen = this.micAvailable && !s.turnBusy && !s.outputBusy;
+    // Once the server releases a turn, only local audio can decide when listening resumes.
+    if (this.acceptsInput && !s.turnBusy) {
+      s.phase = s.assistantAudioActive ? 'speaking' : s.outputBusy ? 'cooldown' : 'listening';
+    }
     this.emit();
   }
 
@@ -347,16 +397,16 @@ export class CallSessionController {
     this.admissionGeneration++;
     this.pollCount = 0;
     this.endRestSent = false;
+    this.pendingModel = null;
     this.minValidEpoch = 0;
     this.micSeq = 0;
     this.videoSeq = 0;
     this.preRoll = [];
     this.vadSentChunks = 0;
     this.pttSentChunks = 0;
-    this.pendingUserText = null;
-    this.awaitingTurnStart = false;
+    this.invalidateCommit();
     this.lastOutputRms = 0;
-    this.playbackCooldownUntilMs = 0;
+    this.resetCooldown();
     this.recordedAssistantTurns.clear();
     this.vad.reset();
 
@@ -631,6 +681,7 @@ export class CallSessionController {
 
   private terminalMediaPatch(): Partial<CallSnapshot> {
     return {
+      activeTurnId: null,
       cameraOn: false,
       screenOn: false,
       micReady: false,
@@ -658,9 +709,9 @@ export class CallSessionController {
     this.preRoll = [];
     this.vadSentChunks = 0;
     this.pttSentChunks = 0;
-    this.awaitingTurnStart = false;
+    this.invalidateCommit();
     this.lastOutputRms = 0;
-    this.playbackCooldownUntilMs = 0;
+    this.resetCooldown();
 
     const ws = this.ws;
     this.ws = null;
@@ -764,6 +815,9 @@ export class CallSessionController {
   private handleServerMessage(msg: CallServerMsg): void {
     switch (msg.type) {
       case 'session.ready':
+        // Settings replies for the previous model can still be in flight.
+        if (this.pendingModel !== null && msg.model !== this.pendingModel) return;
+        this.pendingModel = null;
         this.patch({
           callId: msg.call_id,
           conversationId: msg.conversation_id,
@@ -795,6 +849,10 @@ export class CallSessionController {
         }
         if (msg.epoch < this.minValidEpoch) return;
         this.advanceEpoch(msg.epoch);
+        if (msg.state === 'listening' && (this.snap.turnBusy || !this.acceptsInput)) {
+          this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch) });
+          return;
+        }
         this.patch({
           phase: msg.state,
           epoch: Math.max(this.snap.epoch, msg.epoch),
@@ -804,11 +862,13 @@ export class CallSessionController {
         return;
 
       case 'turn.start': {
-        if (msg.epoch < this.minValidEpoch) return;
-        this.awaitingTurnStart = false;
+        if (!this.acceptsInput || msg.epoch < this.minValidEpoch) return;
+        if (msg.commit_id !== undefined && msg.commit_id !== this.pendingCommit?.id) return;
+        if (this.snap.activeTurnId !== null || this.recordedAssistantTurns.has(msg.turn_id)) return;
         this.advanceEpoch(msg.epoch);
         const typed = this.pendingUserText;
-        this.pendingUserText = null;
+        this.activeCommitId = this.pendingCommit?.id ?? null;
+        this.invalidateCommit();
         const userLabel =
           typed ||
           (msg.has_audio && msg.frames_attached > 0
@@ -828,6 +888,8 @@ export class CallSessionController {
         this.patch({
           epoch: msg.epoch,
           activeTurnId: msg.turn_id,
+          phase: 'thinking',
+          detail: null,
           liveThinking: '',
           liveCaptions: '',
           liveTools: [],
@@ -952,15 +1014,17 @@ export class CallSessionController {
             },
           ];
         }
-        // Stale interrupted turn.done only appends transcript; never overwrites active epoch UI
-        if (msg.epoch < this.minValidEpoch) {
+        // Late outcomes count once, but epochs alone cannot establish ownership.
+        const ownsPending = msg.commit_id !== undefined && msg.commit_id === this.pendingCommit?.id;
+        if (msg.turn_id !== this.snap.activeTurnId && !ownsPending) {
           this.patch({ transcript, ...counts });
           return;
         }
-        this.awaitingTurnStart = false;
+        if (ownsPending) this.invalidateCommit();
         this.advanceEpoch(msg.epoch);
         this.patch({
           epoch: Math.max(this.snap.epoch, msg.epoch),
+          detail: null,
           transcript,
           activeTurnId: null,
           pendingPermission: null,
@@ -971,20 +1035,28 @@ export class CallSessionController {
         return;
       }
 
-      case 'turn.error':
+      case 'turn.error': {
         if (msg.epoch < this.minValidEpoch) return;
-        this.awaitingTurnStart = false;
-        this.advanceEpoch(msg.epoch);
-        if (msg.code === 'empty_input') {
+        const ownsPending = msg.commit_id !== undefined && msg.commit_id === this.pendingCommit?.id;
+        const ownsTurn = msg.turn_id !== undefined
+          ? msg.turn_id === this.snap.activeTurnId
+          : msg.commit_id !== undefined && msg.commit_id === this.activeCommitId;
+        if ((msg.turn_id !== undefined || msg.commit_id !== undefined) && !ownsTurn && !ownsPending) return;
+        if (msg.code === 'empty_input' || msg.code === 'turn_busy') {
+          if (this.snap.activeTurnId !== null) return;
+          this.invalidateCommit();
           this.patch({ epoch: Math.max(this.snap.epoch, msg.epoch), detail: msg.message });
           return;
         }
+        this.advanceEpoch(msg.epoch);
         if (msg.code === 'tts_error' || msg.code === 'tts_invalid_audio') {
           this.patch({ epoch: msg.epoch, mediaNotice: 'Speech is unavailable. Read the reply in the transcript.' });
           return;
         }
         this.patch({
           phase: 'error', epoch: Math.max(this.snap.epoch, msg.epoch),
+          // Legacy peers identify the turn only by its current epoch.
+          ...(ownsTurn || msg.epoch === this.snap.epoch ? { activeTurnId: null, pendingPermission: null } : {}),
           model: msg.model || this.snap.model, availability: msg.availability ?? null,
           error: msg.code === 'connect_error' ? 'The call service is unavailable. Reconnect to try again.'
             : msg.code === 'model_loading' || msg.code === 'loading' ? 'The model is loading. Retry shortly.'
@@ -992,6 +1064,7 @@ export class CallSessionController {
             : 'Could not complete the turn. Please retry.',
         });
         return;
+      }
 
       case 'pong':
         return;
@@ -1000,75 +1073,35 @@ export class CallSessionController {
 
   // ---- Audio / VAD / PTT / Barge-in -----------------------------------------------------------
 
-  private isAssistantBusy(): boolean {
-    const p = this.snap.phase;
-    return (
-      this.awaitingTurnStart ||
-      p === 'thinking' ||
-      p === 'tool_running' ||
-      p === 'speaking' ||
-      this.snap.assistantAudioActive
-    );
-  }
-
   /** Feed an incoming 16 kHz PCM16 mic frame (also callable directly in unit tests). */
   handleMicChunk(pcm16: Int16Array): void {
-    if (!this.acceptsInput || !this.snap.audioIn || this.snap.micMuted) return;
+    if (!this.micAvailable) return;
+    if (this.snap.outputBusy && !this.snap.assistantAudioActive && !this.echoTailActive) this.patch({});
     if (this.snap.inputMode === 'ptt') {
       // In PTT mode, compute live meter levels without auto-committing
       this.vad.process(pcm16, MIC_SAMPLE_RATE, { enabled: false, assistantSpeaking: false });
-      if (this.snap.pttActive) {
+      if (this.snap.pttActive && this.snap.canListen) {
         if (this.sendMicChunk(pcm16)) this.pttSentChunks++;
       }
       return;
     }
 
-    // VAD hands-free mode with speaker-echo protection
-    const busy = this.isAssistantBusy();
-    const inEchoTail = this.playbackCooldownUntilMs > 0 && this.nowFn() < this.playbackCooldownUntilMs;
-
-    if (busy || inEchoTail) {
-      const allowBargeIn = busy && !inEchoTail && this.snap.autoBargeIn;
-      if (!allowBargeIn) {
-        // Echo-safe speaker guard: discard speaker echo rather than buffering into preRoll or interrupting
-        this.preRoll = [];
-        this.vad.process(pcm16, MIC_SAMPLE_RATE, {
-          assistantSpeaking: true,
-          allowBargeIn: false,
-          enabled: false,
-        });
-        return;
-      }
-      // Auto barge-in mode (headphones): keep short pre-roll and require strong voice above playback level
-      if (!this.vad.speaking) {
-        this.preRoll.push(pcm16);
-        if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
-      }
-      const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
-        assistantSpeaking: true,
-        allowBargeIn: true,
-        outputRms: this.lastOutputRms,
-        enabled: false,
-      });
-      if (res.speaking && !res.speechStarted && !res.bargedIn) {
-        if (this.sendMicChunk(pcm16)) this.vadSentChunks++;
-      }
-      return;
-    }
-
-    // Idle listening state: maintain short pre-roll so leading phonemes are preserved
-    if (!this.vad.speaking) {
+    const { canListen, autoBargeIn } = this.snap;
+    const allowBargeIn = !canListen && autoBargeIn && !this.echoTailActive;
+    if (!canListen && !allowBargeIn) {
+      this.preRoll = [];
+    } else if (!this.vad.speaking) {
       this.preRoll.push(pcm16);
       if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
     }
-
     const res = this.vad.process(pcm16, MIC_SAMPLE_RATE, {
-      assistantSpeaking: false,
-      enabled: this.snap.phase === 'listening',
+      enabled: canListen,
+      assistantSpeaking: !canListen,
+      allowBargeIn,
+      outputRms: this.lastOutputRms,
     });
-
-    // If VAD is actively in speech (not just started — onSpeechStart already flushed preRoll including current frame)
-    if (res.speaking && !res.speechStarted && !res.bargedIn) {
+    // The start/barge-in callback already sent the current chunk as part of pre-roll.
+    if (canListen && res.speaking && !res.speechStarted && !res.bargedIn) {
       if (this.sendMicChunk(pcm16)) this.vadSentChunks++;
     }
   }
@@ -1103,12 +1136,12 @@ export class CallSessionController {
 
   /** Instant local + server barge-in: flushes playback (< 10 ms), bumps local epoch filter, sends turn.cancel. */
   interrupt(opts?: { keepVadSpeech?: boolean }): void {
+    this.invalidateCommit();
     if (!this.acceptsInput) return;
     this.audio.unlockPlayback?.();
     this.audio.flush();
-    this.awaitingTurnStart = false;
     this.lastOutputRms = 0;
-    this.playbackCooldownUntilMs = 0;
+    if (opts?.keepVadSpeech) this.resetCooldown();
     if (!opts?.keepVadSpeech) {
       this.vad.reset();
       this.preRoll = [];
@@ -1118,13 +1151,15 @@ export class CallSessionController {
     this.minValidEpoch = nextEpoch;
     this.patch({
       epoch: nextEpoch,
-      phase: this.snap.phase === 'ended' ? 'ended' : 'listening',
+      phase: 'listening',
+      activeTurnId: null,
       detail: null,
       pendingPermission: null,
       assistantAudioActive: false,
       micSpeaking: opts?.keepVadSpeech ? this.snap.micSpeaking : false,
       outputBars: emptyBars(),
     });
+    this.sendJson({ type: 'media.clear', audio: true });
     const sent = this.sendJson({ type: 'turn.cancel' });
     if (!sent && this.snap.conversationId && this.snap.callId) {
       void this.backend.cancelCall(this.snap.conversationId, this.snap.callId).catch(() => undefined);
@@ -1132,45 +1167,71 @@ export class CallSessionController {
   }
 
   /** Commit buffered audio/video and/or explicit text to start a turn. */
-  async commitInput(text?: string): Promise<void> {
-    if (!this.acceptsInput) return;
+  async commitInput(text?: string): Promise<boolean> {
+    if (!this.acceptsInput) return false;
     const trimmed = text?.trim() ?? '';
     if (trimmed) {
       this.audio.unlockPlayback?.();
-      if (this.isAssistantBusy()) this.interrupt();
+      if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
       this.pendingUserText = trimmed;
+    } else if (!this.snap.canListen) {
+      return false;
     }
-    this.awaitingTurnStart = true;
+    const generation = ++this.commitGeneration;
+    const id = `${this.snap.callId}-${generation}`;
+    const pending = { id, generation, sentAt: 0 };
+    this.pendingCommit = pending;
+    this.patch({ phase: 'thinking', detail: null });
 
-    // Grab one fresh keyframe right at turn commit when video is active
+    // Samples already stream into the server's frame ring. On timeout, commit with
+    // its latest valid frame instead of re-uploading a stale or cleared image.
     if (this.snap.videoEnabled && this.capture.activeStream) {
       const vGen = this.videoGen;
-      const frame = await this.capture.captureNow().catch(() => null);
-      if (frame && !this.ended && this.snap.videoEnabled && vGen === this.videoGen) {
-        this.sendVideoFrame(frame);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let frame: CapturedFrame | null = null;
+      try {
+        frame = await Promise.race([
+          this.capture.captureNow(),
+          new Promise<null>((resolve) => {
+            this.cancelCapture = () => resolve(null);
+            timer = setTimeout(this.cancelCapture, CAPTURE_BUDGET_MS);
+          }),
+        ]);
+      } catch {
+        // Encoding is best-effort.
+      } finally {
+        clearTimeout(timer);
       }
+      if (generation !== this.commitGeneration) return false;
+      this.cancelCapture = null;
+      if (frame && vGen === this.videoGen) this.sendVideoFrame(frame);
     }
-    if (!this.acceptsInput) {
-      this.awaitingTurnStart = false;
-      return;
-    }
-
-    const msg: CallClientMsg = {
+    if (generation !== this.commitGeneration) return false;
+    pending.sentAt = this.nowFn();
+    this.ackTimer = setTimeout(() => {
+      if (this.pendingCommit?.generation !== generation) return;
+      this.invalidateCommit();
+      this.sendJson({ type: 'media.clear', audio: true });
+      this.patch({ detail: 'No acknowledgement received. Check the transcript before retrying.' });
+    }, COMMIT_ACK_MS);
+    if (!this.acceptsInput || !this.sendJson({
       type: 'input.commit',
+      commit_id: id,
       ...(trimmed ? { text: trimmed } : {}),
       include_video: this.snap.videoEnabled,
       thinking: this.snap.thinking,
       tools: this.snap.toolsEnabled,
-    };
-    if (!this.sendJson(msg)) {
-      this.awaitingTurnStart = false;
+    })) {
+      this.invalidateCommit();
+      this.sendJson({ type: 'media.clear', audio: true });
+      this.patch({ detail: 'Could not send this turn.' });
+      return false;
     }
+    return true;
   }
 
-  async sendText(text: string): Promise<void> {
-    const trimmed = text.trim();
-    if (!trimmed || this.ended) return;
-    await this.commitInput(trimmed);
+  async sendText(text: string): Promise<boolean> {
+    return !!text.trim() && this.commitInput(text);
   }
 
   // ---- Controls & settings --------------------------------------------------------------------
@@ -1219,26 +1280,32 @@ export class CallSessionController {
 
   setAutoBargeIn(enabled: boolean): void {
     if (this.snap.autoBargeIn === enabled) return;
-    this.vad.reset();
-    this.preRoll = [];
-    this.patch({ autoBargeIn: enabled });
+    this.clearPartialAudio();
+    this.patch({ autoBargeIn: enabled, pttActive: false, micSpeaking: false });
   }
 
   setInputMode(mode: CallInputMode): void {
     if (this.snap.inputMode === mode) return;
+    this.clearPartialAudio();
+    this.patch({ inputMode: mode, pttActive: false, micSpeaking: false });
+  }
+
+  private clearPartialAudio(): void {
+    // Audio waiting for a JPEG has not yet been consumed by input.commit.
+    if (this.cancelCapture && !this.pendingUserText) this.invalidateCommit();
     this.vad.reset();
     this.preRoll = [];
     this.vadSentChunks = 0;
     this.pttSentChunks = 0;
-    this.patch({ inputMode: mode, pttActive: false, micSpeaking: false });
     this.sendJson({ type: 'media.clear', audio: true });
   }
 
   beginPtt(): void {
-    if (!this.acceptsInput || !this.snap.audioIn || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
+    if (!this.acceptsInput || !this.snap.audioIn || !this.snap.micReady || this.snap.inputMode !== 'ptt' || this.snap.pttActive) return;
     this.audio.unlockPlayback?.();
     if (this.snap.micMuted) this.setMicMuted(false);
-    if (this.isAssistantBusy()) this.interrupt();
+    if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
+    this.resetCooldown(); // Holding PTT is an explicit request to speak immediately.
     this.pttSentChunks = 0;
     this.patch({ pttActive: true, micSpeaking: true });
   }
@@ -1256,11 +1323,7 @@ export class CallSessionController {
   setMicMuted(muted: boolean): void {
     this.audio.setMicMuted(muted);
     if (muted) {
-      this.vad.reset();
-      this.preRoll = [];
-      this.vadSentChunks = 0;
-      this.pttSentChunks = 0;
-      this.sendJson({ type: 'media.clear', audio: true });
+      this.clearPartialAudio();
     }
     this.patch({
       micMuted: muted,
@@ -1417,10 +1480,18 @@ export class CallSessionController {
     clear_video?: boolean;
     speak_tool_cues?: boolean;
   }): void {
+    if (patch.model !== undefined) {
+      if (this.snap.turnBusy || this.snap.assistantAudioActive) this.interrupt();
+      else {
+        this.invalidateCommit();
+        this.clearPartialAudio();
+      }
+      this.pendingModel = patch.model.trim() || null;
+    }
     this.patch({
       ...(patch.thinking !== undefined ? { thinking: patch.thinking } : {}),
       ...(patch.tools !== undefined ? { toolsEnabled: patch.tools } : {}),
-      ...(patch.model !== undefined ? { phase: 'connecting' as const } : {}),
+      ...(patch.model !== undefined ? { phase: 'connecting' as const, micSpeaking: false, pttActive: false } : {}),
       ...(patch.video_enabled !== undefined ? { videoEnabled: patch.video_enabled } : {}),
       ...(patch.speak_tool_cues !== undefined ? { speakToolCues: patch.speak_tool_cues } : {}),
     });

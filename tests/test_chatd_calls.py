@@ -2829,3 +2829,184 @@ def test_end_before_worker_finalization_reconciles_interrupted(tmp_path):
     finally:
         release.set()
         svc.close()
+
+
+def _call_stream(chunks):
+    def events():
+        for text in chunks:
+            yield "data", {"choices": [{"delta": {"content": text}}]}
+        yield "data", {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        yield "done", None
+    return SimpleNamespace(events=events, close=lambda: None)
+
+
+def test_commit_busy_preserves_voice_turn_and_rejects_only_duplicate(tmp_path):
+    svc, cid, state = _in_process_call(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    events = []
+
+    def prefill(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return _call_stream([])
+
+    svc.engine.stream = prefill
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
+        session._send_json = events.append
+        session._handle_binary(encode_mic_audio(1, b"\x01\x00" * 1600))
+        session._commit_input({"commit_id": "first"})
+        assert entered.wait(3)
+        turn, worker = session._active_turn, session._turn_thread
+        assert events[0]["type"] == "turn.start" and events[0]["commit_id"] == "first"
+        assert events[0]["turn_id"] == turn.id and events[0]["has_audio"]
+        # A duplicate must not even perform a readiness check that could fail the call.
+        state.update(state="loading", ready=False)
+        session._handle_binary(encode_mic_audio(2, b"\x02\x00" * 1600))
+        session._handle_text(b'{"type":"input.commit","commit_id":"duplicate"}')
+        assert events[-1]["type"] == "turn.error" and events[-1]["code"] == "turn_busy"
+        assert events[-1]["commit_id"] == "duplicate" and not session._mic_buf
+        assert session._active_turn is turn and session.epoch == turn.epoch
+        assert not turn.cancel_event.is_set() and session._turn_thread is worker
+        release.set()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        done, = [e for e in events if e["type"] == "turn.done"]
+        assert done["turn_id"] == turn.id and done["status"] == "completed"
+        assert session.view()["stats"]["turns_completed"] == 1
+        session._commit_input({"commit_id": "cold", "text": "later"})
+        assert events[-2]["code"] == "loading" and events[-2]["commit_id"] == "cold"
+        state.update(state="ready", ready=True)
+        session._commit_input({"commit_id": "empty"})
+        assert events[-1]["code"] == "empty_input" and events[-1]["commit_id"] == "empty"
+
+        def discovery_failure():
+            raise ConnectionError("internal discovery failure")
+
+        svc.engine.models = discovery_failure
+        session._commit_input({"commit_id": "unreachable", "text": "later"})
+        assert events[-2]["code"] == "connect_error" and events[-2]["commit_id"] == "unreachable"
+        assert "internal discovery failure" not in json.dumps(events)
+    finally:
+        release.set()
+        svc.close()
+
+
+def test_explicit_interrupt_text_and_cancel_stop_active_turns(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    events, workers = [], []
+
+    def prefill(*args, **kwargs):
+        entered.set()
+        release.wait(8)
+        return _call_stream([])
+
+    svc.engine.stream = prefill
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
+        session._send_json = events.append
+        session._commit_input({"text": "initial"})
+        for replacement in ({"interrupt": True, "commit_id": "voice"},
+                            {"text": "nudge", "commit_id": "text"}, None):
+            assert entered.wait(3)
+            entered.clear()
+            turn = session._active_turn
+            workers.append(session._turn_thread)
+            assert not turn.cancel_event.is_set()
+            if replacement is None:
+                session._handle_text(b'{"type":"turn.cancel"}')
+            else:
+                if replacement.get("interrupt"):
+                    session._handle_binary(encode_mic_audio(1, b"\x01\x00" * 1600))
+                session._commit_input(replacement)
+                assert session._active_turn is not turn
+            assert turn.cancel_event.is_set() and session.epoch > turn.epoch
+        release.set()
+        for worker in workers:
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+        starts = [e for e in events if e["type"] == "turn.start"]
+        assert [e.get("commit_id") for e in starts] == [None, "voice", "text"]
+        assert [e["has_audio"] for e in starts] == [False, True, False]
+        assert not any(e["type"] == "turn.error" for e in events)
+        assert session.view()["stats"]["turns_interrupted"] == 3
+    finally:
+        release.set()
+        svc.close()
+
+
+def test_commit_worker_setup_failure_always_terminates(tmp_path, monkeypatch):
+    svc, cid, _ = _in_process_call(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("internal setup diagnostic")
+
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {"tools": False})["call_id"]]
+        for target, name in ((svc, "conv"), (session, "_begin_turn_messages"), (svc, "_title_from")):
+            events = []
+            session._send_json = events.append
+            with monkeypatch.context() as patch:
+                patch.setattr(target, name, fail)
+                session._commit_input({"commit_id": name, "text": "start"})
+                session._turn_thread.join(timeout=3)
+                assert not session._turn_thread.is_alive()
+            assert [e["type"] for e in events] == ["turn.error", "turn.done", "state"]
+            error, done, state = events
+            assert error["commit_id"] == done["commit_id"] == name
+            assert error["turn_id"] == done["turn_id"] and error["epoch"] == done["epoch"]
+            assert error["code"] == "engine_error" and done["status"] == state["state"] == "error"
+            assert "internal setup diagnostic" not in json.dumps(events)
+            assert session._active_turn is None and not session._inflight_turns
+            assert not svc.store.all("SELECT id FROM call_turns WHERE status='running'")
+            assert not svc.store.all("SELECT id FROM messages WHERE status='streaming'")
+        assert session.view()["stats"]["turns_failed"] == 1  # only the last created a row
+    finally:
+        svc.close()
+
+
+def test_turn_speech_snapshot_and_stable_epoch_on_abort(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    events, requests = [], []
+    first_clause, resume = threading.Event(), threading.Event()
+
+    def clauses():
+        yield "A sufficiently long first sentence to trigger immediate synthesis. "
+        first_clause.wait(3)
+        resume.wait(5)
+        yield "A sufficiently long second sentence to test the voice snapshot. "
+
+    def speech(body, **kwargs):
+        requests.append(body)
+        if len(requests) == 2:
+            raise ValueError("invalid speech")
+        first_clause.set()
+        return SimpleNamespace(content_type="audio/wav", close=lambda: None,
+                               iter_chunks=lambda _: iter([_make_streaming_wav(b"\x00\x00" * 480)]))
+
+    svc.engine.stream = lambda *a, **kw: _call_stream(clauses())
+    svc.engine.speech = speech
+    try:
+        view = svc.calls.start(cid, {"tools": False, "voice": "voice-1", "model": "selected-omni"})
+        session = svc.calls.by_id[view["call_id"]]
+        session._send_json = events.append
+        session._commit_input({"text": "two clauses", "commit_id": "speech"})
+        assert first_clause.wait(3)
+        turn = session._active_turn
+        session._update_settings({"voice": "voice-2", "model": "other-omni"})
+        assert session.voice == "voice-2" and session.tts_model == "other-omni"
+        resume.set()
+        session._turn_thread.join(timeout=5)
+        assert not session._turn_thread.is_alive()
+        assert [(r["model"], r["voice"]) for r in requests] == [("selected-omni", "voice-1")] * 2
+        start, error, done = [e for e in events if e["type"].startswith("turn.")]
+        stored, = session.view()["turns"]
+        assert start["turn_id"] == error["turn_id"] == done["turn_id"] == stored["turn_id"] == turn.id
+        assert start["commit_id"] == error["commit_id"] == done["commit_id"] == "speech"
+        assert start["epoch"] == stored["epoch"] == turn.epoch < error["epoch"] == done["epoch"]
+        assert error["code"] == "tts_invalid_audio" and done["status"] == stored["status"] == "partial"
+        assert not session._inflight_turns
+    finally:
+        resume.set()
+        svc.close()

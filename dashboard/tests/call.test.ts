@@ -2,7 +2,7 @@
 // call-wire.ts codecs, call-audio.ts resampler/PCM, call-vad.ts speech/silence/barge-in,
 // call-capture.ts helpers, and call-session.ts state machine + epoch-filtered barge-in.
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BIN_MIC_AUDIO,
   BIN_TTS_AUDIO,
@@ -396,10 +396,16 @@ function makeSessionRig() {
     pingIntervalMs: 0,
   });
 
-  return { ctrl, socket, audio, capture, backend, triggerFrame: (f: CapturedFrame) => frameCb?.(f) };
+  return { ctrl, socket, audio, capture, backend, finishPlayback: () => audioCbs.onPlaybackChange?.(false), triggerFrame: (f: CapturedFrame) => frameCb?.(f) };
+}
+
+function mockMediaSupport() {
+  beforeEach(() => { vi.stubGlobal('navigator', { mediaDevices: {} }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
 }
 
 describe('CallSessionController state machine, tools, permissions, and barge-in', () => {
+  mockMediaSupport();
   it('handles full turn lifecycle: thinking -> tool -> permission -> result -> TTS -> transcript', async () => {
     const { ctrl, socket, audio, backend } = makeSessionRig();
     await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
@@ -422,6 +428,7 @@ describe('CallSessionController state machine, tools, permissions, and barge-in'
     await ctrl.sendText('Check the build status');
     expect(socket.sentText).toContainEqual({
       type: 'input.commit',
+      commit_id: expect.any(String),
       text: 'Check the build status',
       include_video: false,
       thinking: true,
@@ -502,7 +509,7 @@ describe('CallSessionController state machine, tools, permissions, and barge-in'
     });
     socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
 
-    expect(ctrl.snapshot.phase).toBe('listening');
+    expect(ctrl.snapshot.phase).toBe('speaking');
     expect(ctrl.snapshot.ttfaMs).toBe(320);
     expect(ctrl.snapshot.ttsRtf).toBe(0.31);
     expect(ctrl.snapshot.transcript).toHaveLength(2);
@@ -537,7 +544,7 @@ describe('CallSessionController state machine, tools, permissions, and barge-in'
     const flushedBefore = audio.flushed;
     ctrl.interrupt();
     expect(audio.flushed).toBe(flushedBefore + 1);
-    expect(ctrl.snapshot.phase).toBe('listening');
+    expect(ctrl.snapshot.phase).toBe('cooldown');
     expect(ctrl.snapshot.epoch).toBe(2);
     expect(socket.sentText).toContainEqual({ type: 'turn.cancel' });
 
@@ -597,6 +604,7 @@ describe('CallSessionController state machine, tools, permissions, and barge-in'
     expect(socket.sentBinary.length).toBe(binBefore + 2);
     expect(socket.sentText.slice(textBefore)).toContainEqual({
       type: 'input.commit',
+      commit_id: expect.any(String),
       include_video: false,
       thinking: true,
       tools: true,
@@ -1621,6 +1629,7 @@ describe('Astra 6.3 regressions: teardown, async media races, media.clear, and r
 });
 
 describe('Speaker-safe echo guard, post-playback echo-tail cooldown, and iOS Safari audio unlock', () => {
+  mockMediaSupport();
   it('prevents speaker echo from self-interrupting TTS or committing phantom turns in default speaker-safe mode', async () => {
     let fakeNow = 10_000;
     const socket = new FakeSocket();
@@ -1804,6 +1813,14 @@ describe('Speaker-safe echo guard, post-playback echo-tail cooldown, and iOS Saf
   });
 });
 
+// Read the active Lit template branches without requiring browser APIs in this Node suite.
+function markup(value: unknown): string {
+  if (Array.isArray(value)) return value.map(markup).join('');
+  if (!value || typeof value !== 'object' || !('strings' in value)) return typeof value === 'string' ? value : '';
+  const t = value as { strings: string[]; values: unknown[] };
+  return t.strings.map((part, i) => part + markup(t.values[i])).join('');
+}
+
 describe('Call readiness and terminal outcomes', () => {
   function waiting(state: 'standby' | 'waking' | 'loading' | 'busy' | 'unavailable' | 'failed') {
     return {
@@ -1922,13 +1939,6 @@ describe('Call readiness and terminal outcomes', () => {
     const { TandemCallStage } = await import('../src/chat/call-stage');
     const { ctrl } = makeSessionRig();
     const stage = new TandemCallStage();
-    // Read the active Lit template branches without requiring browser APIs in this Node suite.
-    function markup(value: unknown): string {
-      if (Array.isArray(value)) return value.map(markup).join('');
-      if (!value || typeof value !== 'object' || !('strings' in value)) return typeof value === 'string' ? value : '';
-      const t = value as { strings: string[]; values: unknown[] };
-      return t.strings.map((part, i) => part + markup(t.values[i])).join('');
-    }
     Object.assign(stage, { controller: ctrl, snap: { ...ctrl.snapshot, phase: 'listening', cameraOn: true, error: 'Test', mediaNotice: 'Warning' } });
     try {
       for (const navigator of [undefined, { mediaDevices: {} }]) {
@@ -1948,5 +1958,260 @@ describe('Call readiness and terminal outcomes', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('Turn ownership, acknowledgement, and local playback', () => {
+  mockMediaSupport();
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const frame = { width: 2, height: 2, jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) };
+
+  async function connected(video = false) {
+    const rig = makeSessionRig();
+    if (video) Object.assign(rig.capture, { activeStream: makeFakeStream('video').stream });
+    await rig.ctrl.start('conv_01', { video_enabled: video });
+    rig.socket.onopen?.();
+    expect(rig.ctrl.snapshot.canListen).toBe(true);
+    return rig;
+  }
+
+  function commits(socket: FakeSocket) {
+    return (socket.sentText as { type: string; commit_id: string }[]).filter(m => m.type === 'input.commit');
+  }
+
+  function utterance(ctrl: CallSessionController) {
+    for (let i = 0; i < 3; i++) ctrl.handleMicChunk(sineInt16(1600, 0.3));
+    for (let i = 0; i < 7; i++) ctrl.handleMicChunk(silenceInt16(1600));
+  }
+
+  function start(socket: FakeSocket, turn_id: string, epoch: number, commit_id?: string) {
+    socket.emitServerJson({ type: 'turn.start', turn_id, commit_id, epoch,
+      user_message_id: turn_id + '-user', has_audio: true, frames_attached: 0 });
+  }
+
+  function done(socket: FakeSocket, turn_id: string, epoch: number, interrupted = false, commit_id?: string) {
+    socket.emitServerJson({ type: 'turn.done', turn_id, commit_id, epoch, interrupted,
+      assistant_message_id: null, text: '', reasoning: '', tool_calls: [], ttfa_ms: 87, tts_rtf: null });
+  }
+
+  it('keeps voice input gated on a working, unmuted microphone independently of text readiness', async () => {
+    const { ctrl, socket, audio } = makeSessionRig();
+    vi.mocked(audio.startMic).mockRejectedValueOnce(new Error('mic unavailable'));
+    await ctrl.start('conv_01', { video_enabled: false });
+    socket.onopen?.();
+    expect(ctrl.snapshot).toMatchObject({ micReady: false, canListen: false });
+    utterance(ctrl);
+    expect(socket.sentBinary).toEqual([]);
+    expect(await ctrl.sendText('text only')).toBe(true);
+    await ctrl.end();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const ready = await connected();
+    ready.ctrl.setMicMuted(true);
+    utterance(ready.ctrl);
+    expect(ready.socket.sentBinary).toEqual([]);
+    expect(ready.ctrl.snapshot.canListen).toBe(false);
+    ready.ctrl.setMicMuted(false);
+    expect(ready.ctrl.snapshot.canListen).toBe(true);
+    await ready.ctrl.end();
+  });
+
+  it('blocks ordinary speech through five seconds of prefill and beyond the acknowledgement deadline', async () => {
+    const { ctrl, socket } = await connected();
+    utterance(ctrl);
+    const sent = socket.sentBinary.length;
+    expect(sent).toBeGreaterThan(0);
+    start(socket, 'active', 1, commits(socket)[0].commit_id);
+    expect(ctrl.snapshot).toMatchObject({ phase: 'thinking', activeTurnId: 'active', canListen: false });
+    socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
+    for (let second = 0; second < 5; second++) {
+      utterance(ctrl);
+      vi.advanceTimersByTime(1000);
+    }
+    expect(ctrl.snapshot.phase).toBe('thinking');
+    vi.advanceTimersByTime(6000);
+    utterance(ctrl);
+    expect(socket.sentBinary).toHaveLength(sent);
+    expect(socket.sentText).toHaveLength(1);
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    done(socket, 'active', 1);
+    expect(ctrl.snapshot).toMatchObject({ canListen: true, activeTurnId: null, phase: 'listening' });
+    await ctrl.end();
+  });
+
+  it.each(['interrupt', 'disconnect', 'end', 'model'])('invalidates a pending JPEG on %s', async (action) => {
+    const { ctrl, capture, socket } = await connected(true);
+    let resolve!: (f: CapturedFrame) => void;
+    vi.mocked(capture.captureNow).mockReturnValue(new Promise(r => { resolve = r; }));
+    const result = ctrl.sendText('cancel this');
+    expect(capture.captureNow).toHaveBeenCalledOnce();
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    if (action === 'interrupt') ctrl.interrupt();
+    if (action === 'disconnect') socket.close();
+    if (action === 'end') await ctrl.end();
+    if (action === 'model') {
+      ctrl.updateSettings({ model: 'next-omni' });
+      socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
+      expect(ctrl.snapshot.canListen).toBe(false);
+      const ready = { type: 'session.ready' as const, model: 'qwen-omni', call_id: 'call_01', conversation_id: 'conv_01',
+        thinking: true, tools_enabled: true, video_enabled: true, speak_tool_cues: true, tts_available: true, protocol_version: 2 };
+      socket.emitServerJson(ready);
+      expect(ctrl.snapshot.canListen).toBe(false);
+      socket.emitServerJson({ ...ready, model: 'next-omni' });
+    }
+    expect(await result).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    resolve(frame);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(commits(socket)).toEqual([]);
+    expect(socket.sentBinary).toEqual([]);
+    expect(ctrl.snapshot.turnBusy).toBe(false);
+    expect(ctrl.snapshot.canListen).toBe(action === 'interrupt' || action === 'model');
+    await ctrl.end();
+  });
+
+  it('does not send a video-only commit after a barge-in toggle clears voice during encoding', async () => {
+    const { ctrl, capture, socket } = await connected(true);
+    vi.mocked(capture.captureNow).mockReturnValue(new Promise(() => {}));
+    utterance(ctrl);
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    ctrl.setAutoBargeIn(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(socket.sentText).toEqual([{ type: 'media.clear', audio: true }]);
+    expect(ctrl.snapshot.canListen).toBe(true);
+    await ctrl.end();
+  });
+
+  it('uses the already uploaded sample when JPEG capture stalls and ignores a late JPEG', async () => {
+    const { ctrl, capture, socket, triggerFrame } = await connected(true);
+    triggerFrame(frame);
+    let resolve!: (f: CapturedFrame) => void;
+    vi.mocked(capture.captureNow).mockReturnValue(new Promise(r => { resolve = r; }));
+    const sent = ctrl.sendText('describe');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(commits(socket)).toEqual([expect.objectContaining({ include_video: true, text: 'describe' })]);
+    expect(await sent).toBe(true);
+    resolve(frame);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(socket.sentBinary).toHaveLength(1);
+    expect(decodeClientBinary(socket.sentBinary[0])).toMatchObject({ type: BIN_VIDEO_FRAME, ...frame });
+    expect(ctrl.snapshot.canListen).toBe(true);
+    await ctrl.end();
+  });
+
+  it('releases an unacknowledged commit without replay and accepts only a matching start or rejection', async () => {
+    const { ctrl, socket } = await connected();
+    utterance(ctrl);
+    const old = commits(socket)[0].commit_id;
+    vi.advanceTimersByTime(9999);
+    expect(ctrl.snapshot.canListen).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(ctrl.snapshot.canListen).toBe(true);
+    expect(commits(socket)).toHaveLength(1);
+    utterance(ctrl);
+    const current = commits(socket)[1].commit_id;
+    expect(current).not.toBe(old);
+    start(socket, 'old', 1, old);
+    socket.emitServerJson({ type: 'turn.error', code: 'empty_input', commit_id: old, epoch: 1, message: 'old' });
+    done(socket, 'old', 1, true, old);
+    expect(ctrl.snapshot).toMatchObject({ canListen: false, turnBusy: true, activeTurnId: null });
+    socket.emitServerJson({ type: 'turn.error', code: 'turn_busy', commit_id: current, epoch: 1, message: 'busy' });
+    expect(ctrl.snapshot).toMatchObject({ canListen: true, error: null, phase: 'listening' });
+    await ctrl.end();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps new ownership and live UI when an interrupted turn finishes at the same or higher epoch', async () => {
+    const { ctrl, socket } = await connected();
+    start(socket, 'old', 1);
+    await ctrl.sendText('replacement');
+    const id = commits(socket)[0].commit_id;
+    done(socket, 'earlier', 2, true);
+    expect(ctrl.snapshot.turnBusy).toBe(true);
+    start(socket, 'new', 3, id);
+    socket.emitServerJson({ type: 'thinking.delta', epoch: 3, text: 'working' });
+    socket.emitServerJson({ type: 'permission.request', epoch: 3, id: 'perm', name: 'tool', summary: 'test' });
+    done(socket, 'old', 3, true);
+    done(socket, 'stale', 4, true);
+    socket.emitServerJson({ type: 'turn.error', turn_id: 'old', epoch: 4, code: 'engine_error', message: 'ignored' });
+    expect(ctrl.snapshot).toMatchObject({ phase: 'thinking', epoch: 3, activeTurnId: 'new', canListen: false,
+      liveThinking: 'working', pendingPermission: { id: 'perm' }, ttfaMs: null, turnsInterrupted: 3 });
+    expect(ctrl.snapshot.transcript.at(-1)?.text).toBe('replacement');
+    socket.emitServerJson({ type: 'turn.error', turn_id: 'new', commit_id: id, epoch: 4, code: 'tts_error', message: 'speech failed' });
+    expect(ctrl.snapshot.activeTurnId).toBe('new');
+    socket.emitServerJson({ type: 'turn.error', turn_id: 'new', commit_id: id, epoch: 4, code: 'engine_error', message: 'failed' });
+    expect(ctrl.snapshot).toMatchObject({ phase: 'error', activeTurnId: null, canListen: false });
+    await ctrl.end();
+  });
+
+  it('withholds full and minimized listening hints during local drain and the entire echo tail', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const stage = new TandemCallStage();
+    const { ctrl, socket, finishPlayback } = await connected();
+    function checkBusy(phase: string) {
+      expect(ctrl.snapshot).toMatchObject({ phase, outputBusy: true, canListen: false, activeTurnId: null });
+      for (const minimized of [true, false]) {
+        Object.assign(stage, { controller: ctrl, snap: ctrl.snapshot, minimized });
+        expect(markup(stage.render())).not.toMatch(/Listening|Speak naturally|Hands-free voice detection active/);
+      }
+      utterance(ctrl);
+      expect(socket.sentBinary).toHaveLength(0);
+    }
+    start(socket, 'audio', 1);
+    socket.emitServerBinary(encodeTtsAudio(1, TTS_SAMPLE_RATE, sineInt16(480, 0.2)));
+    done(socket, 'audio', 1);
+    socket.emitServerJson({ type: 'state', state: 'listening', epoch: 1 });
+    checkBusy('speaking');
+    finishPlayback();
+    vi.advanceTimersByTime(649);
+    checkBusy('cooldown');
+    vi.advanceTimersByTime(1);
+    expect(ctrl.snapshot.canListen).toBe(true);
+    Object.assign(stage, { snap: ctrl.snapshot });
+    expect(markup(stage.render())).toContain('Speak naturally');
+    await ctrl.end();
+  });
+
+  it('clears uploaded partial speech on toggle and retains all four 100 ms barge-in chunks', async () => {
+    const { ctrl, socket } = await connected();
+    for (let i = 0; i < 3; i++) ctrl.handleMicChunk(sineInt16(1600, 0.2));
+    expect(socket.sentBinary.length).toBeGreaterThan(0);
+    ctrl.setAutoBargeIn(true);
+    expect(socket.sentText).toEqual([{ type: 'media.clear', audio: true }]);
+    expect(ctrl.snapshot.micSpeaking).toBe(false);
+    for (let i = 0; i < 8; i++) ctrl.handleMicChunk(silenceInt16(1600));
+    expect(commits(socket)).toEqual([]);
+    start(socket, 'speaking', 1);
+    socket.sentBinary.length = 0;
+    const chunks = [0.3, 0.4, 0.5, 0.6].map(amp => sineInt16(1600, amp));
+    for (const chunk of chunks) ctrl.handleMicChunk(chunk);
+    expect(socket.sentText).toContainEqual({ type: 'turn.cancel' });
+    expect(socket.sentBinary).toHaveLength(4);
+    expect(decodeClientBinary(socket.sentBinary[0])).toMatchObject({ pcm: new Uint8Array(chunks[0].buffer) });
+    ctrl.setAutoBargeIn(false);
+    expect(socket.sentText.at(-1)).toEqual({ type: 'media.clear', audio: true });
+    await ctrl.end();
+  });
+
+  it('keeps a failed draft and any newer edit, clearing only a successfully transmitted draft', async () => {
+    const { TandemCallStage } = await import('../src/chat/call-stage');
+    const { ctrl, socket } = await connected();
+    const stage = Object.assign(new TandemCallStage(), { controller: ctrl, nudgeText: 'draft' }) as unknown as {
+      sendNudge(event: Event): Promise<void>; nudgeText: string;
+    };
+    vi.spyOn(socket, 'send').mockImplementationOnce(() => { throw new Error('send failed'); });
+    await stage.sendNudge(new Event('submit'));
+    expect(stage.nudgeText).toBe('draft');
+    expect(ctrl.snapshot.canListen).toBe(true);
+    const sent = stage.sendNudge(new Event('submit'));
+    expect(stage.nudgeText).toBe('draft');
+    stage.nudgeText = 'edited';
+    await sent;
+    expect(stage.nudgeText).toBe('edited');
+    await stage.sendNudge(new Event('submit'));
+    expect(stage.nudgeText).toBe('');
+    await ctrl.end();
   });
 });

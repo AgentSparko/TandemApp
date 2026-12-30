@@ -465,7 +465,11 @@ class _TurnContext:
         self,
         *,
         epoch: int,
+        commit_id: str | None,
         model: str,
+        tts_model: str,
+        voice: str | None,
+        tts_available: bool,
         thinking: bool,
         tools_enabled: bool,
         text: str,
@@ -475,8 +479,13 @@ class _TurnContext:
         video_gen: int = 0,
     ) -> None:
         self.id = ulid()
-        self.epoch = epoch
+        self.epoch = epoch  # Immutable key for call_turns and _inflight_turns.
+        self.wire_epoch = epoch  # May advance to invalidate audio while inference continues.
+        self.commit_id = commit_id
         self.model = model
+        self.tts_model = tts_model
+        self.voice = voice
+        self.tts_available = tts_available
         self.thinking = thinking
         self.tools_enabled = tools_enabled
         self.text = text
@@ -507,6 +516,12 @@ class _TurnContext:
         self.tts_audio_s = 0.0
         self.tts_synth_s = 0.0
         self.finalized = False
+
+    def wire_identity(self) -> dict:
+        fields = {"turn_id": self.id, "epoch": self.wire_epoch}
+        if self.commit_id is not None:
+            fields["commit_id"] = self.commit_id
+        return fields
 
     def abort_tts(self, *, signal_done: bool = True) -> None:
         with self.lock:
@@ -742,6 +757,8 @@ class CallSession:
 
     def _emit_state(self, state: str, epoch: int, detail: str | None = None) -> None:
         with self.lock:
+            if self.ended or epoch != self.epoch:
+                return
             self.state = state
         ev: dict = {"type": "state", "state": state, "epoch": epoch}
         if detail:
@@ -853,17 +870,26 @@ class CallSession:
                 self._recent_turn_frames.clear()
                 self._last_consumed_video_seq = None
 
-    def _check_model(self, model: str):
-        meta, speech, ok, result = self.manager._admission(model, self.model)
-        if result["ready"]:
-            return meta, speech, ok
+    def _check_model(self, model: str, commit_id: str | None = None):
+        try:
+            meta, speech, ok, result = self.manager._admission(model, self.model)
+        except Exception as exc:                                    # noqa: BLE001
+            self.svc.log(f"[call] {self.id} model check failed: {exc!r}")
+            code, message = _call_error(status=0)
+            failure = {"code": code, "message": message}
+        else:
+            if result["ready"]:
+                return meta, speech, ok
+            message = "The call model is not ready. Retry to check availability."
+            failure = {"code": result["state"], "message": message, "availability": result}
         with self.lock:
             self._mic_buf.clear()
             self._video_ring.clear()
-        message = "The call model is not ready. Retry to check availability."
-        self._send_json({"type": "turn.error", "epoch": self.epoch, "code": result["state"],
-                         "availability": result, "model": model, "message": message})
-        self._emit_state("error", self.epoch, detail=message)
+            epoch = self.epoch
+        if commit_id is not None:
+            failure["commit_id"] = commit_id
+        self._send_json({"type": "turn.error", "epoch": epoch, "model": model, **failure})
+        self._emit_state("error", epoch, detail=message)
         return None
 
     def _update_settings(self, obj: dict) -> None:
@@ -953,21 +979,17 @@ class CallSession:
         """Abort active TTS stream and discard all queued TTS clauses for `turn`.
         Returns the session's current epoch after any bump."""
         with self.lock:
-            old_epoch = turn.epoch
+            old_epoch = turn.wire_epoch
             turn.tts_aborted = True
-            if bump_epoch and self.epoch == old_epoch:
+            if bump_epoch and self._turn_is_current_locked(turn):
                 self.epoch += 1
-                if not turn.cancel_event.is_set() and not self.ended:
-                    if self._inflight_turns.get(old_epoch) is turn:
-                        self._inflight_turns.pop(old_epoch, None)
-                        self._inflight_turns[self.epoch] = turn
-                    turn.epoch = self.epoch
+                turn.wire_epoch = self.epoch
             cur_epoch = self.epoch
             self._drain_tts_queue_locked(epoch=old_epoch, signal_done=signal_done)
             need_tts_end = turn.tts_started and not turn.tts_ended
             if need_tts_end:
                 turn.tts_ended = True
-            end_epoch = cur_epoch if bump_epoch else old_epoch
+            end_epoch = turn.wire_epoch
         turn.abort_tts(signal_done=signal_done)
         if need_tts_end and not self.ended:
             self._send_json({
@@ -1060,26 +1082,34 @@ class CallSession:
 
     # ------------------------------------------------------------------ turn initiation
     def _commit_input(self, obj: dict) -> None:
-        selection = self._check_model(self.model)
+        commit_id = obj.get("commit_id") if isinstance(obj.get("commit_id"), str) else None
+        correlation = {"commit_id": commit_id} if commit_id is not None else {}
+        text = obj["text"].strip() if isinstance(obj.get("text"), str) else ""
+        with self.lock:
+            active = self._active_turn
+            busy = active is not None and not active.cancel_event.is_set()
+            reject = busy and not text and obj.get("interrupt") is not True
+            if reject:
+                # Discard only the rejected utterance. Do not disturb ongoing inference.
+                self._mic_buf.clear()
+                self._video_ring.clear()
+                epoch = self.epoch
+        if reject:
+            self._send_json({"type": "turn.error", **correlation, "epoch": epoch,
+                             "code": "turn_busy", "message": "A turn is already in progress."})
+            return
+        if busy:
+            self.cancel_turn(emit_listening=False)
+
+        selection = self._check_model(self.model, commit_id)
         if not selection:
             return
         with self.lock:
-            self.model_meta, self.tts_model, self.tts_available = selection
-        # Barge-in if a previous turn is still active
-        prev_thread: threading.Thread | None = None
-        with self.lock:
-            if self._active_turn is not None and not self._active_turn.cancel_event.is_set():
-                prev_thread = self._turn_thread
-        if prev_thread is not None:
-            self.cancel_turn(emit_listening=False)
-            prev_thread.join(timeout=2.0)
-
-        with self.lock:
             if self.ended:
                 return
+            self.model_meta, self.tts_model, self.tts_available = selection
             pcm = bytes(self._mic_buf)
             self._mic_buf.clear()
-            text = str(obj.get("text") or "").strip() if obj.get("text") is not None else ""
             include_video = (
                 bool(obj["include_video"])
                 if "include_video" in obj and obj["include_video"] is not None
@@ -1110,6 +1140,7 @@ class CallSession:
                 self._send_json({
                     "type": "turn.error",
                     "epoch": self.epoch,
+                    **correlation,
                     "code": "empty_input",
                     "message": "commit requires audio, video frames, or text",
                 })
@@ -1118,6 +1149,10 @@ class CallSession:
             self.epoch += 1
             turn = _TurnContext(
                 epoch=self.epoch,
+                commit_id=commit_id,
+                tts_model=self.tts_model,
+                voice=self.voice,
+                tts_available=self.tts_available,
                 model=self.model,
                 thinking=thinking,
                 tools_enabled=tools_enabled,
@@ -1142,7 +1177,7 @@ class CallSession:
         return (
             not self.ended
             and not turn.cancel_event.is_set()
-            and self.epoch == turn.epoch
+            and self.epoch == turn.wire_epoch
             and self._active_turn is turn
         )
 
@@ -1325,9 +1360,35 @@ class CallSession:
         return asst_mid
 
     # ------------------------------------------------------------------ turn execution loop
+    def _finish_unstarted_turn(self, turn: _TurnContext, *, interrupted: bool) -> None:
+        """Close the wire transaction even if no user or assistant row was created."""
+        with self.lock:
+            current = self._active_turn is turn
+            if current:
+                self._active_turn = None
+            if self.ended:
+                return
+        if not interrupted:
+            code, message = _call_error()
+            self._send_json({"type": "turn.error", **turn.wire_identity(),
+                             "code": code, "message": message})
+        self._send_json({
+            "type": "turn.done", **turn.wire_identity(),
+            "status": "interrupted" if interrupted else "error",
+            "assistant_message_id": turn.assistant_message_id,
+            "text": "", "reasoning": "", "tool_calls": [],
+            "interrupted": interrupted, "ttfa_ms": None, "tts_rtf": None,
+        })
+        if current and not interrupted:
+            self._emit_state("error", turn.wire_epoch, detail=message)
+
     def _run_turn(self, turn: _TurnContext) -> None:
         try:
             self._run_turn_inner(turn)
+        except Exception as exc:                                    # noqa: BLE001
+            self.svc.log(f"[call] {self.id} turn {turn.id} failed: {exc!r}")
+            if not turn.finalized:
+                self._finish_unstarted_turn(turn, interrupted=turn.cancel_event.is_set())
         finally:
             if turn.assistant_message_id is not None and not turn.finalized:
                 try:
@@ -1373,23 +1434,7 @@ class CallSession:
 
         started = self._begin_turn_messages(conv, turn, user_display)
         if started is None:
-            with self.lock:
-                if self._active_turn is turn:
-                    self._active_turn = None
-            if not self.ended:
-                self._send_json({
-                    "type": "turn.done",
-                    "status": "interrupted",
-                    "turn_id": turn.id,
-                    "epoch": turn.epoch,
-                    "assistant_message_id": None,
-                    "text": "",
-                    "reasoning": "",
-                    "tool_calls": [],
-                    "interrupted": True,
-                    "ttfa_ms": None,
-                    "tts_rtf": None,
-                })
+            self._finish_unstarted_turn(turn, interrupted=True)
             return
         branch_before, user_mid, _placeholder_asst_mid = started
 
@@ -1403,8 +1448,7 @@ class CallSession:
         try:
             self._send_json({
                 "type": "turn.start",
-                "turn_id": turn.id,
-                "epoch": turn.epoch,
+                **turn.wire_identity(),
                 "user_message_id": user_mid,
                 "has_audio": has_audio,
                 "frames_attached": frames_attached,
@@ -1538,12 +1582,12 @@ class CallSession:
                                 if not in_thinking_state:
                                     in_thinking_state = True
                                     turn.speaking_emitted = False
-                                    self._emit_state("thinking", turn.epoch)
+                                    self._emit_state("thinking", turn.wire_epoch)
                                 step_reasoning_chunks.append(r)
                                 full_reasoning_chunks.append(r)
                                 self._send_json({
                                     "type": "thinking.delta",
-                                    "epoch": turn.epoch,
+                                    "epoch": turn.wire_epoch,
                                     "text": r,
                                 })
 
@@ -1554,12 +1598,12 @@ class CallSession:
                                         if not in_thinking_state:
                                             in_thinking_state = True
                                             turn.speaking_emitted = False
-                                            self._emit_state("thinking", turn.epoch)
+                                            self._emit_state("thinking", turn.wire_epoch)
                                         step_reasoning_chunks.append(piece)
                                         full_reasoning_chunks.append(piece)
                                         self._send_json({
                                             "type": "thinking.delta",
-                                            "epoch": turn.epoch,
+                                            "epoch": turn.wire_epoch,
                                             "text": piece,
                                         })
                                     else:
@@ -1567,7 +1611,7 @@ class CallSession:
                                         full_text_chunks.append(piece)
                                         self._send_json({
                                             "type": "assistant.delta",
-                                            "epoch": turn.epoch,
+                                            "epoch": turn.wire_epoch,
                                             "text": piece,
                                         })
                                         for clause in chunker.feed(piece):
@@ -1631,7 +1675,7 @@ class CallSession:
                         full_reasoning_chunks.append(piece)
                         self._send_json({
                             "type": "thinking.delta",
-                            "epoch": turn.epoch,
+                            "epoch": turn.wire_epoch,
                             "text": piece,
                         })
                     else:
@@ -1639,7 +1683,7 @@ class CallSession:
                         full_text_chunks.append(piece)
                         self._send_json({
                             "type": "assistant.delta",
-                            "epoch": turn.epoch,
+                            "epoch": turn.wire_epoch,
                             "text": piece,
                         })
                         for clause in chunker.feed(piece):
@@ -1693,7 +1737,7 @@ class CallSession:
                     parsed_calls.append((tc, parsed, label))
                     self._send_json({
                         "type": "tool.call",
-                        "epoch": turn.epoch,
+                        "epoch": turn.wire_epoch,
                         "call_id": tc["id"],
                         "name": name,
                         "label": label,
@@ -1703,14 +1747,14 @@ class CallSession:
                 turn.speaking_emitted = False
                 self._emit_state(
                     "tool_running",
-                    turn.epoch,
+                    turn.wire_epoch,
                     detail=parsed_calls[0][2] if parsed_calls else None,
                 )
 
                 # Speak-while-working continuity cue if the model called tools silently
                 if (
                     self.speak_tool_cues
-                    and self.tts_available
+                    and turn.tts_available
                     and not emitted_spoken_clause
                     and parsed_calls
                 ):
@@ -1736,7 +1780,7 @@ class CallSession:
                     })
                     self._send_json({
                         "type": "tool.result",
-                        "epoch": turn.epoch,
+                        "epoch": turn.wire_epoch,
                         "call_id": rec["id"],
                         "name": rec["name"],
                         "status": rec["status"],
@@ -1779,7 +1823,7 @@ class CallSession:
         # 4. Wait for queued TTS playback frames to finish streaming (unless cancelled/errored)
         interrupted = turn.cancel_event.is_set() or self.ended
         if not interrupted and error_message is None and turn.tts_queued and not turn.tts_aborted:
-            self._tts_queue.put((turn.epoch, "done", (turn, turn.tts_done_event)))
+            self._tts_queue.put((turn.wire_epoch, "done", (turn, turn.tts_done_event)))
             finished = turn.tts_done_event.wait(timeout=self.TTS_WAIT_TIMEOUT_S)
             interrupted = turn.cancel_event.is_set() or self.ended
             if not finished and not interrupted:
@@ -1861,12 +1905,11 @@ class CallSession:
             if still_current:
                 self._active_turn = None
             cur_epoch = self.epoch
-            same_epoch = (cur_epoch == turn.epoch)
 
         if error_message is not None and not interrupted:
             self._send_json({
                 "type": "turn.error",
-                "epoch": cur_epoch if cur_epoch >= turn.epoch else turn.epoch,
+                **turn.wire_identity(),
                 "code": error_code or "engine_error",
                 "message": error_message,
             })
@@ -1874,8 +1917,7 @@ class CallSession:
         turn_done_ev: dict = {
             "type": "turn.done",
             "status": turn_status,
-            "turn_id": turn.id,
-            "epoch": turn.epoch,
+            **turn.wire_identity(),
             "assistant_message_id": asst_mid,
             "text": full_text,
             "reasoning": full_reasoning,
@@ -1887,15 +1929,8 @@ class CallSession:
         if tts_error is not None:
             turn_done_ev["tts_error"] = tts_error
         self._send_json(turn_done_ev)
-        if error_message is not None and not interrupted and still_current and not self.ended:
-            self._emit_state("error", cur_epoch, detail=error_message)
-        elif (
-            (same_epoch or (tts_error is not None and still_current))
-            and not interrupted
-            and error_message is None
-            and not self.ended
-        ):
-            self._emit_state("listening", cur_epoch)
+        if still_current and not interrupted and cur_epoch == turn.wire_epoch:
+            self._emit_state("error" if error_message else "listening", cur_epoch, detail=error_message)
 
     # ------------------------------------------------------------------ request builders
     def _build_messages(
@@ -2198,7 +2233,7 @@ class CallSession:
             self._pending_perms[tc["id"]] = wait
         self._send_json({
             "type": "permission.request",
-            "epoch": turn.epoch,
+            "epoch": turn.wire_epoch,
             "id": tc["id"],
             "name": tool.name,
             "summary": label,
@@ -2289,7 +2324,7 @@ class CallSession:
     # ------------------------------------------------------------------ concurrent TTS worker
     def _enqueue_tts(self, turn: _TurnContext, clause: str) -> None:
         if (
-            not self.tts_available
+            not turn.tts_available
             or not clause
             or turn.cancel_event.is_set()
             or turn.tts_aborted
@@ -2298,7 +2333,7 @@ class CallSession:
             return
         self._ensure_tts_worker()
         turn.tts_queued = True
-        self._tts_queue.put((turn.epoch, "clause", (turn, clause)))
+        self._tts_queue.put((turn.wire_epoch, "clause", (turn, clause)))
 
     def _tts_loop(self) -> None:
         while True:
@@ -2317,7 +2352,7 @@ class CallSession:
                         self.epoch == epoch
                         and not self.ended
                         and done_turn is not None
-                        and done_turn.epoch == epoch
+                        and done_turn.wire_epoch == epoch
                         and not done_turn.tts_aborted
                         and done_turn.tts_started
                         and not done_turn.tts_ended
@@ -2349,18 +2384,16 @@ class CallSession:
                     or turn.tts_aborted
                     or self.ended
                 )
-                tts_model = self.tts_model
-                voice = self.voice
             if stale:
                 continue
 
             body: dict = {
-                "model": tts_model,
+                "model": turn.tts_model,
                 "input": clause,
                 "response_format": "wav",
             }
-            if voice:
-                body["voice"] = voice
+            if turn.voice:
+                body["voice"] = turn.voice
 
             def _on_tts_open(conn) -> None:
                 with turn.lock:
@@ -2451,11 +2484,11 @@ class CallSession:
                 self.svc.log(f"[call] {self.id} speech HTTP {exc.status} {exc.code}: {exc}")
                 msg = "Speech is unavailable. You can read the reply in the transcript."
                 turn.tts_error = msg
-                err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
+                self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                 try:
                     self._send_json({
                         "type": "turn.error",
-                        "epoch": err_epoch,
+                        **turn.wire_identity(),
                         "code": "tts_error",
                         "message": msg[:300],
                     })
@@ -2466,11 +2499,11 @@ class CallSession:
                     self.svc.log(f"[call] {self.id} TTS rejected non-audio payload: {exc}")
                     msg = "Speech playback failed. You can read the reply in the transcript."
                     turn.tts_error = msg
-                    err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
+                    self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                     try:
                         self._send_json({
                             "type": "turn.error",
-                            "epoch": err_epoch,
+                            **turn.wire_identity(),
                             "code": "tts_invalid_audio",
                             "message": msg[:300],
                         })
@@ -2481,11 +2514,11 @@ class CallSession:
                     self.svc.log(f"[call] {self.id} speech stream failed: {exc!r}")
                     msg = "Speech was interrupted. You can read the reply in the transcript."
                     turn.tts_error = msg
-                    err_epoch = self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
+                    self._abort_turn_tts(turn, bump_epoch=True, signal_done=False)
                     try:
                         self._send_json({
                             "type": "turn.error",
-                            "epoch": err_epoch,
+                            **turn.wire_identity(),
                             "code": "tts_error",
                             "message": msg,
                         })

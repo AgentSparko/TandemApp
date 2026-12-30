@@ -131,7 +131,7 @@ export interface CallCancelView {
 // ---- WebSocket JSON messages ------------------------------------------------------------------
 
 export type CallClientMsg =
-  | { type: 'input.commit'; text?: string; include_video?: boolean; thinking?: boolean; tools?: boolean }
+  | { type: 'input.commit'; commit_id?: string; interrupt?: boolean; text?: string; include_video?: boolean; thinking?: boolean; tools?: boolean }
   | { type: 'turn.cancel' }
   | {
       type: 'call.settings';
@@ -171,7 +171,7 @@ export type CallServerMsg =
       protocol_version: number;
     }
   | { type: 'state'; state: CallLiveState; epoch: number; detail?: string }
-  | { type: 'turn.start'; turn_id: string; epoch: number; user_message_id: string; has_audio: boolean; frames_attached: number }
+  | { type: 'turn.start'; commit_id?: string; turn_id: string; epoch: number; user_message_id: string; has_audio: boolean; frames_attached: number }
   | { type: 'thinking.delta'; epoch: number; text: string }
   | { type: 'tool.call'; epoch: number; call_id: string; name: string; label: string; arguments: string }
   | { type: 'permission.request'; epoch: number; id: string; name: string; summary: string; risk?: string }
@@ -181,6 +181,7 @@ export type CallServerMsg =
   | { type: 'tts.end'; epoch: number; ttfa_ms: number | null; rtf: number | null }
   | {
       type: 'turn.done';
+      commit_id?: string;
       status?: 'completed' | 'interrupted' | 'error' | 'partial';
       turn_id: string;
       epoch: number;
@@ -193,7 +194,7 @@ export type CallServerMsg =
       tts_rtf: number | null;
       tts_error?: string | null;
     }
-  | { type: 'turn.error'; epoch: number; code: string; message: string; availability?: CallAvailability; model?: string }
+  | { type: 'turn.error'; commit_id?: string; turn_id?: string; epoch: number; code: string; message: string; availability?: CallAvailability; model?: string }
   | { type: 'pong'; t?: number };
 
 // ---- Binary frame types & codecs --------------------------------------------------------------
