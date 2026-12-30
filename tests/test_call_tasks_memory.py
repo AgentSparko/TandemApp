@@ -213,7 +213,7 @@ def test_asr_original_energy_gate_and_marginal_hallucinations(live):
 
     svc.engine.post_json = transcribe
     asr = svc.calls.memory._transcribe
-    for noise in (bytes(6400), _mic_pcm(2880, 1024), _mic_pcm(2) + bytes(16000)):
+    for noise in (bytes(6400), _mic_pcm(2880, 768), _mic_pcm(2, 512) + bytes(16000)):
         assert asr(call, call.model, noise) is None
     assert not requests
 
@@ -225,7 +225,7 @@ def test_asr_original_energy_gate_and_marginal_hallucinations(live):
     assert asr(call, call.model, marginal)
     content = requests[-1]["messages"][0]["content"]
     assert "Do not answer, translate, or guess" in content[0]["text"]
-    assert base64.b64decode(content[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=3072) + bytes(12800)
+    assert base64.b64decode(content[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=5120) + bytes(12800)
     phrase = "Thank you!"
     assert asr(call, call.model, _mic_pcm())
 
@@ -312,7 +312,7 @@ def test_asr_waits_through_back_to_back_turns_and_flushes_on_end(live):
     started = threading.Event()
     held = Held()
     call._enqueue_tts = lambda *a: None
-    streams = iter([_call_stream(["First"]), held])
+    streams = iter([_call_stream(["First"]), held, *(_call_stream(["OK"]) for _ in range(3))])
     svc.engine.stream = lambda *a, **k: next(streams)
 
     def transcribe(*args, **kwargs):
@@ -332,11 +332,32 @@ def test_asr_waits_through_back_to_back_turns_and_flushes_on_end(live):
     memory.idle_delay_s = 60
     held.release.set()
     call._turn_thread.join(2)
-    assert len(memory.pending) == 2 and not started.is_set()
+    for seq in range(3, 6):
+        call._handle_binary(encode_mic_audio(seq, _mic_pcm()))
+        call._commit_input({})
+        call._turn_thread.join(2)
+    assert len(memory.pending) == 5 and not started.is_set()
     call.end()
     assert started.wait(1)
     wait_for(lambda: memory.thread is None)
-    assert len([e for e in events if e["type"] == "turn.transcript"]) == 2
+    transcripts = [e for e in events if e["type"] == "turn.transcript"]
+    assert len(transcripts) == len({e["user_message_id"] for e in transcripts}) == 5
+    assert all(e["text"] == "Transcribed" for e in transcripts)
+
+
+def test_asr_queue_evicts_oldest_by_count_and_pcm_size(live, monkeypatch):
+    svc, call, _, _ = live
+    memory = svc.calls.memory
+    memory.idle_delay_s = 60
+    pcm = _mic_pcm()
+    monkeypatch.setattr("chatd.call_memory.MAX_PENDING_TURNS", 3)
+    monkeypatch.setattr("chatd.call_memory.MAX_PENDING_PCM_BYTES", 4 * len(pcm))
+    for seq, size in enumerate((1, 1, 1, 1, 3)):
+        memory.enqueue(call, SimpleNamespace(id=seq, model=call.model, pcm=pcm * size,
+                                             started_ms=0, started_mono=0, commit_received=0))
+        if seq == 3:
+            assert [job.turn_id for job in memory.pending] == [1, 2, 3]
+    assert [job.turn_id for job in memory.pending] == [3, 4]
 
 
 def test_shutdown_wakes_deferred_asr_without_transcribing(live):

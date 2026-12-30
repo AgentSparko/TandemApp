@@ -11,9 +11,13 @@ import time
 from dataclasses import dataclass
 
 from chatd import engine
-from chatd.call_speech import analyze_pcm16, normalize_quiet_pcm16, pcm16_to_wav
+from chatd.call_speech import analyze_pcm16, is_silent_pcm16, normalize_quiet_pcm16, pcm16_to_wav
 from chatd.ids import now_ms, ulid
 from chatd.store import dumps
+
+
+MAX_PENDING_TURNS = 24
+MAX_PENDING_PCM_BYTES = 8 * 1024 * 1024
 
 
 def _words(text):
@@ -56,11 +60,14 @@ class CallMemory:
 
     def enqueue(self, call, turn):
         # Never retain an entire turn (frames, streams, etc.) in the ASR queue.
-        if len(turn.pcm) < 160 * 32:
+        if not 160 * 32 <= len(turn.pcm) <= MAX_PENDING_PCM_BYTES:
             return
         with self._wake:
-            if len(self.pending) >= 3 or self.svc.stopping.is_set():
+            if self.svc.stopping.is_set():
                 return
+            total = sum(len(job.pcm) for job in self.pending) + len(turn.pcm)
+            while len(self.pending) >= MAX_PENDING_TURNS or total > MAX_PENDING_PCM_BYTES:
+                total -= len(self.pending.popleft().pcm)
             end_ms = turn.started_ms - int((turn.started_mono - turn.commit_received) * 1000)
             self.pending.append(_Transcription(call, turn.id, turn.model, turn.pcm, end_ms))
             if not call.ended:
@@ -127,7 +134,9 @@ class CallMemory:
                 self._sock = None
                 if self._preempted:
                     continue
-                self.pending.remove(job)
+                # Enqueue may have evicted this job during the HTTP request.
+                if job in self.pending:
+                    self.pending.remove(job)
             if response and not self.svc.stopping.is_set():
                 try:
                     self._save(job, response)
@@ -137,7 +146,7 @@ class CallMemory:
 
     def _transcribe(self, call, model, pcm):
         stats = analyze_pcm16(pcm)
-        if (stats["voiced_ms"] < 200 and stats["peak"] < 0.04) or stats["rms"] < 0.0035:
+        if is_silent_pcm16(stats):
             return None
         pcm = normalize_quiet_pcm16(pcm, stats=stats)
         audio = base64.b64encode(pcm16_to_wav(pcm, sample_rate=16000, channels=1)).decode("ascii")

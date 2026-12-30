@@ -12,6 +12,8 @@ import base64
 import http.client
 import io
 import json
+import math
+import random
 import os
 import queue
 import shutil
@@ -430,8 +432,14 @@ def test_v8_to_v9_migration_and_idempotency():
 # ================================================================== 2. ClauseChunker & WAV helpers
 def test_prepare_tts_clause_preserves_terminal_punctuation():
     for text in ("Done.", "Stop!", "Ready?", "你好。", "是吗？", "好！", "Wait…",
-                 "“Ready?”", "„Fertig!“", '"Done."', "(Finished.)", "「完了。」"):
+                 "(Finished.)", "「完了。」"):
         assert _prepare_tts_clause(f"  {text}\n") == text
+
+
+def test_prepare_tts_clause_strips_quotes_before_completing_sentence():
+    assert _prepare_tts_clause("Das ist „SCENE 9: FOREST STRIPE“") == "Das ist SCENE 9: FOREST STRIPE."
+    for text in ('“Ready?”', '„Ready?“', '‚Ready?‘', '‘Ready?’', '«Ready?»', '"Ready?"'):
+        assert _prepare_tts_clause(text) == "Ready?"
 
 
 def test_prepare_tts_clause_completes_fragments():
@@ -557,14 +565,14 @@ def test_pcm16_energy_and_quiet_gain():
         rms=0.03125 * 0.9 ** 0.5, peak=0.03125, duration_ms=200, voiced_ms=180)
     assert analyze_pcm16(_mic_pcm(800), sample_rate=8000)["voiced_ms"] == 100
     assert analyze_pcm16(struct.pack("<h", -32768))["peak"] == 1
-    assert normalize_quiet_pcm16(quiet) == _mic_pcm(2880, 6144)
-    assert normalize_quiet_pcm16(quiet[:-2]) == quiet[:-2]
+    assert normalize_quiet_pcm16(quiet) == _mic_pcm(2880, 10240)
+    assert normalize_quiet_pcm16(quiet[:2559 * 2]) == quiet[:2559 * 2]
     assert normalize_quiet_pcm16(quiet, max_gain=2) == _mic_pcm(2880, 2048)
     clipped = normalize_quiet_pcm16(_mic_pcm(), max_gain=10, target_peak=2)
     assert struct.unpack_from("<h", clipped)[0] == 32767
     assert struct.unpack_from("<h", clipped, 80)[0] == -32768
     assert normalize_quiet_pcm16(_mic_pcm()) == _mic_pcm(amplitude=round(0.45 * 32768))
-    for amplitude in (64, 480, 8192, 32000):
+    for amplitude in (64, 380, 8192, 32000):
         clip = _mic_pcm(amplitude=amplitude)
         assert normalize_quiet_pcm16(clip) == clip
 
@@ -2946,6 +2954,43 @@ def _call_stream(chunks):
     return SimpleNamespace(events=events, close=lambda: None)
 
 
+def test_quiet_mic_speech_is_boosted_but_room_noise_is_ignored(tmp_path):
+    # Five syllables at 0.05x, with a brief peak and pauses between syllables.
+    samples = [round(0.05 * (5400 if i % 3200 < 1600 else 0) * math.sin(math.pi * i / 40))
+               for i in range(16000)]
+    samples[20] = round(0.05 * 23600)
+    speech = struct.pack("<16000h", *samples)
+    rng = random.Random(42)
+    noise = struct.pack("<16000h", *(rng.randint(-39, 39) for _ in samples))
+    stats = analyze_pcm16(speech)
+    assert 0.0040 < stats["rms"] < 0.0042 and 0.035 < stats["peak"] < 0.037
+    assert stats["voiced_ms"] == 500
+    room = analyze_pcm16(noise)
+    assert 0.0006 < room["rms"] < 0.0008 and room["peak"] < 0.0013
+    assert room["voiced_ms"] == 0 and normalize_quiet_pcm16(noise) == noise
+
+    svc, cid, _ = _in_process_call(tmp_path)
+    requests, events = [], []
+    svc.engine.stream = lambda body, *a, **k: requests.append(json.loads(body)) or _call_stream(["OK"])
+    svc.engine.post_json = lambda *a, **k: (503, None)
+    try:
+        session = svc.calls.by_id[svc.calls.start(cid, {})["call_id"]]
+        session._send_json = events.append
+        session._enqueue_tts = lambda *a: None
+        session._handle_binary(encode_mic_audio(1, noise))
+        session._commit_input({})
+        assert events[-2]["type"] == "turn.ignored" and events[-2]["reason"] == "silence"
+        assert not requests
+        session._handle_binary(encode_mic_audio(2, speech))
+        session._commit_input({})
+        session._turn_thread.join(3)
+        request, = requests
+        audio = request["messages"][-1]["content"][1]["input_audio"]
+        assert base64.b64decode(audio["data"])[44:] == struct.pack("<16000h", *(s * 10 for s in samples))
+    finally:
+        svc.close()
+
+
 def test_voice_gate_and_audio_first_camera_context(tmp_path):
     svc, cid, _ = _in_process_call(tmp_path)
     requests, events = [], []
@@ -2956,7 +3001,7 @@ def test_voice_gate_and_audio_first_camera_context(tmp_path):
         session = svc.calls.by_id[view["call_id"]]
         session._send_json = events.append
         session._enqueue_tts = lambda *a: None
-        for seq, pcm in enumerate((bytes(6400), _mic_pcm(2880, 1024), _mic_pcm(3200, 30)), 1):
+        for seq, pcm in enumerate((bytes(6400), _mic_pcm(2880, 768), _mic_pcm(3200, 30)), 1):
             session._handle_binary(encode_video_frame(seq, 1, 1, b"frame"))
             session._handle_binary(encode_mic_audio(seq, pcm))
             session._commit_input({"commit_id": str(seq)})
@@ -2965,7 +3010,7 @@ def test_voice_gate_and_audio_first_camera_context(tmp_path):
                 dict(type="state", state="listening", epoch=view["epoch"])]
             assert not session._mic_buf and not session._video_ring and not session._active_turn
         # A long recording can meet the voiced duration floor while the total RMS is too low.
-        session._mic_buf.extend(_mic_pcm(amplitude=512) + bytes(160000))
+        session._mic_buf.extend(_mic_pcm(amplitude=512) + bytes(320000))
         session._commit_input({})
         assert events[-2] == dict(type="turn.ignored", reason="silence", epoch=view["epoch"])
         assert not requests and not svc._messages(cid) and not svc.store.all("SELECT * FROM call_turns")
@@ -2985,7 +3030,7 @@ def test_voice_gate_and_audio_first_camera_context(tmp_path):
         assert [p["type"] for p in parts] == ["text", "input_audio", "image_url"]
         assert "only if relevant" in parts[0]["text"]
         assert second[-1]["content"][0]["text"] == "Answer the user's spoken message directly."
-        assert base64.b64decode(parts[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=6144)
+        assert base64.b64decode(parts[1]["input_audio"]["data"])[44:] == _mic_pcm(amplitude=10240)
         telemetry = session.view()["stats"]["latest_telemetry"]
         assert telemetry["audio_peak"] == telemetry["audio_rms"] == round(0.03125, 4)
         assert telemetry["audio_voiced_ms"] == 200

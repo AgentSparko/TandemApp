@@ -35,6 +35,7 @@ from chatd.call_speech import (
     _CJK_SOFT,
     _spoken_units,
     analyze_pcm16,
+    is_silent_pcm16,
     normalize_quiet_pcm16,
     pcm16_to_wav,
     raw_pcm16_chunks,
@@ -501,10 +502,13 @@ class _CallToolCtx(ToolCtx):
         self._out.append(text)
 
 
+_TTS_QUOTES = str.maketrans("", "", '„“”‚‘’«»"')
+
+
 def _prepare_tts_clause(text: str) -> str:
     """Give the speech model a sentence boundary without changing the transcript."""
-    text = text.strip().rstrip(" \t\r\n:,;-—–" + _CJK_SOFT).rstrip()
-    unquoted = text.rstrip("\"'”’“‘»«」』)）")
+    text = text.translate(_TTS_QUOTES).strip().rstrip(" \t\r\n:,;-—–" + _CJK_SOFT).rstrip()
+    unquoted = text.rstrip("\"'」』)）")
     if not text or unquoted.endswith((".", "!", "?", "。", "！", "？", "…")):
         return text
     return text + ("。" if re.fullmatch(rf"[{_CJK}]", text[-1]) else ".")
@@ -1411,8 +1415,7 @@ class CallSession:
         stats = None
         if pcm and not text:
             stats = analyze_pcm16(pcm)
-            if ((stats["voiced_ms"] < 200 and stats["peak"] < 0.04)
-                    or (stats["rms"] < 0.0035 and stats["peak"] < 0.03)):
+            if is_silent_pcm16(stats):
                 with self.lock:
                     self._video_ring.clear()
                 self._send_json({"type": "turn.ignored", "reason": "silence", "epoch": epoch,

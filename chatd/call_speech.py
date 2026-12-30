@@ -436,20 +436,25 @@ def analyze_pcm16(pcm: bytes, sample_rate: int = 16000) -> dict:
         peak = max(peak, max(frame), -min(frame))
         power = sum(s * s for s in frame)
         energy += power
-        if power >= len(frame) * (0.014 * 32768) ** 2:
+        if power >= len(frame) * (0.0045 * 32768) ** 2:
             voiced += len(frame)
     return {"rms": math.sqrt(energy / max(1, len(samples))) / 32768,
             "peak": peak / 32768, "duration_ms": len(samples) * 1000 // sample_rate,
             "voiced_ms": voiced * 1000 // sample_rate}
 
 
-def normalize_quiet_pcm16(pcm: bytes, *, target_peak: float = 0.45, max_gain: float = 6.0,
+def is_silent_pcm16(stats: dict) -> bool:
+    return ((stats["voiced_ms"] < 200 and stats["peak"] < 0.025)
+            or (stats["rms"] < 0.0025 and stats["peak"] < 0.02))
+
+
+def normalize_quiet_pcm16(pcm: bytes, *, target_peak: float = 0.45, max_gain: float = 10.0,
                           stats: dict | None = None) -> bytes:
     """Use one gain for the whole clip to preserve dynamics. Reuse pre-gate levels if supplied."""
     if stats is None:
         stats = analyze_pcm16(pcm)
     peak = stats["peak"]
-    if stats["voiced_ms"] < 180 or stats["rms"] < 0.004 or not 0.015 <= peak < 0.25:
+    if stats["voiced_ms"] < 160 or stats["rms"] < 0.0025 or not 0.012 <= peak < 0.25:
         return pcm
     gain = min(max_gain, target_peak / peak)
     if gain <= 1:
