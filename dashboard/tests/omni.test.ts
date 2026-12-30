@@ -49,6 +49,27 @@ describe('one-shot device location', () => {
 });
 
 describe('Omni & Voice', () => {
+  it('shows all five companions in Call defaults and persists only the selected companion', async () => {
+    const fetch = vi.fn(async (url: string, init: RequestInit) =>
+      Response.json(url.endsWith('settings') ? JSON.parse(String(init.body || '{"companion_id":"fox"}')) : { voices: [] }));
+    vi.stubGlobal('fetch', fetch);
+    const page = new Omni();
+    await page.load();
+    const panels = page.render().values.find(v => (v as TemplateResult)?.strings?.some(s => s.includes('Call defaults'))) as TemplateResult;
+    const field = panels.values.find(v => (v as TemplateResult)?.values?.includes('Companion')) as TemplateResult;
+    expect(field.values).toContain('companion_id');
+    const options = field.values.find(Array.isArray) as TemplateResult[];
+    expect(options.map(o => o.values)).toEqual([
+      ['shiba', false, 'Shiba puppy'], ['fox', true, 'Red fox cub'], ['kitten', false, 'Tabby kitten'],
+      ['owl', false, 'Snowy owl'], ['off', false, 'Off (waveform)'],
+    ]);
+    const change = field.values[field.strings.findIndex(s => s.endsWith('@change='))] as (e: unknown) => Promise<void>;
+    await change({ target: { value: 'off' } });
+    expect(fetch).toHaveBeenLastCalledWith('/v1/chat-app/omni/settings',
+      expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ companion_id: 'off' }) }));
+    expect(page).toMatchObject({ prefs: { companion_id: 'off' } });
+  });
+
   it('defaults to balanced with Thinking off and PATCHes each rendered turn control independently', async () => {
     const fetch = vi.fn(async (url: string, init: RequestInit) =>
       Response.json(url.endsWith('settings') ? JSON.parse(String(init.body || '{}')) : { voices: [] }));

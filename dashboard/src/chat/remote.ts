@@ -4,6 +4,7 @@
 
 import { locate, locationConsent, type LocationMode } from './call-location';
 import { apiBase } from '../api/client';
+import type { CompanionId } from './companion-types';
 import { ResumableStream } from '../lib/sse';
 import { VersionConflict, type Artifact, type ChatBackend, type ListeningPort, type PreviewReport, type SendOptions, type StreamHandler, type Subscription, type TerminalSession } from './backend';
 import type { CallCancelView, CallSessionView, CallStartOptions, CallWaiting, TurnSettings } from './call-wire';
@@ -12,6 +13,7 @@ import type { Attachment, Capabilities, ChatEvent, ChatSettings, Conversation, C
 const PREFIX = '/v1/chat-app';
 
 export interface OmniSettings extends TurnSettings {
+  companion_id?: CompanionId;
   call_mode: string;
   aec_mode: string;
   default_model: string;
@@ -65,6 +67,16 @@ export async function call<T>(path: string, init: RequestInit = {}, audio = fals
 const post = <T>(path: string, body?: unknown) => call<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 const patch = <T>(path: string, body: unknown) => call<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
 const del = (path: string) => call<void>(path, { method: 'DELETE' });
+
+// Keep rapid choices ordered across the live sheet, defaults and a reopened call.
+let companionWrite = Promise.resolve();
+export function saveOmniSettings(settings: Partial<OmniSettings>): Promise<OmniSettings> {
+  const save = () => patch<OmniSettings>('/omni/settings', settings);
+  if (!settings.companion_id) return save();
+  const result = companionWrite.then(save);
+  companionWrite = result.then(() => undefined, () => undefined);
+  return result;
+}
 
 export class RemoteChatBackend implements ChatBackend {
   readonly kind = 'remote' as const;

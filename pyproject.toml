@@ -81,6 +81,7 @@ packages = [
 "proxy.packages" = "packages"
 
 [tool.setuptools.package-data]
+chatd = ["companions/*.glb", "companions/manifest.json"]
 "chatd.ops" = ["chatd.sh"]
 proxy = ["*.json"]
 "proxy.dashboard" = ["*.html", "*.js", "*.json", "*.ico", "*.svg", "*.png", "*.webmanifest"]

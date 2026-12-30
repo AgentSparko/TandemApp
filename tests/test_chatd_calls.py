@@ -437,9 +437,16 @@ def test_prepare_tts_clause_preserves_terminal_punctuation():
 
 
 def test_prepare_tts_clause_strips_quotes_before_completing_sentence():
-    assert _prepare_tts_clause("Das ist „SCENE 9: FOREST STRIPE“") == "Das ist SCENE 9: FOREST STRIPE."
+    assert _prepare_tts_clause("Das ist „SCENE 9: FOREST STRIPE“") == "Das ist Scene 9, Forest Stripe."
     for text in ('“Ready?”', '„Ready?“', '‚Ready?‘', '‘Ready?’', '«Ready?»', '"Ready?"'):
         assert _prepare_tts_clause(text) == "Ready?"
+
+
+def test_prepare_tts_clause_normalizes_headings_but_keeps_times_and_acronyms():
+    assert _prepare_tts_clause("„SCENE 9: FOREST STRIPE“") == "Scene 9, Forest Stripe."
+    assert _prepare_tts_clause("GOLD :  ARCH:12:30  GPU DGX API!") == "Gold, Arch, 12:30 GPU DGX API!"
+    assert _prepare_tts_clause("12:30") == "12:30."
+    assert _prepare_tts_clause("AI OK USB URL CPU TTS VAD PCM") == "AI OK USB URL CPU TTS VAD PCM."
 
 
 def test_prepare_tts_clause_completes_fragments():
@@ -495,6 +502,93 @@ def test_clause_chunker_hard_flush_without_punctuation():
     clauses = ch.feed("word " * 34 + "last. ")
     assert [len(c.split()) for c in clauses] == [10, 22]
     assert ch.flush() == ["word word last."]
+
+
+def test_clause_chunker_pass_6_turn_1():
+    expected = [
+        "Ich sehe einen grünen Hintergrund mit einem weißen Quadrat und vier kleinen Quadraten unten.",
+        "Der Text oben in Anführungszeichen ist „SCENE 9: FOREST STRIPE“.",
+    ]
+    text = " ".join(expected)
+    for width in (1, 5, len(text)):
+        ch = ClauseChunker()
+        clauses = [c for i in range(0, len(text), width) for c in ch.feed(text[i:i + width])]
+        assert clauses + ch.flush() == expected
+
+
+def test_clause_chunker_pass_6_turn_3():
+    expected = [
+        "Ich empfehle das Restaurant „Trattoria Portofino“ in Berlin Mitte",
+        "und sehe oben „SCENE 9: FOREST STRIPE“.",
+    ]
+    text = " ".join(expected)
+    for width in (1, 5, len(text)):
+        ch = ClauseChunker()
+        clauses = [c for i in range(0, len(text), width) for c in ch.feed(text[i:i + width])]
+        assert clauses + ch.flush() == expected
+
+
+def test_clause_chunker_immediate_first_sentence():
+    for first, second in (("I can see it.", "It looks good."), ("Das sieht gut aus!", "Weiter so."),
+                          ("Hörst du mich?", "Ich höre dich.")):
+        ch = ClauseChunker()
+        assert ch.feed(first[:-1]) == []
+        assert ch.feed(first[-1]) == [first]
+        assert ch.feed(" " + second) + ch.flush() == [second]
+    ch = ClauseChunker()
+    assert ch.feed("The value is 3.") == []
+    assert ch.feed("14 today.") == ["The value is 3.14 today."]
+
+
+def test_clause_chunker_protects_quotes_and_short_labels():
+    for left, right in ("„“", "“”", "«»", '""'):
+        ch = ClauseChunker()
+        prefix = f"The heading reads {left}Look! Here, now; SCENE 9: FOREST STRIPE"
+        assert ch.feed(prefix + " ") == []
+        assert ch.feed("END" + right + ".") == [prefix + " END" + right + "."]
+    ch = ClauseChunker()
+    assert ch.feed("Der Titel lautet „Wie geht es dir?“") == []
+    assert ch.feed(".") == ["Der Titel lautet „Wie geht es dir?“."]
+    ch = ClauseChunker()
+    assert ch.feed("Here is the heading: SCENE 9: FOREST STRIPE.") == [
+        "Here is the heading: SCENE 9: FOREST STRIPE."]
+    label = "Here are the details you asked me for:"
+    ch = ClauseChunker()
+    assert ch.feed(label) == []
+    assert ch.feed(" next") == [label]
+    assert ClauseChunker().feed(label + "next.") == [label + "next."]
+
+
+def test_clause_chunker_dangling_limit_waits_then_backs_off():
+    ch = ClauseChunker()
+    assert ch.feed("one " * 9 + "AND ") == []
+    assert ch.feed("two three four five, more") == ["one " * 9 + "AND two three four five,"]
+    assert ch.flush() == ["more"]
+    ch = ClauseChunker()
+    assert ch.feed("one " * 7 + "mit einem WEISSEN Quadrat ohne weitere Worte ") == [
+        ("one " * 7).strip()]
+    assert ch.flush() == ["mit einem WEISSEN Quadrat ohne weitere Worte"]
+    ch = ClauseChunker()
+    assert ch.feed("We can start. ") == ["We can start."]
+    assert ch.feed("word " * 21 + "with ") == []
+    assert ch.feed("a short ending, next") == ["word " * 21 + "with a short ending,"]
+    ch = ClauseChunker()
+    assert ch.feed("one " * 9 + "and «one more short label» next") == [
+        "one " * 9 + "and «one more short label»"]
+    ch = ClauseChunker()
+    assert ch.feed("one " * 6 + "in einem sehr weißen Quadrat und vier kleinen Quadraten unten.") == [
+        "one " * 6 + "in einem sehr weißen Quadrat"]
+
+
+def test_clause_chunker_quote_limit_counts_only_quoted_units():
+    ch = ClauseChunker()
+    prefix = "The long label reads „" + "word " * 24
+    assert ch.feed(prefix) == []
+    clauses = ch.feed("more ")
+    assert clauses  # A runaway quote must not block speech indefinitely.
+    clauses += ch.feed("end“. ") + ch.flush()
+    assert " ".join(clauses) == prefix + "more end“."
+    assert clauses[-1].endswith("end“.")
 
 
 def test_short_greeting_streams_without_trailing_space():
@@ -716,6 +810,7 @@ def test_live_call_thinking_content_and_streaming_tts():
             evs, _ = ws.collect_until(lambda e: e.get("type") == "state" and e.get("state") == "listening")
             ready = next(e for e in evs if e.get("type") == "session.ready")
             assert ready["model"] == "minicpm-o-4.5"
+            assert ready["companion_id"] == info["companion_id"] == "shiba"
             assert ready["protocol_version"] == 2
             assert ready["thinking"] is True
             assert ready["tools_enabled"] is True
@@ -3624,6 +3719,23 @@ def test_voice_error_does_not_disable_streaming(tmp_path):
         svc.close()
 
 
+def test_companion_admission_with_legacy_settings_and_per_call_override(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    try:
+        svc.store.run("INSERT OR REPLACE INTO meta VALUES ('omni_settings', ?)",
+                      (json.dumps({"turn_pace": "patient"}),))
+        view = svc.calls.start(cid, {})
+        assert view["companion_id"] == "shiba" and view["turn_pace"] == "patient"
+        for choice in ("shiba", "kitten", "off", "owl"):
+            assert svc.patch_omni_settings({"companion_id": choice})["companion_id"] == choice
+        view = svc.calls.start(cid, {"companion_id": "off"})
+        session = svc.calls.by_id[view["call_id"]]
+        assert view["companion_id"] == session._session_ready_payload()["companion_id"] == "off"
+        assert svc.omni_settings()["companion_id"] == "owl"
+    finally:
+        svc.close()
+
+
 def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
     eng = _MockOmniEngine()
     url = eng.start()
@@ -3632,11 +3744,13 @@ def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
         defaults = c.ok("GET", "/omni/settings")
         assert defaults["location_mode"] == "off" and defaults["thinking_default"] is False
         assert defaults["turn_pace"] == defaults["duplex_sensitivity"] == "balanced"
+        assert defaults["companion_id"] == "shiba"
         for patch in ({"location_mode": "on"}, {"camera_default": "no"}, {"unknown": True},
+                      {"companion_id": "wolf"}, {"companion_id": None},
                       {"turn_pace": "responsive"}, {"duplex_sensitivity": "fast"}):
             assert c.call("PATCH", "/omni/settings", patch)[0] == 400
         prefs = {"default_model": "minicpm-o-4.5", "default_voice": "custom", "input_mode": "ptt",
-                 "turn_pace": "fast", "duplex_sensitivity": "responsive",
+                 "turn_pace": "fast", "duplex_sensitivity": "responsive", "companion_id": "fox",
                  "interruption_mode": "headphones", "thinking_default": False, "camera_default": False,
                  "tools_default": False, "location_mode": "ask", "preferred_mic_id": "input"}
         c.ok("PATCH", "/omni/settings", prefs)
@@ -3662,8 +3776,10 @@ def test_omni_settings_registry_preview_and_call_defaults(tmp_path):
         assert eng.speech_requests[-1]["voice"] == "custom"
         path = f"/conversations/{c.new()}/calls"
         ready = c.ok("GET", path + "/readiness")
+        assert c.call("POST", path, {"companion_id": "wolf"})[0] == 400
         view = c.call("POST", path, {})[1]
         session = c.svc.calls.by_id[view["call_id"]]
+        assert view["companion_id"] == session._session_ready_payload()["companion_id"] == "fox"
         for data in (ready, view, session._session_ready_payload()):
             assert data["voice"] == "custom" and data["voices"] == catalog
             assert "speech_streaming" in data

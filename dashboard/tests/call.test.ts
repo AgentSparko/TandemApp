@@ -433,6 +433,62 @@ function mockMediaSupport() {
 
 describe('CallSessionController state machine, tools, permissions, and barge-in', () => {
   mockMediaSupport();
+  it('keeps companion selection local through ready replies, live playback and duplex updates', async () => {
+    const { ctrl, socket, backend, audio, capture } = makeSessionRig();
+    const view = await backend.getCall('conv_01', 'call_01');
+    const admission = { ...view, companion_id: 'fox', video_enabled: false, call_mode: 'full_duplex' } as const;
+    vi.mocked(backend.startCall).mockResolvedValueOnce(admission);
+    audio.setCompanionActive = vi.fn();
+    await ctrl.start('conv_01');
+    socket.onopen?.();
+    expect(ctrl.snapshot.companionId).toBe('fox');
+    socket.emitServerJson({ ...admission, type: 'session.ready' });
+    ctrl.setCompanionActive(true);
+    expect(audio.setCompanionActive).toHaveBeenLastCalledWith(true);
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(480, 0.3)));
+    const flushes = audio.flushed, sent = socket.sentText.length;
+    ctrl.setCompanion('kitten');
+    socket.emitServerJson({ ...admission, type: 'session.ready' });
+    expect(ctrl.snapshot).toMatchObject({
+      companionId: 'kitten', callMode: 'full_duplex', assistantAudioActive: true, interruptSerial: 0,
+    });
+    ctrl.setCompanion('off');
+    expect(audio.setCompanionActive).toHaveBeenLastCalledWith(false);
+    expect(ctrl.snapshot.companionId).toBe('off');
+    expect(ctrl.playbackProbe).toBeNull();
+    expect(audio.flushed).toBe(flushes);
+    expect(socket.sentText).toHaveLength(sent);
+    expect(audio.startMic).toHaveBeenCalledOnce();
+    expect(capture.startCamera).not.toHaveBeenCalled();
+    ctrl.interrupt();
+    expect(ctrl.snapshot.interruptSerial).toBe(1);
+    await ctrl.end();
+  });
+
+  it('counts genuine interrupts independently of normal epoch advances and uses the default companion', async () => {
+    const { ctrl, socket } = makeSessionRig();
+    ctrl.interrupt();
+    await ctrl.start('conv_01', { mode: 'audio' });
+    socket.onopen?.();
+    expect(ctrl.snapshot).toMatchObject({ companionId: 'shiba', interruptSerial: 0 });
+    socket.emitServerJson({ type: 'turn.start', epoch: 1, turn_id: 'unit', user_message_id: 'msg', has_audio: true, frames_attached: 0 });
+    socket.emitServerJson({ type: 'tts.start', epoch: 2, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerBinary(encodeTtsAudio(2, TTS_SAMPLE_RATE, sineInt16(480, 0.3)));
+    expect(ctrl.snapshot).toMatchObject({ epoch: 2, interruptSerial: 0, assistantAudioActive: true });
+    const onRelease = vi.fn();
+    const unsubscribe = ctrl.subscribe(s => {
+      if (!s.assistantAudioActive) onRelease(s.interruptSerial);
+    });
+    ctrl.interrupt({ keepVadSpeech: true });
+    expect(onRelease).toHaveBeenNthCalledWith(1, 1);
+    unsubscribe();
+    socket.emitServerJson({ type: 'state', epoch: 4, state: 'thinking' });
+    expect(ctrl.snapshot).toMatchObject({ epoch: 4, interruptSerial: 1 });
+    await ctrl.end();
+    ctrl.interrupt();
+    expect(ctrl.snapshot.interruptSerial).toBe(1);
+  });
+
   it('handles full turn lifecycle: thinking -> tool -> permission -> result -> TTS -> transcript', async () => {
     const { ctrl, socket, audio, backend } = makeSessionRig();
     await ctrl.start('conv_01', { mode: 'audio', video_enabled: false });
@@ -2355,6 +2411,12 @@ function audioBrowser(initialState = 'running') {
   class Context {
     state = initialState;
     currentTime = 0;
+    getOutputTimestamp = vi.fn((): AudioTimestamp => ({}));
+    createAnalyser = vi.fn(() => ({
+      ...graphNode(), fftSize: 0, smoothingTimeConstant: 0, minDecibels: 0, maxDecibels: 0,
+      getFloatTimeDomainData: vi.fn((samples: Float32Array) => samples.fill(0.125)),
+      getFloatFrequencyData: vi.fn((bins: Float32Array) => bins.fill(-42)),
+    }));
     sampleRate = 48000;
     destination = {};
     onstatechange: (() => void) | null = null;
@@ -2571,6 +2633,191 @@ describe('Shared native-rate capture, playback and recovery', () => {
     const start = ctrl.start('conv_01');
     return { ...browser, ctrl, socket, capture, start, ctx: browser.contexts[0] };
   }
+
+  it('keeps the original 45 ms lead without a tap and detaches only the parallel tap on disable', () => {
+    const { contexts } = audioBrowser();
+    const audio = new CallAudioEngine();
+    audio.enqueuePcm(pcm);
+    const ctx = contexts[0];
+    const gain = ctx.createGain.mock.results[0].value;
+    expect(ctx.nodes[0].start).toHaveBeenCalledWith(0.045);
+    expect(ctx.createAnalyser).not.toHaveBeenCalled();
+    expect(audio.readPlaybackProbe()).toBeNull();
+    audio.setCompanionActive(true);
+    audio.setCompanionActive(true);
+    const tap = ctx.createAnalyser.mock.results[0].value;
+    expect(ctx.createAnalyser).toHaveBeenCalledOnce();
+    expect(tap).toMatchObject({ fftSize: 1024, smoothingTimeConstant: 0.15, minDecibels: -90, maxDecibels: -15 });
+    expect(gain.connect).toHaveBeenCalledWith(ctx.destination);
+    expect(gain.connect).toHaveBeenCalledWith(tap);
+    expect(tap.connect).not.toHaveBeenCalled();
+    expect(audio.readPlaybackProbe()?.inhaling).toBe(false);
+    ctx.currentTime = 0.05;
+    expect(audio.readPlaybackProbe()?.audible).toBe(true);
+    audio.setCompanionActive(false);
+    expect(gain.disconnect).toHaveBeenCalledExactlyOnceWith(tap);
+    expect(tap.disconnect).toHaveBeenCalledOnce();
+    expect(audio.readPlaybackProbe()).toBeNull();
+    expect(audio.isPlaying()).toBe(true);
+    audio.dispose();
+  });
+
+  it('aligns the 120 ms onset, contiguous audio and 45 ms underrun recovery with AEC and the device clock', () => {
+    const { contexts } = audioBrowser();
+    const onPlaybackStart = vi.fn(), onOutputLevel = vi.fn();
+    const audio = new CallAudioEngine({ onPlaybackStart, onOutputLevel });
+    const feed = vi.spyOn(audio.aec, 'feedPlayback');
+    audio.setCompanionActive(true);
+    expect(contexts).toHaveLength(0);
+    audio.enqueuePcm(pcm);
+    audio.enqueuePcm(pcm);
+    const ctx = contexts[0];
+    const tap = ctx.createAnalyser.mock.results[0].value;
+    const p = audio.readPlaybackProbe()!;
+    const { waveform, spectrum } = p;
+    expect(p).toMatchObject({ sampleRate: 48000, startAt: 0.12, audible: false, inhaling: true, inhaleProgress: 0 });
+    expect(p.endAt).toBeCloseTo(0.16);
+    expect(ctx.nodes[0].start).toHaveBeenCalledWith(0.12);
+    expect(ctx.nodes[1].start.mock.calls[0][0]).toBeCloseTo(0.14, 9);
+    expect(onOutputLevel).toHaveBeenCalledTimes(2);
+    expect(onOutputLevel.mock.calls[0][0]).toBeGreaterThan(0);
+    expect(onOutputLevel.mock.calls[0][1]).toHaveLength(12);
+    ctx.currentTime = 0.13;
+    vi.advanceTimersByTime(180);
+    expect(onPlaybackStart).toHaveBeenCalledOnce();
+    ctx.getOutputTimestamp.mockReturnValueOnce({ contextTime: 0.06, performanceTime: 10 });
+    expect(audio.readPlaybackProbe()).toMatchObject({ now: 0.06, startAt: 0.12, inhaling: true, inhaleProgress: 0.5 });
+    expect(tap.getFloatFrequencyData).toHaveBeenCalledOnce(); // Rendered ahead of device output.
+    ctx.getOutputTimestamp.mockImplementationOnce(() => { throw new Error('device unavailable'); });
+    expect(audio.readPlaybackProbe()).toBe(p);
+    expect(p).toMatchObject({ now: 0.13, audible: true, inhaling: false });
+    expect(waveform).toHaveLength(1024);
+    expect(spectrum).toHaveLength(512);
+    expect(waveform[1]).toBe(0.125);
+    expect(spectrum[4]).toBe(-42);
+    audio.setSpeakerMuted(true);
+    expect(audio.readPlaybackProbe()?.audible).toBe(false);
+    audio.setSpeakerMuted(false);
+    audio.setVolume(0);
+    expect(audio.readPlaybackProbe()?.audible).toBe(false);
+    audio.setVolume(1);
+    expect(audio.readPlaybackProbe()?.waveform).toBe(waveform);
+    expect(audio.readPlaybackProbe()?.spectrum).toBe(spectrum);
+    ctx.currentTime = 0.17; // The browser has not yet fired onended.
+    expect(audio.readPlaybackProbe()?.audible).toBe(false);
+    audio.enqueuePcm(pcm);
+    expect(ctx.nodes[2].start.mock.calls[0][0]).toBeCloseTo(0.215, 9);
+    expect(audio.readPlaybackProbe()?.inhaling).toBe(false);
+    expect(feed).toHaveBeenCalledTimes(3);
+    for (let i = 0; i < 3; i++) {
+      expect(feed.mock.calls[i][1]).toBe(TTS_SAMPLE_RATE);
+      expect(feed.mock.calls[i][2]).toBe(ctx.nodes[i].start.mock.calls[0][0]);
+    }
+    audio.dispose();
+    expect(tap.disconnect).toHaveBeenCalledOnce();
+    expect(audio.readPlaybackProbe()).toBeNull();
+  });
+
+  it('returns the rendered window nearest to the output timestamp on a delayed device', () => {
+    const { contexts } = audioBrowser();
+    const audio = new CallAudioEngine();
+    audio.setCompanionActive(true);
+    audio.enqueuePcm(new Uint8Array(sineInt16(12000, 0.3).buffer));
+    const ctx = contexts[0];
+    const tap = ctx.createAnalyser.mock.results[0].value;
+    ctx.getOutputTimestamp.mockImplementation(() => ({ contextTime: ctx.currentTime - 0.07 }));
+    ctx.currentTime = 0.14;
+    const p = audio.readPlaybackProbe()!;
+    expect(p.audible).toBe(false);
+    const { waveform, spectrum } = p;
+    tap.getFloatTimeDomainData.mockImplementation((samples: Float32Array) => samples.fill(0.5));
+    tap.getFloatFrequencyData.mockImplementation((bins: Float32Array) => bins.fill(-25));
+    ctx.currentTime = 0.2;
+    expect(audio.readPlaybackProbe()?.audible).toBe(true);
+    expect(waveform[1]).toBe(0.125);
+    expect(spectrum[4]).toBe(-42);
+    ctx.currentTime = 0.26;
+    expect(audio.readPlaybackProbe()?.waveform).toBe(waveform);
+    expect(waveform[1]).toBe(0.5);
+    expect(spectrum[4]).toBe(-25);
+    audio.dispose();
+  });
+
+  it('invalidates the reusable probe immediately on flush, suspension, interruption and disposal', () => {
+    const { contexts } = audioBrowser();
+    const audio = new CallAudioEngine();
+    audio.setCompanionActive(true);
+    audio.enqueuePcm(pcm);
+    const ctx = contexts[0];
+    ctx.currentTime = 0.125;
+    const probe = audio.readPlaybackProbe()!;
+    const before = probe.generation;
+    expect(probe.audible).toBe(true);
+    audio.flush();
+    expect(probe).toMatchObject({ generation: before + 1, audible: false, startAt: 0, endAt: 0, inhaling: false });
+    expect(audio.readPlaybackProbe()).toBe(probe);
+    ctx.change('suspended');
+    expect(probe.generation).toBe(before + 2);
+    ctx.change('running');
+    audio.enqueuePcm(pcm);
+    expect(audio.readPlaybackProbe()?.inhaling).toBe(true);
+    ctx.change('interrupted');
+    expect(probe.generation).toBe(before + 3);
+    expect(probe.inhaling).toBe(false);
+    audio.dispose();
+    expect(probe.generation).toBe(before + 4);
+  });
+
+  it('arms inhale once per TTS utterance even when the playback queue drains between chunks', async () => {
+    const { ctrl, socket, start, ctx } = realSession();
+    await start;
+    socket.onopen?.();
+    ctrl.setCompanionActive(true);
+    const offset = ctx.nodes.length;
+    socket.emitServerJson({ type: 'tts.start', epoch: 0, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.inhaling).toBe(true);
+    ctx.currentTime = 0.15;
+    ctx.nodes[offset].onended?.();
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.inhaling).toBe(false);
+    expect(ctx.nodes[offset + 1].start.mock.calls[0][0]).toBeCloseTo(0.195, 9);
+    socket.emitServerJson({ type: 'tts.end', epoch: 0, ttfa_ms: null, rtf: null });
+    ctx.currentTime = 0.3;
+    ctx.nodes[offset + 1].onended?.();
+    socket.emitServerJson({ type: 'tts.start', epoch: 0, sample_rate: TTS_SAMPLE_RATE });
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.startAt).toBeCloseTo(0.42, 9);
+    const generation = ctrl.playbackProbe!.generation;
+    ctrl.interrupt();
+    expect(ctrl.playbackProbe?.generation).toBe(generation + 1);
+    expect(ctrl.playbackProbe?.inhaling).toBe(false);
+    await ctrl.end();
+  });
+
+  it('distinguishes a duplex gap from a new speaking decision without TTS markers', async () => {
+    const { ctrl, socket, start, ctx } = realSession();
+    const view = await start;
+    socket.onopen?.();
+    socket.emitServerJson({ ...view!, type: 'session.ready', call_mode: 'full_duplex' });
+    ctrl.setCompanionActive(true);
+    socket.emitServerJson({ type: 'duplex.state', state: 'speaking', gen_epoch: 0 });
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.inhaling).toBe(true);
+    ctx.currentTime = 0.2;
+    ctx.nodes.at(-1)?.onended?.();
+    socket.emitServerJson({ type: 'duplex.unit_done', unit_seq: 1 });
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.startAt).toBeCloseTo(0.245, 9);
+    ctx.currentTime = 0.4;
+    ctx.nodes.at(-1)?.onended?.();
+    socket.emitServerJson({ type: 'duplex.state', state: 'listening', gen_epoch: 0 });
+    socket.emitServerJson({ type: 'duplex.state', state: 'speaking', gen_epoch: 0 });
+    socket.emitServerBinary(tts);
+    expect(ctrl.playbackProbe?.startAt).toBeCloseTo(0.52, 9);
+    expect(ctrl.snapshot.interruptSerial).toBe(0);
+    await ctrl.end();
+  });
 
   it('merges turn measurements, tracks the audio clock through drain and counts only resumed gaps', async () => {
     const { ctrl, socket, start, ctx } = realSession();

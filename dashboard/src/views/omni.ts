@@ -3,7 +3,8 @@ import { callModes, aecModes, turnPaces, duplexSensitivities } from '../chat/cal
 import { acquireMedia } from '../chat/call-media';
 import { customElement, state } from 'lit/decorators.js';
 import { LightElement } from '../ui/base';
-import { call, type OmniSettings } from '../chat/remote';
+import { call, saveOmniSettings, type OmniSettings } from '../chat/remote';
+import { COMPANION_OPTIONS } from '../chat/companion-types';
 import { locate } from '../chat/call-location';
 import type { CallAvailability, Voice } from '../chat/call-wire';
 
@@ -72,7 +73,7 @@ export class Omni extends LightElement {
 
   load() {
     return this.run(async () => {
-      this.prefs = { thinking_default: false, turn_pace: 'balanced', duplex_sensitivity: 'balanced',
+      this.prefs = { companion_id: 'shiba', thinking_default: false, turn_pace: 'balanced', duplex_sensitivity: 'balanced',
         ...await call<OmniSettings>(settings) };
       this.catalog = await call<Catalog>(voices);
     });
@@ -82,7 +83,7 @@ export class Omni extends LightElement {
     return this.run(async () => {
       if ('preferred_mic_id' in patch) this.stopMic();
       if ('default_model' in patch || 'preferred_speaker_id' in patch) this.stopAudio();
-      this.prefs = { ...this.prefs, ...patch, ...await call<OmniSettings>(settings, { ...post(patch), method: 'PATCH' }) };
+      this.prefs = { ...this.prefs, ...patch, ...await saveOmniSettings(patch) };
       if ('default_model' in patch || 'default_voice' in patch) {
         this.catalog = undefined;
         this.catalog = await call<Catalog>(voices);
@@ -246,6 +247,7 @@ export class Omni extends LightElement {
         <section class="panel">
           <h3 class="panel-title">Call defaults</h3>
           <div class="toolbar">
+            ${select('companion_id', 'Companion', COMPANION_OPTIONS.map(({ id, label }) => [id, label]))}
             ${select('call_mode', 'Conversation Mode', callModes)}
             ${select('aec_mode', 'Software Echo Cancellation', aecModes)}
             ${select('input_mode', 'Input', [['vad', 'VAD · Hands-free'], ['ptt', 'PTT · Hold to talk']])}

@@ -508,6 +508,10 @@ _TTS_QUOTES = str.maketrans("", "", '„“”‚‘’«»"')
 def _prepare_tts_clause(text: str) -> str:
     """Give the speech model a sentence boundary without changing the transcript."""
     text = text.translate(_TTS_QUOTES).strip().rstrip(" \t\r\n:,;-—–" + _CJK_SOFT).rstrip()
+    # OTTS can stall on uppercase headings with a colon. Keep times and short acronyms.
+    text = re.sub(r"(?<!\d):|:(?!\d)", ", ", text)
+    text = re.sub(r"\b[A-Z]{4,}\b", lambda m: m.group().capitalize(), text)
+    text = " ".join(text.split()).replace(" ,", ",")
     unquoted = text.rstrip("\"'」』)）")
     if not text or unquoted.endswith((".", "!", "?", "。", "！", "？", "…")):
         return text

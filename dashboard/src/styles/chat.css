@@ -1,3 +1,5 @@
+@import './call-companion.css';
+
 /* The Chat tab (VIS-99). Built on tokens.css: colour means state, not role. Orange is now (the
    stream cursor, the running tool, the prefill tip); cobalt is the engine's data and the warm
    cache; violet is thinking; aqua a tool that finished well; red a failure. The user's bubble is a
@@ -4316,9 +4318,11 @@ tandem-call-stage.cs-host.is-minimized {
   transform: scaleX(-1);
 }
 .cs-pip {
+  position: absolute;
+  bottom: 0;
+  left: 0;
   width: min(32%, 172px);
-  margin-top: auto;
-  align-self: start;
+  max-height: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
   border-radius: var(--ch-r);

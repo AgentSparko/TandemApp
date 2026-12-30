@@ -62,7 +62,7 @@ from chatd.runs import FLUSH_S, Run
 from chatd.store import Store, dumps
 
 OMNI_DEFAULTS = {
-    "call_mode": "turn_based", "aec_mode": "auto",
+    "call_mode": "turn_based", "aec_mode": "auto", "companion_id": "shiba",
     "default_model": "", "default_voice": "default", "input_mode": "vad",
     "interruption_mode": "speaker_safe", "thinking_default": False, "tools_default": True,
     "turn_pace": "balanced", "duplex_sensitivity": "balanced",
@@ -71,6 +71,7 @@ OMNI_DEFAULTS = {
     "share_chat_location": False, "delegation_enabled": False, "progress_mode": "important",
 }
 OMNI_MODES = {"progress_mode": ("quiet", "important", "conversational"),
+              "companion_id": ("shiba", "fox", "kitten", "owl", "off"),
               "turn_pace": ("fast", "balanced", "patient"),
               "duplex_sensitivity": ("responsive", "balanced", "patient"),
               "input_mode": ("vad", "ptt"), "interruption_mode": ("speaker_safe", "headphones"),

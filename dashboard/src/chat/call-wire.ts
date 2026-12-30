@@ -9,6 +9,7 @@
 import type { AecMode } from './call-aec';
 import type { CallMode, DuplexEvent } from './call-duplex';
 import type { LocationMode, LocationResult } from './call-location';
+import type { CompanionId } from './companion-types';
 
 export const CALL_PROTOCOL_VERSION = 2;
 
@@ -84,6 +85,7 @@ export interface CallStartOptions extends DelegationOptions, TurnSettings {
   model?: string;
   mode?: 'video' | 'audio';
   voice?: string;
+  companion_id?: CompanionId;
   thinking?: boolean;
   tools_enabled?: boolean;
   video_enabled?: boolean;
@@ -144,6 +146,7 @@ export interface CallSessionView extends DelegationOptions, TurnSettings {
   epoch: number;
   mode: 'video' | 'audio';
   voice: string | null;
+  companion_id?: CompanionId;
   thinking: boolean;
   tools_enabled: boolean;
   video_enabled: boolean;
@@ -258,6 +261,7 @@ export type CallServerMsg =
       epoch?: number;
       mode_notice?: string;
       voice?: string | null;
+      companion_id?: CompanionId;
       voices?: (string | Voice)[];
       speech_streaming?: boolean | null;
       location_mode?: LocationMode;

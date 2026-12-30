@@ -1,0 +1,102 @@
+/* A portrait in the remaining stage space. Only the animal captures gestures. */
+.cs-stage-overlays > .cs-companion-space {
+  position: relative;
+  min-height: 0;
+  flex: 1 1 0;
+  overflow: clip;
+}
+tandem-call-companion {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cs-portrait {
+  position: absolute;
+  aspect-ratio: 1;
+  transform-origin: 0 0;
+}
+.cs-pet {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  border-radius: 40%;
+  background: radial-gradient(ellipse at 52% 47%, #769dd53d, #4175c212 47%, transparent 70%);
+  cursor: pointer;
+  touch-action: manipulation;
+  pointer-events: auto;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-radius 320ms, box-shadow 320ms;
+}
+.cs-pet:focus-visible {
+  outline: 2px solid var(--cobalt-hi);
+  outline-offset: -3px;
+}
+.cs-pet::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(closest-side, #ffd28e94, #f8ac5c38 70%, transparent);
+  opacity: 0;
+  transition: opacity 380ms ease-out;
+}
+tandem-call-companion[data-petting] .cs-pet::before {
+  opacity: 1;
+  transition-duration: 120ms;
+}
+.cs-pet canvas {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  mask-image: radial-gradient(ellipse 66% 60% at 50% 39%, black 70%, transparent 100%);
+}
+tandem-call-companion[docked] .cs-pet {
+  cursor: grab;
+  touch-action: none;
+  overflow: hidden;
+  border-radius: 24%;
+  background: linear-gradient(155deg, #32445ad9, #101b2ce6 74%);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 0 0 1px #e4f2ff47, inset 0 2px 6px #bddaff21;
+}
+tandem-call-companion[docked] .cs-pet:active {
+  cursor: grabbing;
+}
+tandem-call-companion[docked] canvas {
+  mask-image: none;
+}
+tandem-call-companion[data-small] .cs-portrait,
+tandem-call-companion[data-species] .cs-acoustic,
+tandem-call-companion:not([data-species]) .cs-pet {
+  display: none;
+}
+.cs-portrait .cs-acoustic {
+  position: absolute;
+  inset: 0;
+  justify-content: center;
+  overflow: hidden;
+  padding: 0;
+}
+.cs-portrait .cs-eq {
+  width: min(172px, 100%);
+  max-height: 48%;
+  padding-inline: min(8%, 14px);
+  gap: 4%;
+}
+.cs-portrait .cs-eq-bar {
+  flex: 0 1 5px;
+}
+.cs-save-warning {
+  grid-column: 1 / -1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cs-pet, .cs-pet::before {
+    transition: none;
+  }
+}

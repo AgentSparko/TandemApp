@@ -3,8 +3,8 @@ from the wheel runs chatd. Before it, the wheel had chatd/, proxy/ and tandemapp
 ops/chatd.sh, and `tandem-node chat start` there answered 409 `no_launcher`.
 
 The installed layout is built here as a wheel lays it out (site-packages with chatd/, proxy/,
-tandemapp/ and chatd/ops/chatd.sh; a venv's bin/python): no build, no network. The real wheel
-is built and installed by tools/package_check.sh, which checks the launcher is in it, and by the
+tandemapp/ and chatd/ops/chatd.sh; a venv's bin/python). The companion test builds a small node
+wheel offline. The full wheel is built and installed by tools/package_check.sh and by the
 engine's tests/test_install_headless.py (install.sh --with-chat --app-wheel). The engine is a fake
 on a free port, chatd runs on a free port with its own data folder; the box's engine, chatd and
 agent are never addressed.
@@ -30,6 +30,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -37,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_node_chat as tnc  # noqa: E402
 from ports import free_port  # noqa: E402
-from proxy import nodechat  # noqa: E402
+from proxy import nodechat, nodeinstall  # noqa: E402
 from proxy_util import run  # noqa: E402
 
 
@@ -53,7 +55,27 @@ def test_the_wheel_carries_the_launcher():
         assert "include ops/chatd.sh" in f.read().splitlines()
     with open(os.path.join(ROOT, "tools", "package_check.sh")) as f:
         assert 'grep -q "chatd/ops/chatd.sh" "$OUT/wheel-files.txt"' in f.read()
-    return "chatd.ops = ops/chatd.sh, in the sdist, checked in the built wheel"
+
+
+def test_the_wheel_carries_companions(tmp_path):
+    """Build the node wheel from the same package-data globs setuptools uses."""
+    root = Path(ROOT)
+    shutil.copy(root / "pyproject.toml", tmp_path)
+    assets = tmp_path / "chatd" / "companions"
+    assets.mkdir(parents=True)
+    names = ("shiba.glb", "fox.glb", "kitten.glb", "owl.glb", "manifest.json")
+    for name in names:
+        source = root / "chatd" / "companions" / name
+        fixture = b"{}" if name == "manifest.json" else b"glTF" + name.encode()
+        (assets / name).write_bytes(source.read_bytes() if source.is_file() else fixture)
+    wheel = nodeinstall.build_wheel(str(tmp_path / "dist"), "1.0.0", root=str(tmp_path))
+    with zipfile.ZipFile(wheel) as archive:
+        for name in names:
+            assert archive.read("chatd/companions/" + name) == (assets / name).read_bytes()
+    manifest = (root / "MANIFEST.in").read_text().splitlines()
+    assert "recursive-include chatd/companions *.glb manifest.json" in manifest
+    check = (root / "tools" / "package_check.sh").read_text()
+    assert all(name in check for name in names) and '"chatd/companions/$asset"' in check
 
 
 def _site(d: str) -> tuple[str, str]:
@@ -82,7 +104,6 @@ def test_the_default_launcher():
         assert nodechat.default_launcher(empty) == os.path.join(empty, "ops", "chatd.sh")
     finally:
         shutil.rmtree(d, ignore_errors=True)
-    return "checkout, installed layout, neither"
 
 
 def _environ(pid: int) -> list[bytes]:
@@ -140,7 +161,6 @@ def test_a_wheel_layout_runs_chatd():
     finally:
         eng.close()
         shutil.rmtree(d, ignore_errors=True)
-    return "by hand and through TandemNode, from site-packages"
 
 
 if __name__ == "__main__":

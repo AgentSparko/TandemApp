@@ -93,6 +93,13 @@ _CJK_STRONG = "。！？"
 _CJK_SOFT = "；：，、"
 _CJK_PUNCT = _CJK_STRONG + _CJK_SOFT
 _SPOKEN_RE = re.compile(rf"([{_CJK}])|[^\s{_CJK}{_CJK_PUNCT}]+")
+_QUOTE_PAIRS = {"„": "“", "“": "”", "«": "»", '"': '"'}
+_DANGLING_WORDS = frozenset("""
+    a an the and or but of to in on at for with from by is are was were
+    der die das den dem des ein eine einem einen einer eines und oder aber mit im am
+    auf aus bei für von vom zu zum zur ist sind war wird dass als wie nicht sehr
+    weißen weißem weißer schwarzen roten blauen grünen gelben
+""".casefold().split())
 
 
 def _spoken_parts(text: str) -> Iterator[tuple[int, int]]:
@@ -143,8 +150,8 @@ def _has_incomplete_tail(text: str) -> int:
 class ClauseChunker:
     """Incrementally consumes streamed assistant `content` deltas and emits clean spoken clauses.
 
-    - Start speaking after 3 words at a natural break, or after 10 complete words.
-    - Later clauses prefer sentence boundaries from 10 words and stop at 22 words.
+    - Prefer natural breaks from 3 words initially, then from 10 words.
+    - At 10/22 words, allow extra room for a dangling word or an open quotation.
     - Suppresses fenced code blocks (```...``` / ~~~...~~~), XML/tool/thinking blocks
       (`<think>...</think>`, `<tool_call>...</tool_call>`, etc.), raw HTML/XML tags, markdown
       formatting markers, and raw URLs (replaced with clean hostnames).
@@ -155,6 +162,9 @@ class ClauseChunker:
     NEXT_MIN_WORDS = 10
     NEXT_COMMA_WORDS = 16
     NEXT_HARD_WORDS = 22
+    COLON_MIN_WORDS = 8
+    LOOKAHEAD_WORDS = 4
+    MAX_QUOTE_WORDS = 24
 
     def __init__(self) -> None:
         self.reset()
@@ -166,6 +176,7 @@ class ClauseChunker:
         self._skip_tag: str | None = None      # tag name when inside <think>/<tool_call>/...
         self._filter_carry = ""                # trailing partial fence/tag across deltas
         self._buf = ""                         # filtered text awaiting clause splitting
+        self._continued_quote: str | None = None  # only after splitting an overlong quote
 
     def feed(self, delta: str) -> list[str]:
         if not delta:
@@ -305,24 +316,61 @@ class ClauseChunker:
             clauses.append(chunk)
         return clauses
 
+    def _quote_spans(self, view: str) -> dict[int, int]:
+        """Map opening offsets to closing offsets (len(view) if still open)."""
+        spans = {}
+        start, closer = -1, self._continued_quote
+        for i, ch in enumerate(view):
+            if closer is not None:
+                if ch == closer:
+                    spans[start] = i
+                    closer = None
+            elif ch in _QUOTE_PAIRS:
+                start, closer = i, _QUOTE_PAIRS[ch]
+        if closer is not None:
+            spans[start] = len(view)
+        return spans
+
     def _split_next(self, limit: int, *, final: bool) -> str | None:
         view = self._buf[:limit]
         min_w = self.FIRST_MIN_WORDS if not self.first_emitted else self.NEXT_MIN_WORDS
         hard_w = self.FIRST_HARD_WORDS if not self.first_emitted else self.NEXT_HARD_WORDS
 
-        # 1. Scan for natural punctuation / newline boundaries in `view`
-        cut_pos = self._find_boundary(view, min_w=min_w, first=not self.first_emitted, final=final)
-        if cut_pos is None or _spoken_units(clean_speakable_text(view[:cut_pos])) > hard_w:
-            cut_pos = self._hard_boundary(view, hard_w, final=final)
-            if self.first_emitted and _spoken_units(clean_speakable_text(view)) >= self.NEXT_COMMA_WORDS:
-                comma = self._find_comma_boundary(view, min_w=self.NEXT_MIN_WORDS)
-                if comma is not None:
-                    cut_pos = comma
+        quotes = self._quote_spans(view)
+        cut_pos = soft = nearby = None
+        soft_units = 0
+        for end, kind in self._breaks(view, quotes, final=final):
+            units = _spoken_units(clean_speakable_text(view[:end]))
+            if units < min_w or (kind == ":" and units < self.COLON_MIN_WORDS):
+                continue
+            if units > hard_w:
+                nearby = end
+                break
+            if kind == "quote":
+                continue  # Only break at a bare closing quote under word-limit pressure.
+            if self.first_emitted and kind in (",", ":"):
+                if soft_units < self.NEXT_COMMA_WORDS:
+                    soft, soft_units = end, units
+                continue
+            cut_pos = end
+            break
+        if cut_pos is None:
+            if soft is not None and _spoken_units(clean_speakable_text(view)) >= self.NEXT_COMMA_WORDS:
+                cut_pos = soft
+            else:
+                cut_pos = self._hard_boundary(view, hard_w, quotes, nearby, final=final)
             if cut_pos is None:
                 if not final:
                     return None
                 cut_pos = limit
 
+        for start, close in quotes.items():
+            if start < cut_pos <= close and cut_pos < len(view):
+                if start >= 0:
+                    self._continued_quote = _QUOTE_PAIRS[view[start]]
+                break
+        else:
+            self._continued_quote = None
         cleaned = clean_speakable_text(view[:cut_pos])
         self._buf = self._buf[cut_pos:].lstrip()
         if cleaned and _HAS_WORD_RE.search(cleaned):
@@ -330,90 +378,106 @@ class ClauseChunker:
             return cleaned
         return None
 
-    @staticmethod
-    def _hard_boundary(view: str, words: int, *, final: bool) -> int | None:
-        # Keep one character of lookahead at a streaming edge. A word may
-        # continue or punctuation may arrive in the next delta.
+    def _hard_boundary(self, view: str, words: int, quotes: dict[int, int],
+                       nearby: int | None, *, final: bool) -> int | None:
+        # Track raw offsets in half-word units so mixed CJK/Latin runs stay intact.
+        limit = 2 * words
+        lookahead = limit + 2 * self.LOOKAHEAD_WORDS
         total = 0
-        prev = 0
+        ends, extra = [], []
         for end, weight in _spoken_parts(view):
             total += weight
-            if total >= 2 * words:
-                cut = prev if total > 2 * words else end
-                while cut < len(view) and view[cut] in _CJK_PUNCT + ".!?;:,」』”’":
-                    cut += 1
-                if cut == len(view) and not final:
-                    return None
-                return cut
-            prev = end
-        return None
+            if total <= limit:
+                ends.append(end)
+            elif total <= lookahead:
+                extra.append(end)
+            if total >= lookahead:
+                break
+        if total < limit:
+            return None
 
-    def _find_boundary(self, view: str, *, min_w: int, first: bool, final: bool) -> int | None:
+        cut = ends[-1]
+        for start, close in quotes.items():
+            if start < cut <= close and _spoken_units(view[start + 1:close]) <= self.MAX_QUOTE_WORDS:
+                if close == len(view):
+                    return None
+                cut = close + 1
+                break
+        while cut < len(view) and view[cut] in _CJK_PUNCT + ".!?;:,」』”’":
+            cut += 1
+        # Leave room for a partial word or punctuation arriving in the next delta.
+        if cut == len(view) and cut != nearby and not final:
+            return None
+
+        def dangling(pos: int) -> bool:
+            return view[:pos].rsplit(None, 1)[-1].casefold() in _DANGLING_WORDS
+
+        if not dangling(cut):
+            return cut
+        if nearby is not None and _spoken_units(view[:nearby]) <= words + self.LOOKAHEAD_WORDS:
+            return nearby
+        if not final and (total < lookahead or end == len(view)):
+            return None
+        if not extra:
+            return cut
+        # Back up at most three words. If all three also dangle, use the first
+        # safe word already buffered in the lookahead.
+        for pos in [*reversed(ends[-4:-1]), *extra]:
+            if dangling(pos) or any(start < pos <= close for start, close in quotes.items()):
+                continue
+            if _spoken_units(view[:pos]) >= 5:
+                return pos
+        return cut
+
+    def _breaks(self, view: str, quotes: dict[int, int], *, final: bool) -> Iterator[tuple[int, str]]:
+        """Yield sentence, soft and closing-quote boundaries in reading order."""
         n = len(view)
+        first = not self.first_emitted
+        close = quotes.get(-1, -1)
         for idx, ch in enumerate(view):
-            if ch in _CJK_STRONG or (first and ch in _CJK_SOFT):
+            if idx < close:
+                continue
+            if idx == close:
+                # The next delta can still attach punctuation outside the quote.
+                if idx + 1 == n and not final:
+                    continue
+                if idx + 1 < n and not view[idx + 1].isspace():
+                    continue
+                if idx and view[idx - 1] in ".!?;" + _CJK_STRONG:
+                    yield idx + 1, "sentence"
+                else:
+                    yield idx + 1, "quote"
+                continue
+            if idx in quotes:
+                close = quotes[idx]
+                continue
+            if ch in _CJK_PUNCT:
                 end = idx + 1
                 while end < n and view[end] in _CJK_PUNCT + "」』”’":
                     end += 1
-                if _spoken_units(clean_speakable_text(view[:end])) >= min_w:
-                    return end
+                yield end, "sentence" if ch in _CJK_STRONG else ","
                 continue
             if ch == "\n":
-                prefix = clean_speakable_text(view[:idx])
-                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
-                    return idx + 1
+                yield idx + 1, "sentence"
                 continue
-            if ch in ".!?;:":
-                nxt = view[idx + 1] if idx + 1 < n else ""
-                # A first question or exclamation can finish on the last streamed character.
-                if nxt and nxt in "\"')]}":
-                    after = view[idx + 2] if idx + 2 < n else ""
-                    if after and not after.isspace():
-                        continue
-                    if not after and not final and not (first and ch in "!?"):
-                        continue
-                    end_pos = idx + 2
-                else:
-                    if nxt and not nxt.isspace():
-                        continue
-                    if not nxt and not final and not (first and ch in "!?"):
-                        continue
-                    end_pos = idx + 1
-                if ch == ".":
-                    if idx > 0 and view[idx - 1].isdigit() and nxt.isdigit():
-                        continue
-                    if _is_abbreviation_dot(view, idx):
-                        continue
-                prefix = clean_speakable_text(view[:end_pos])
-                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
-                    return end_pos
+            if ch in ",:":
+                if idx + 1 < n and view[idx + 1].isspace():
+                    yield idx + 1, ch
                 continue
-            if first and ch == ",":
-                nxt = view[idx + 1] if idx + 1 < n else ""
-                if not nxt.isspace():
+            if ch not in ".!?;":
+                continue
+            end = idx + 1
+            if end < n and view[end] in "'])}":
+                end += 1
+            if end < n and not view[end].isspace():
+                continue
+            if ch == "." and _is_abbreviation_dot(view, idx):
+                continue
+            if end == n and not final:
+                # Speak the first sentence immediately, except for a possible decimal.
+                if not first or ch == ";" or (ch == "." and idx and view[idx - 1].isdigit()):
                     continue
-                prefix = clean_speakable_text(view[:idx + 1])
-                if _spoken_units(prefix) >= min_w and _HAS_WORD_RE.search(prefix):
-                    return idx + 1
-        return None
-
-    def _find_comma_boundary(self, view: str, *, min_w: int) -> int | None:
-        best = None
-        n = len(view)
-        for idx, ch in enumerate(view):
-            if ch != "," and ch not in _CJK_SOFT:
-                continue
-            if ch == "," and (idx + 1 == n or not view[idx + 1].isspace()):
-                continue
-            prefix = clean_speakable_text(view[:idx + 1])
-            wc = _spoken_units(prefix)
-            if wc > self.NEXT_HARD_WORDS:
-                break
-            if wc >= min_w and _HAS_WORD_RE.search(prefix):
-                best = idx + 1
-                if wc >= self.NEXT_COMMA_WORDS:
-                    return best
-        return best
+            yield end, "sentence"
 
 
 # ---------------------------------------------------------------------- WAV / PCM16 helpers

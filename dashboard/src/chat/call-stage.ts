@@ -9,6 +9,9 @@ import { LightElement } from '../ui/base';
 import type { ChatBackend } from './backend';
 import type { CallTask } from './call-wire';
 import type { CallAudioRuntime } from './call-audio-runtime';
+import './call-companion';
+import { COMPANION_OPTIONS, normalizeCompanionId, type CompanionId } from './companion-types';
+import { call, saveOmniSettings, type OmniSettings } from './remote';
 import { callModes, aecModes, turnPaces, duplexSensitivities } from './call-duplex';
 import { CallSessionController, type CallLiveTool, type CallSnapshot, type CallTranscriptTurn } from './call-session';
 import { toolLabel, type Capabilities, type ModelInfo } from './types';
@@ -108,6 +111,8 @@ export class TandemCallStage extends LightElement {
   @state() private thinkingExpanded = false;
   @state() private nudgeText = '';
   @state() private noticeDismissed = false;
+  @state() private companionWarning = false;
+  @state() private mockPrefsPending = false;
   @state() private nowMs = Date.now();
 
   private controller: CallSessionController | null = null;
@@ -115,6 +120,7 @@ export class TandemCallStage extends LightElement {
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   private startedForConv: string | null = null;
   private spaceHeld = false;
+  private choice = 0;
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -162,6 +168,7 @@ export class TandemCallStage extends LightElement {
     if (!this.backend || !this.conversationId || this.controller) return;
     this.startedForConv = this.conversationId;
     this.noticeDismissed = false;
+    this.companionWarning = this.mockPrefsPending = false;
     const ctrl = new CallSessionController({ backend: this.backend, audioRuntime: this.audioRuntime });
     this.controller = ctrl;
     this.snap = ctrl.snapshot;
@@ -175,6 +182,15 @@ export class TandemCallStage extends LightElement {
         this.querySelector?.('.cs-stage-overlays')?.scrollTo(0, 0);
       }
       this.snap = s;
+      // The in-browser mock admits calls locally, without chatd's stored defaults.
+      if (s.callId && !prev?.callId && this.backend?.kind === 'mock') {
+        this.mockPrefsPending = true;
+        void call<OmniSettings>('/omni/settings').then(settings => {
+          if (this.controller === ctrl && this.mockPrefsPending) ctrl.setCompanion(normalizeCompanionId(settings.companion_id));
+        }).catch(() => undefined).finally(() => {
+          if (this.controller === ctrl) this.mockPrefsPending = false;
+        });
+      }
       if (s.mediaNotice && s.mediaNotice !== prev?.mediaNotice) this.noticeDismissed = false;
     });
 
@@ -196,6 +212,15 @@ export class TandemCallStage extends LightElement {
     if (ctrl) {
       void ctrl.end();
     }
+  }
+
+  private chooseCompanion(ctrl: CallSessionController, id: CompanionId) {
+    this.mockPrefsPending = this.companionWarning = false;
+    ctrl.setCompanion(id);
+    const choice = ++this.choice;
+    void saveOmniSettings({ companion_id: id }).catch(() => {
+      if (this.controller === ctrl && this.choice === choice) this.companionWarning = true;
+    });
   }
 
   private syncVideoElements(): void {
@@ -354,6 +379,10 @@ export class TandemCallStage extends LightElement {
       : 'Loading the voice and vision model…';
     const activeBars = s.assistantAudioActive || s.phase === 'speaking' ? s.outputBars : s.inputBars;
     const barTone = s.assistantAudioActive || s.phase === 'speaking' ? 'out' : s.micSpeaking || s.pttActive ? 'in' : 'idle';
+    const warning = this.companionWarning ? html`<div class="cs-notice cs-notice-warn cs-save-warning" role="status">
+      Changed for this call. Couldn't save the default.
+      <button class="btn btn-ghost btn-icon" aria-label="Dismiss save warning" @click=${() => this.companionWarning = false}>${I.x()}</button>
+    </div>` : nothing;
 
     const perm = s.pendingPermission;
     const active = s.tasks.filter(t => !t.finished);
@@ -478,6 +507,7 @@ export class TandemCallStage extends LightElement {
                 · ${current.title} · ${current.elapsed_s}s
               </button>` : nothing}
               ${this.renderAudioRecovery(s)}
+              ${!this.moreOpen ? warning : nothing}
               ${waiting ? html`<div class="cs-acoustic cs-preparing" role="status">
                   <strong>Preparing your video call</strong>
                   <span>${preparing}</span>
@@ -509,16 +539,21 @@ export class TandemCallStage extends LightElement {
                   </div>`
                 : s.screenOn ? html`<div class="cs-cam-tools">Screen share</div>` : nothing}
               ${this.renderOverlayStrip(s)}
-              ${hasPip ? html`<video class="cs-pip${cameraClass}" muted playsinline autoplay aria-label="Camera preview"></video>` : nothing}
-              ${!hasVideo && !waiting ? html`<div class="cs-acoustic">
-                  <div class="cs-eq cs-eq-${barTone}" aria-hidden="true">
-                    ${activeBars.map((v) => html`<span class="cs-eq-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`)}
-                  </div>
-                  <div class="cs-acoustic-meta">
-                    <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s)}</span>
-                    <span class="cs-acoustic-sub muted">${disabled ? '' : !s.canListen ? 'Text input ready below' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : 'Hands-free voice detection active'}</span>
-                  </div>
-                </div>` : nothing}
+              ${!waiting ? html`<div class="cs-companion-space">
+                ${hasPip ? html`<video class="cs-pip${cameraClass}" muted playsinline autoplay aria-label="Camera preview"></video>` : nothing}
+                <tandem-call-companion .controller=${ctrl} .snap=${s} .docked=${hasVideo}
+                  .minimized=${this.minimized} ?hidden=${this.mockPrefsPending}
+                  .fallback=${html`<div class="cs-acoustic">
+                    <div class="cs-eq cs-eq-${barTone}" aria-hidden="true">
+                      ${activeBars.map((v) => html`<span class="cs-eq-bar" style="height:${Math.max(8, Math.round(v * 100))}%"></span>`)}
+                    </div>
+                    ${!hasVideo ? html`<div class="cs-acoustic-meta">
+                      <span class="cs-acoustic-state">${ended ? 'Call ended' : s.detail || stateLabel(s)}</span>
+                      <span class="cs-acoustic-sub muted">${disabled ? '' : !s.canListen ? 'Text input ready below' : s.inputMode === 'ptt' ? 'Hold Space or Talk to speak' : 'Hands-free voice detection active'}</span>
+                    </div>` : nothing}
+                  </div>`}>
+                </tandem-call-companion>
+              </div>` : nothing}
             </div>
 
             <div class="cs-captions-bar">
@@ -601,6 +636,9 @@ export class TandemCallStage extends LightElement {
             </select>
             <small>Applies to next reply</small>
           </label>
+          ${select('Companion', s.companionId, COMPANION_OPTIONS.map(({ id, label }) => [id, label]),
+            id => this.chooseCompanion(ctrl, id))}
+          ${warning}
           <div class="field field-block cs-location">
             <span>Location: ${{ off: 'Off', ask: 'Ask', call: 'On' }[s.locationMode]}${s.locationStatus ? ' · ' + s.locationStatus : ''}</span>
             <div class="cs-seg" role="group" aria-label="Location">

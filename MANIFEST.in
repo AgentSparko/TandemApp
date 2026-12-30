@@ -4,5 +4,6 @@ include packaging/tandemapp_build.py
 include tools/dashboard_bundle.py
 # chatd's launcher, package data of the wheel (OPS-250)
 include ops/chatd.sh
+recursive-include chatd/companions *.glb manifest.json
 # the built page with its manifest: an sdist installs without Node (OPS-246)
 graft dashboard/dist

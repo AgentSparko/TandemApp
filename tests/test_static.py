@@ -54,6 +54,7 @@ def _dist() -> str:
         "</script>")
     open(os.path.join(d, "assets", "index-3f9a1c0e.js"), "w").write("console.log(1)")
     open(os.path.join(d, "assets", "index-Bx7_kQ2d.css"), "w").write("body{}")
+    open(os.path.join(d, "assets", "owl.glb"), "wb").write(b"glTF")
     open(os.path.join(d, "favicon.svg"), "w").write("<svg/>")
     open(os.path.join(root, "secret.txt"), "w").write("outside")
     os.symlink(os.path.join(root, "secret.txt"), os.path.join(d, "link.txt"))
@@ -74,7 +75,8 @@ def test_the_redirect_and_the_placeholder():
     assert code == 200 and "text/html" in head and b"not built" in body
 
 
-def test_files_types_and_caching():
+def test_files_types_and_caching(monkeypatch):
+    monkeypatch.delenv("QSE_STATUS_PORT", raising=False)
     d = _dist()
     code, head, body = get("/dashboard/", d)
     assert code == 200 and body.startswith(b"<!doctype html>") and "Cache-Control: no-cache" in head
@@ -82,7 +84,7 @@ def test_files_types_and_caching():
     h = base64.b64encode(hashlib.sha256(inline).digest()).decode()
     csp = [ln for ln in head.split("\r\n") if ln.startswith("Content-Security-Policy: ")][0]
     assert csp == ("Content-Security-Policy: default-src 'self'; connect-src 'self'; "
-                   f"img-src 'self' data:; script-src 'self' 'sha256-{h}'; "
+                   f"img-src 'self' data: blob:; script-src 'self' 'sha256-{h}'; "
                    "style-src 'self' 'unsafe-inline'"), csp
     assert "unsafe-inline'" not in csp.split("script-src")[1].split(";")[0], "never for scripts"
     assert "X-Content-Type-Options: nosniff" in head
@@ -91,12 +93,17 @@ def test_files_types_and_caching():
         b"console.log(1)"
     code, head, _ = get("/dashboard/assets/index-Bx7_kQ2d.css?v=1", d)
     assert code == 200 and "text/css" in head and "immutable" in head
+    code, head, body = get("/dashboard/assets/owl.glb", d)
+    assert code == 200 and "Content-Type: model/gltf-binary" in head and body == b"glTF"
     code, head, _ = get("/dashboard/favicon.svg", d)
     assert code == 200 and "image/svg+xml" in head and "no-cache" in head
     code, head, body = get("/dashboard/usage/2026", d)
     assert code == 200 and b"<title>dash</title>" in body, "a client route gets the shell"
     code, _, _ = get("/dashboard/assets/missing-00000000.js", d)
     assert code == 404, "a missing asset is not the shell"
+    monkeypatch.setenv("QSE_STATUS_PORT", "8181")
+    _, head, _ = get("/dashboard/", d)
+    assert csp.replace("connect-src 'self'", "connect-src 'self' http://*:8181") in head.split("\r\n")
 
 
 def test_nothing_outside_the_directory():

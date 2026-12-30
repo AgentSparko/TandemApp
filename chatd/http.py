@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from chatd import __version__
@@ -35,11 +37,13 @@ MAX_JSON = 1 << 20
 MAX_UPLOAD = 51 * 1024 * 1024
 FILE_CHUNK = 256 * 1024
 _ID = r"([A-Za-z0-9_.:-]{1,80})"
+_COMPANIONS = {"shiba": "shiba.glb", "fox": "fox.glb", "kitten": "kitten.glb", "owl": "owl.glb"}
 
 # (method, pattern, handler name)
 ROUTES = [
     ("GET", r"/omni/settings", "omni_settings"),
     ("PATCH", r"/omni/settings", "omni_patch"),
+    ("GET", r"/omni/companions/(shiba|fox|kitten|owl)\.glb", "companion"),
     ("GET", r"/omni/voices", "voices"),
     ("POST", r"/omni/voices", "voice_create"),
     ("DELETE", r"/omni/voices/([A-Za-z0-9_-]{1,63})", "voice_delete"),
@@ -355,6 +359,19 @@ class Handler(BaseHTTPRequestHandler):
         settings = self.svc.patch_omni_settings(self._body())
         settings.pop("voice_scope", None)
         self._json(200, settings)
+
+    def r_companion(self, companion_id: str) -> None:
+        from chatd.panes import stream_etag
+        try:
+            filename = _COMPANIONS[companion_id]
+            asset = resources.files("chatd").joinpath("companions", filename)
+            with resources.as_file(asset) as path, path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                meta = {"bytes": st.st_size, "etag": stream_etag(st), "mtime": st.st_mtime,
+                        "mime": "model/gltf-binary"}
+                self._send_file(fh, meta, (("X-Content-Type-Options", "nosniff"),))
+        except (KeyError, FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            raise ApiError(404, "not_found", "Companion not found") from None
 
     def _pipeline(self, model=None):
         from chatd.calls import select_call_model

@@ -12,7 +12,7 @@ session, so the files themselves are public.
     GET /dashboard/<route>    index.html again (the app routes on the client)
 
 Fixed content types, `X-Content-Type-Options: nosniff`, the CSP of the dashboard design
-(`default-src 'self'; connect-src 'self'; img-src 'self' data:`; with QSE_STATUS_PORT the status
+(`default-src 'self'; connect-src 'self'; img-src 'self' data: blob:`; with QSE_STATUS_PORT the status
 responder's port on any host joins connect-src, OPS-175), and no path outside the
 directory: `..`, an absolute path or a symlink out of it is a 404. With no built page (no
 `index.html`), a one-paragraph placeholder says how to build or fetch it. Every answer under
@@ -30,8 +30,9 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
          ".json": "application/json", ".map": "application/json", ".svg": "image/svg+xml",
          ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon",
          ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff",
+         ".glb": "model/gltf-binary",
          ".txt": "text/plain; charset=utf-8", ".webmanifest": "application/manifest+json"}
-CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data:"
+CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:"
 # `index.html` may carry small inline scripts (the dashboard sets its theme before the first paint);
 # each is allowed by its own sha256, never by 'unsafe-inline'. Styles: Lit writes `style=`
 # attributes from templates, which a style-src without 'unsafe-inline' would silently drop.

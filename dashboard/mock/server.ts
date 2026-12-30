@@ -55,6 +55,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import type { BackendStatus, LogLevel, LogLine, ServerSystem } from '../src/api/types.ts';
 import { createChatHandler } from './chat.ts';
+import { companionAsset } from './companions.ts';
+import { isCompanionId, normalizeCompanionId } from '../src/chat/companion-types.ts';
 import { mockHosts } from './hosts.ts';
 import { dayKey } from '../src/lib/time.ts';
 import { generateYear, makeRow, rng, type LedgerRow, ENGINE_VERSION, CODE_SHA } from './generate.ts';
@@ -932,7 +934,8 @@ export function createMockMiddleware(opts: MockOptions = {}): Middleware {
       }
 
       // the fleet API (TandemApp's controller) answers under the dashboard's rule
-      const isData = (path.startsWith('/v1/dashboard/') && path !== '/v1/dashboard/session') || path.startsWith('/v1/fleet/');
+      const omni = path.startsWith('/v1/chat-app/omni/');
+      const isData = omni || (path.startsWith('/v1/dashboard/') && path !== '/v1/dashboard/session') || path.startsWith('/v1/fleet/');
       // the dashboard reads the same page under its own rule at /v1/dashboard/metrics
       const isMetrics = path === '/metrics' || path === '/v1/dashboard/metrics';
 
@@ -1007,6 +1010,31 @@ export function createMockMiddleware(opts: MockOptions = {}): Middleware {
         const open = !password && isData;
         if (!metricsOk && !open && !authed(req)) return error(res, 401, 'unauthorized', 'a session or an admin token is required');
         if (mode === 'slow') await delay(3000);
+      }
+
+      if (omni) {
+        if (path === '/v1/chat-app/omni/settings' && (req.method === 'GET' || req.method === 'PATCH')) {
+          let companion_id = normalizeCompanionId(cookies(req).qse_companion);
+          if (req.method === 'PATCH') {
+            const body = JSON.parse(await readBody(req));
+            if ('companion_id' in body) {
+              if (!isCompanionId(body.companion_id)) return error(res, 400, 'bad_request', 'Unknown companion');
+              companion_id = body.companion_id;
+              res.appendHeader('Set-Cookie', `qse_companion=${companion_id}; Path=/; HttpOnly; SameSite=Strict`);
+            }
+          }
+          return json(res, 200, { companion_id });
+        }
+        if (path === '/v1/chat-app/omni/voices' && req.method === 'GET') {
+          return json(res, 200, { voices: [], models: [], omni_models: [], model: 'mock-omni' });
+        }
+        const id = /^\/v1\/chat-app\/omni\/companions\/([a-z]+)\.glb$/.exec(path)?.[1];
+        if (!isCompanionId(id) || id === 'off' || req.method !== 'GET') return error(res, 404, 'not_found', 'No companion');
+        const { bytes, fixture } = await companionAsset(id);
+        res.writeHead(200, { 'Content-Type': 'model/gltf-binary', 'Content-Length': bytes.length,
+          'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+          ...(fixture ? { 'X-Companion-Fixture': '1' } : {}) });
+        return res.end(bytes);
       }
 
       if (isMetrics) {

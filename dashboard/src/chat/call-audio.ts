@@ -6,8 +6,24 @@ import { CallAudioRuntime, type CallAudioState } from './call-audio-runtime';
 import { acquireMedia } from './call-media';
 import { MIC_SAMPLE_RATE, TTS_SAMPLE_RATE } from './call-wire';
 import { computeMeterBars, computeRms } from './call-vad';
+import type { PlaybackProbe } from './companion-types';
 
 const MIC_FRAME_SAMPLES = Math.round(MIC_SAMPLE_RATE * 0.1); // 100 ms = 1600 samples = 3200 bytes
+const INHALE_LEAD = 0.120;
+const FFT_SIZE = 1024;
+const HISTORY_FRAMES = 16;
+
+// A bounded history for output devices that lag the Web Audio render clock.
+// Create the views once on attachment, keeping the public probe buffers stable.
+function makeProbeHistory() {
+  const stride = FFT_SIZE + FFT_SIZE / 2;
+  const storage = new Float32Array(HISTORY_FRAMES * stride);
+  return Array.from({ length: HISTORY_FRAMES }, (_, i) => ({
+    time: 0,
+    waveform: storage.subarray(i * stride, i * stride + FFT_SIZE),
+    spectrum: storage.subarray(i * stride + FFT_SIZE, (i + 1) * stride),
+  }));
+}
 
 // Inline AudioWorklet processor loaded via a short-lived Blob URL (revoked right after addModule)
 const WORKLET_NAME = 'tandem-call-mic-processor';
@@ -159,7 +175,9 @@ export interface CallAudioController {
   startMic(deviceId?: string): Promise<void>;
   stopMic(): void;
   setMicMuted(muted: boolean): void;
-  enqueuePcm(pcm: Uint8Array, sampleRate?: number): void;
+  enqueuePcm(pcm: Uint8Array, sampleRate?: number, continuation?: boolean): void;
+  readPlaybackProbe?(): PlaybackProbe | null;
+  setCompanionActive?(active: boolean): void;
   flush(): void;
   setSpeakerMuted(muted: boolean): void;
   setVolume(volume: number): void;
@@ -184,7 +202,7 @@ export class CallAudioEngine implements CallAudioController {
   private micAccumPos = 0;
 
   // TTS playback resources
-  private pending: { pcm: Uint8Array; sampleRate: number }[] = [];
+  private pending: { pcm: Uint8Array; sampleRate: number; continuation: boolean }[] = [];
   private playGain: GainNode | null = null;
   private activeNodes = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
@@ -196,6 +214,20 @@ export class CallAudioEngine implements CallAudioController {
   private outBars = new Array<number>(12).fill(0);
   private outDecayTimer: ReturnType<typeof setInterval> | null = null;
 
+  private companionActive = false;
+  private analyser: AnalyserNode | null = null;
+  private inhaleAt = -1;
+  private readonly waveform = new Float32Array(FFT_SIZE);
+  private readonly spectrum = new Float32Array(FFT_SIZE / 2);
+  private probeHistory?: ReturnType<typeof makeProbeHistory>;
+  private probeWrites = 0;
+  // The probe owns its scheduling bounds independently of the one-shot telemetry clock.
+  private readonly probe: PlaybackProbe = {
+    generation: 0, now: 0, startAt: 0, endAt: 0, sampleRate: 0,
+    audible: false, inhaling: false, inhaleProgress: 0,
+    waveform: this.waveform, spectrum: this.spectrum,
+  };
+
   constructor(
     private readonly callbacks: CallAudioCallbacks = {},
     private readonly runtime = new CallAudioRuntime(),
@@ -203,12 +235,13 @@ export class CallAudioEngine implements CallAudioController {
     runtime.onChange = (state) => {
       if (!this.contextRunning) this.resetMicSamples();
       if (state !== 'running' && this.playing) this.flush();
+      else if (state === 'blocked' || state === 'interrupted') this.resetProbe();
       if (state !== 'activating' && state !== 'running') this.pending = [];
       callbacks.onAudioState?.(state);
       if (state === 'running') {
         const queued = this.pending;
         this.pending = [];
-        for (const chunk of queued) this.enqueuePcm(chunk.pcm, chunk.sampleRate);
+        for (const chunk of queued) this.enqueuePcm(chunk.pcm, chunk.sampleRate, chunk.continuation);
       }
     };
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibility);
@@ -437,7 +470,102 @@ export class CallAudioEngine implements CallAudioController {
     if (!this.disposed) this.runtime.activateFromGesture();
   }
 
-  enqueuePcm(pcm: Uint8Array, sampleRate = TTS_SAMPLE_RATE): void {
+  setCompanionActive(active: boolean): void {
+    if (this.disposed || this.companionActive === active) return;
+    this.companionActive = active;
+    if (active) this.attachAnalyser();
+    else this.detachAnalyser();
+  }
+
+  private attachAnalyser(): void {
+    const ctx = this.runtime.context;
+    if (!this.companionActive || !this.playGain || !ctx?.createAnalyser || this.analyser) return;
+    try {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = this.probe.waveform.length;
+      analyser.smoothingTimeConstant = 0.15;
+      analyser.minDecibels = -90;
+      analyser.maxDecibels = -15;
+      if (typeof ctx.getOutputTimestamp === 'function') this.probeHistory ??= makeProbeHistory();
+      this.playGain.connect(analyser);
+      this.analyser = analyser;
+    } catch { /* Optional tap. Keep the speaker path live if analysis is unavailable. */ }
+  }
+
+  private detachAnalyser(): void {
+    if (!this.analyser) return;
+    try { this.playGain?.disconnect(this.analyser); } catch { /* already disconnected */ }
+    try { this.analyser.disconnect(); } catch { /* context closed */ }
+    this.analyser = null;
+    this.probeWrites = 0;
+    this.probe.audible = this.probe.inhaling = false;
+    this.probe.inhaleProgress = 0;
+  }
+
+  private resetProbe(): void {
+    const p = this.probe;
+    p.generation++;
+    p.startAt = p.endAt = p.inhaleProgress = 0;
+    p.audible = p.inhaling = false;
+    this.inhaleAt = -1;
+    this.probeWrites = 0;
+  }
+
+  private alignProbe(renderTime: number): void {
+    // The analyser window trails the render clock. Use its midpoint as the
+    // sample time, and select the window closest to the sound at the speaker.
+    const time = renderTime - FFT_SIZE / (2 * this.probe.sampleRate);
+    if (!this.probeHistory || time <= this.probe.now) {
+      this.probeWrites = 0;
+      return;
+    }
+    const current = this.probeHistory[this.probeWrites++ % HISTORY_FRAMES];
+    current.time = time;
+    current.waveform.set(this.waveform);
+    current.spectrum.set(this.spectrum);
+    if (!this.probe.audible) return;
+    let best = current;
+    for (let i = 0; i < Math.min(this.probeWrites, HISTORY_FRAMES); i++) {
+      const frame = this.probeHistory[i];
+      if (Math.abs(frame.time - this.probe.now) < Math.abs(best.time - this.probe.now)) best = frame;
+    }
+    if (best !== current) {
+      this.waveform.set(best.waveform);
+      this.spectrum.set(best.spectrum);
+    }
+  }
+
+  readPlaybackProbe(): PlaybackProbe | null {
+    const ctx = this.runtime.context;
+    if (!ctx || !this.analyser || this.disposed) return null;
+    const p = this.probe;
+    const renderTime = ctx.currentTime;
+    let now = renderTime;
+    try {
+      const output = ctx.getOutputTimestamp?.();
+      // Some devices report an all-zero timestamp until the first render quantum.
+      const time = output?.contextTime;
+      if (time != null && Number.isFinite(time) && (time > 0 || (time === 0 && output.performanceTime))) {
+        now = time;
+      }
+    } catch { /* Fall back to the render clock. */ }
+    p.now = now;
+    p.sampleRate = ctx.sampleRate;
+    const live = this.playing && ctx.state === 'running' && !this.speakerMuted && this.volume > 0;
+    p.inhaling = live && this.inhaleAt >= 0 && now >= this.inhaleAt && now < p.startAt;
+    p.inhaleProgress = p.inhaling ? Math.min(1, (now - this.inhaleAt) / INHALE_LEAD) : 0;
+    p.audible = live && now >= p.startAt && now < p.endAt;
+    if (live && renderTime >= p.startAt && now < p.endAt) {
+      this.analyser.getFloatTimeDomainData(this.waveform);
+      this.analyser.getFloatFrequencyData(this.spectrum);
+      this.alignProbe(renderTime);
+    } else {
+      this.probeWrites = 0;
+    }
+    return p;
+  }
+
+  enqueuePcm(pcm: Uint8Array, sampleRate = TTS_SAMPLE_RATE, continuation = false): void {
     if (pcm.byteLength < 2 || this.disposed || this.audioState === 'failed') return;
     if (this.runtime.context?.state !== 'running' || this.audioState !== 'running') {
       this.runtime.activate();
@@ -446,7 +574,7 @@ export class CallAudioEngine implements CallAudioController {
     if (!ctx || ctx.state !== 'running' || this.audioState !== 'running') {
       // Only retain this burst during the bounded resume attempt. A failed
       // activation, epoch change or interrupt discards it without claiming VAD.
-      if (this.audioState === 'activating') this.pending.push({ pcm, sampleRate });
+      if (this.audioState === 'activating') this.pending.push({ pcm, sampleRate, continuation });
       return;
     }
     const sr = Math.max(8000, Math.round(sampleRate || TTS_SAMPLE_RATE));
@@ -457,6 +585,7 @@ export class CallAudioEngine implements CallAudioController {
         gain.gain.value = this.speakerMuted ? 0 : this.volume;
         gain.connect(ctx.destination);
         this.playGain = gain;
+        this.attachAnalyser();
       }
       const buffer = ctx.createBuffer(1, floats.length, sr);
       buffer.getChannelData(0).set(floats);
@@ -474,7 +603,9 @@ export class CallAudioEngine implements CallAudioController {
         }
       };
       const now = ctx.currentTime;
-      const startAt = this.nextStartTime > now ? this.nextStartTime : now + 0.045;
+      const inhale = this.companionActive && !this.playing && !continuation;
+      const lead = inhale ? INHALE_LEAD : 0.045;
+      const startAt = this.nextStartTime > now ? this.nextStartTime : now + lead;
       node.start(startAt);
       if (!this.speakerMuted && this.volume) this.aec.feedPlayback(floats, sr, startAt);
       if (!this.contextRunning || this.audioState !== 'running') {
@@ -485,9 +616,13 @@ export class CallAudioEngine implements CallAudioController {
       if (this.nextStartTime <= now) {
         this.observeStart();
         this.burstStart = startAt;
+        this.probe.startAt = startAt;
+        this.probeWrites = 0;
+        this.inhaleAt = inhale ? now : -1;
         this.callbacks.onBurstScheduled?.(this.nextStartTime > 0);
       }
       this.nextStartTime = startAt + buffer.duration;
+      this.probe.endAt = this.nextStartTime;
     } catch {
       const wasPlaying = this.playing;
       this.flush();
@@ -525,6 +660,7 @@ export class CallAudioEngine implements CallAudioController {
 
   /** Instant (< 10 ms) barge-in flush: stops all active and queued TTS nodes synchronously. */
   flush(drained = false): void {
+    this.resetProbe();
     // At a natural drain the last samples can still be in the acoustic path.
     if (!drained) this.aec.reset();
     this.observeStart();
@@ -605,6 +741,8 @@ export class CallAudioEngine implements CallAudioController {
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibility);
     this.stopMic();
     this.flush();
+    this.detachAnalyser();
+    this.probeHistory = undefined;
     if (this.playGain) {
       try {
         this.playGain.disconnect();

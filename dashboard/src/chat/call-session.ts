@@ -8,6 +8,7 @@ import type { AecMetrics, AecMode } from './call-aec';
 import { locate, locationConsent, type LocationMode } from './call-location';
 import type { Voice } from './call-wire';
 import type { CallAudioRuntime, CallAudioState } from './call-audio-runtime';
+import { normalizeCompanionId, type CompanionId, type PlaybackProbe } from './companion-types';
 import type { ChatBackend } from './backend';
 import { CallAudioEngine, type CallAudioCallbacks, type CallAudioController, type MicState } from './call-audio';
 import { CallMediaCapture, checkMediaSupport, diagnoseMediaError, type CallCaptureController, type CapturedFrame, type MediaDeviceOption } from './call-capture';
@@ -96,6 +97,8 @@ export interface CallTelemetry {
 
 export interface CallSnapshot {
   tasks: CallTask[];
+  companionId: CompanionId;
+  interruptSerial: number;
   voice: string;
   voices: (string | Voice)[];
   speechStreaming: boolean | null;
@@ -223,6 +226,8 @@ function initialSnapshot(): CallSnapshot {
   return {
     phase: 'idle',
     tasks: [],
+    companionId: 'shiba',
+    interruptSerial: 0,
     voice: 'default', voices: [], speechStreaming: null,
     locationMode: 'off', locationStatus: '',
     availability: null,
@@ -321,7 +326,7 @@ export class CallSessionController {
   private pendingModel: string | null = null;
   private activeCommitId: string | null = null;
   private pendingCommit: { id: string; generation: number } | null = null;
-  private ttsActive = false;
+  private ttsState: 'idle' | 'starting' | 'streaming' = 'idle';
   private duplex?: DuplexUnitFramer;
   private commitGeneration = 0;
   private cancelCapture: (() => void) | null = null;
@@ -417,7 +422,7 @@ export class CallSessionController {
         const t = this.snap.telemetry;
         if (!t?.turnId) return;
         // Confirm starvation only on a subsequent burst. A final drain can precede tts.end.
-        const gap = this.ttsActive && (missedEnd || t.playbackDrainedMs != null);
+        const gap = this.ttsState !== 'idle' && (missedEnd || t.playbackDrainedMs != null);
         this.patch({ telemetry: { ...t, playbackDrainedMs: undefined,
           firstPcmScheduledMs: t.firstPcmScheduledMs ?? this.nowFn(),
           outputUnderruns: t.outputUnderruns + Number(gap) } });
@@ -473,6 +478,21 @@ export class CallSessionController {
 
   get snapshot(): CallSnapshot {
     return this.snap;
+  }
+
+  get playbackProbe(): PlaybackProbe | null {
+    return this.audio.readPlaybackProbe?.() ?? null;
+  }
+
+  setCompanionActive(active: boolean): void {
+    this.audio.setCompanionActive?.(active && this.snap.companionId !== 'off');
+  }
+
+  // Admission seeds the selection. Later session.ready replies concern media settings only.
+  setCompanion(id: CompanionId): void {
+    if (id === this.snap.companionId) return;
+    if (id === 'off') this.setCompanionActive(false);
+    this.patch({ companionId: id });
   }
 
   get mediaCapture(): CallCaptureController {
@@ -547,7 +567,7 @@ export class CallSessionController {
     this.lastOutputRms = 0;
     this.resetCooldown();
     this.recordedAssistantTurns.clear();
-    this.ttsActive = false;
+    this.ttsState = 'idle';
     this.vad.reset();
     this.vad.setSilenceEndMs(this.defaultSilenceMs);
 
@@ -654,6 +674,7 @@ export class CallSessionController {
       conversationId: view.conversation_id,
       model: view.model,
       voice: view.voice || 'default', voices: view.voices ?? [],
+      companionId: normalizeCompanionId(view.companion_id, 'shiba'),
       speechStreaming: view.speech_streaming ?? null,
       callMode: view.call_mode ?? 'turn_based', aecMode: view.aec_mode ?? 'auto',
       inputMode: view.input_mode ?? 'vad',
@@ -1023,13 +1044,17 @@ export class CallSessionController {
     if (frame.epoch > this.snap.epoch) {
       this.patch({ epoch: frame.epoch });
     }
-    this.audio.enqueuePcm(frame.pcm, frame.sampleRate);
+    // The local queue can drain between chunks of a single TTS utterance.
+    const continuation = this.ttsState === 'streaming';
+    if (this.duplex || this.ttsState === 'starting') this.ttsState = 'streaming';
+    this.audio.enqueuePcm(frame.pcm, frame.sampleRate, continuation);
   }
 
   /** Advance client epoch filter and immediately flush playback when server advances epoch. */
   private advanceEpoch(epoch: number): void {
     if (epoch > this.minValidEpoch) {
       this.minValidEpoch = epoch;
+      this.ttsState = 'idle';
       this.audio.flush();
     }
   }
@@ -1070,6 +1095,8 @@ export class CallSessionController {
           if (patch.epoch < this.minValidEpoch) return;
           this.advanceEpoch(patch.epoch);
         }
+        // Duplex has no tts.start/end. Timing-only acknowledgements preserve the utterance.
+        if ('state' in msg && msg.state && msg.state !== 'speaking') this.ttsState = 'idle';
         if (msg.type === 'duplex.context_limit') this.sendJson({ type: 'duplex.reset' });
         this.patch(patch);
         return;
@@ -1080,6 +1107,7 @@ export class CallSessionController {
         this.pendingModel = null;
         const mode = msg.call_mode ?? 'turn_based';
         if (msg.restart_duplex || !!this.duplex !== (mode === 'full_duplex')) {
+          this.ttsState = 'idle';
           this.audio.flush();
           this.vad.reset();
           this.preRoll = [];
@@ -1165,7 +1193,7 @@ export class CallSessionController {
         if (msg.commit_id !== undefined && msg.commit_id !== this.pendingCommit?.id) return;
         if (this.snap.activeTurnId !== null || this.recordedAssistantTurns.has(msg.turn_id)) return;
         this.advanceEpoch(msg.epoch);
-        this.ttsActive = false;
+        this.ttsState = 'idle';
         const typed = this.pendingUserText;
         const telemetry = this.pendingCommit ? this.snap.telemetry : undefined;
         this.activeCommitId = this.pendingCommit?.id ?? null;
@@ -1271,7 +1299,7 @@ export class CallSessionController {
       case 'tts.start': {
         if (msg.epoch < this.minValidEpoch) return;
         this.advanceEpoch(msg.epoch);
-        this.ttsActive = true;
+        this.ttsState = 'starting';
         const toolBusy = this.snap.liveTools.some((t) => t.status === 'running' || t.status === 'asking');
         this.patch({
           epoch: Math.max(this.snap.epoch, msg.epoch),
@@ -1282,7 +1310,7 @@ export class CallSessionController {
 
       case 'tts.end':
         if (msg.epoch < this.minValidEpoch) return;
-        this.ttsActive = false;
+        this.ttsState = 'idle';
         this.patch({
           ttfaMs: msg.ttfa_ms ?? this.snap.ttfaMs,
           ttsRtf: msg.rtf ?? this.snap.ttsRtf,
@@ -1324,7 +1352,7 @@ export class CallSessionController {
         const ownsPending = msg.commit_id !== undefined && msg.commit_id === this.pendingCommit?.id;
         const t = this.snap.telemetry;
         if (t && (t.turnId ? t.turnId === msg.turn_id : t.commitId === msg.commit_id)) {
-          this.ttsActive = false;
+          this.ttsState = 'idle';
           this.patch({ telemetry: { ...t, server: msg.telemetry } });
         }
         if (msg.turn_id !== this.snap.activeTurnId && !ownsPending) {
@@ -1470,9 +1498,11 @@ export class CallSessionController {
       : undefined;
     this.invalidateCommit();
     if (!this.acceptsInput) return;
+    // flush() can synchronously publish a playback change. Include the reaction in that snapshot.
+    this.snap = { ...this.snap, interruptSerial: this.snap.interruptSerial + 1 };
     this.audio.unlockPlayback?.();
     this.audio.flush();
-    this.ttsActive = false;
+    this.ttsState = 'idle';
     this.lastOutputRms = 0;
     if (opts?.keepVadSpeech) this.resetCooldown();
     if (!opts?.keepVadSpeech) {

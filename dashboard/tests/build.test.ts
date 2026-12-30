@@ -26,6 +26,28 @@ describe('dist/', () => {
       }
     }
   });
+  it.skipIf(!present)('loads Three.js and GLTFLoader only through the companion dynamic import', () => {
+    const dir = join(DIST, 'assets');
+    const js = readdirSync(dir).filter(f => f.endsWith('.js')).map(file => ({
+      file, code: readFileSync(join(dir, file), 'utf8'),
+    }));
+    const containing = (marker: string) => js.filter(chunk => chunk.code.includes(marker)).map(chunk => chunk.file);
+    const renderer = containing('TandemImage');
+    expect(renderer).toHaveLength(1);
+    expect(renderer[0]).toMatch(/^chunk-/);
+    for (const marker of ['THREE.WebGLRenderer', 'THREE.GLTFLoader']) {
+      expect(containing(marker), marker).toEqual(renderer);
+    }
+    const entry = js.filter(({ file }) => file.startsWith('app-'));
+    expect(entry).toHaveLength(1);
+    expect(entry[0].code).not.toContain(renderer[0]);
+    const stage = containing('<tandem-call-companion');
+    expect(stage).toHaveLength(1);
+    expect(stage[0]).toMatch(/^chunk-/);
+    expect(containing(renderer[0])).toEqual(stage);
+    const source = js.find(({ file }) => file === stage[0])!.code;
+    expect([...source.matchAll(/import\(['"`]\.\/([^'"`]+)['"`]\)/g)].map(m => m[1])).toContain(renderer[0]);
+  });
   it.skipIf(!present)('0.8.0: the Chat tab carries a Beta pill in the menu and in the chat header', () => {
     const files = readdirSync(join(DIST, 'assets'));
     const js = files.filter((f) => f.endsWith('.js')).map((f) => readFileSync(join(DIST, 'assets', f), 'utf8'));
