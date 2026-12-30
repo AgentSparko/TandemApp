@@ -5040,6 +5040,12 @@ tandem-call-stage.cs-host.is-minimized {
   font-size: 16px;
 }
 
+@container call (max-width: 480px) {
+  .cs-mode-badge {
+    display: none;
+  }
+}
+
 /* Compact by default, including browsers without size queries. */
 @media (min-height: 501px), (min-width: 961px) {
   @container call (min-width: 1000px) {

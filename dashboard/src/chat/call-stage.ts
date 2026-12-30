@@ -410,7 +410,7 @@ export class TandemCallStage extends LightElement {
             <span class="cs-status-dot" aria-hidden="true"></span>
             <span class="cs-status-word">${stateLabel(s)}</span>
           </span>
-          ${s.callMode === 'full_duplex' ? html`<span class="cs-badge">Full-duplex</span>` : nothing}
+          ${s.callMode === 'full_duplex' ? html`<span class="cs-badge cs-mode-badge">Full-duplex</span>` : nothing}
           ${models.length
             ? html`<label class="cs-model-wrap" title="Call model">
                 <span class="sr-only">Model</span>

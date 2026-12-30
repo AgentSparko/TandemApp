@@ -77,8 +77,6 @@ def configure(call, settings=None):
         return
     if not call.duplex:
         call._ensure_tts_worker()
-    elif restart:
-        call.epoch = 0  # A new upstream has its own generation counter.
     if settings is None:
         return  # serve_ws announces readiness and starts the receiver after the initial state.
     switched = restart and bool(old or mode == "full_duplex")
@@ -96,7 +94,8 @@ class DuplexBridge:
             path += "?" + urlencode({"model": call.model})
         # Reuse chatd's stdlib RFC 6455 client for masking, fragmentation and serialized writes.
         self.ws = WebSocket(connect(engine._conn(12), path, engine._headers()), "")
-        self.turn_epoch = call.epoch
+        self._upstream_epoch = None
+        self._interrupt_seq = None
         self.seq = 0
         self.cancel = threading.Event()
         self.jobs = queue.Queue(maxsize=16)
@@ -108,8 +107,6 @@ class DuplexBridge:
 
     def close(self):
         self.cancel.set()
-        with self.call.lock:
-            self.call.epoch = max(self.call.epoch, self.turn_epoch)
         self.ws.close()
 
     def _active(self):
@@ -173,6 +170,11 @@ class DuplexBridge:
             for wait in self.call._pending_perms.values():
                 wait["event"].set()
 
+    def begin_interrupt(self):
+        # Called under the call lock with the local epoch bump. Until the
+        # listening acknowledgement, in-flight PCM still belongs to the old turn.
+        self._interrupt_seq = self.seq
+
     def interrupt(self, reason):
         self._cancel_tools()
         self._send(1, _json(dict(type="duplex.interrupt",
@@ -225,13 +227,19 @@ class DuplexBridge:
             return
         kind, epoch, rate = _TTS.unpack_from(data)
         c = self.call
-        if kind != 3 or rate != 24000 or epoch < c.epoch:
+        if kind != 3 or rate != 24000:
             return
-        browser = c.ws
+        with c.lock:
+            if self._interrupt_seq is not None or epoch != self._upstream_epoch:
+                return
+            browser, local = c.ws, c.epoch
         if browser:
-            # Hand the original bytes to the serialized WS writer. No PCM slice or re-encoding.
+            if epoch != local:
+                data = _TTS.pack(kind, local, rate) + memoryview(data)[_TTS.size:]
             browser.ws.send(2, data, lock_timeout=browser.WRITE_LOCK_TIMEOUT_S,
-                            still_current=lambda: self._active() and epoch >= c.epoch)
+                            still_current=lambda: (self._active() and local == c.epoch
+                                                   and epoch == self._upstream_epoch
+                                                   and self._interrupt_seq is None))
 
     def event(self, event):
         if not isinstance(event, dict):
@@ -243,11 +251,34 @@ class DuplexBridge:
         elif kind not in ("duplex.tool_call", "duplex.state", "duplex.text.delta", "duplex.unit_done",
                           "duplex.context_limit", "duplex.error"):
             return
-        epoch = event.get("gen_epoch", c.epoch)
         with c.lock:
-            if not self._active() or type(epoch) is not int or epoch < c.epoch:
+            epoch = event.get("gen_epoch", self._upstream_epoch)
+            if not self._active() or (epoch is not None and (type(epoch) is not int or epoch < 0)):
                 return
-            c.epoch = epoch
+            if kind == "session.ready":
+                if self._upstream_epoch is not None:
+                    c.epoch += 1  # Session reset or new voice.
+                    self._interrupt_seq = None
+                self._upstream_epoch = epoch
+            elif epoch is not None:
+                if self._upstream_epoch is not None and epoch < self._upstream_epoch:
+                    return
+                if kind in ("duplex.state", "duplex.unit_done"):
+                    self._upstream_epoch = epoch
+                    # Older engines may acknowledge consecutive interrupts with
+                    # the same epoch. Never predict it from the local counter.
+                    # A unit submitted after the interrupt also proves the
+                    # engine has processed the ordered control frame.
+                    seq = event.get("unit_seq")
+                    if self._interrupt_seq is not None and (
+                        (kind == "duplex.state" and event.get("state") in ("listening", "paused"))
+                        or (type(seq) is int and seq > self._interrupt_seq)
+                    ):
+                        self._interrupt_seq = None
+            if self._interrupt_seq is not None and kind == "duplex.tool_call":
+                return
+            if "gen_epoch" in event:
+                event = dict(event, gen_epoch=c.epoch)
             cancel = self.cancel
             if event.get("state") in ("listening", "speaking", "tool_call", "paused"):
                 c.state = event["state"]

@@ -1182,6 +1182,9 @@ class CallSession:
         with self.lock:
             self.epoch += 1
             new_epoch = self.epoch
+            bridge = self.duplex
+            if bridge:
+                bridge.begin_interrupt()
             turns: list[_TurnContext] = list(self._inflight_turns.values())
             if self._active_turn is not None and self._active_turn not in turns:
                 turns.append(self._active_turn)
@@ -1196,7 +1199,7 @@ class CallSession:
             perms = list(self._pending_perms.values())
             self._drain_tts_queue_locked()
 
-        if bridge := self.duplex:
+        if bridge:
             bridge.interrupt(origin)
         for wait in perms:
             wait["event"].set()

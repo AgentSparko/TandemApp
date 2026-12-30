@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from proxy_util import Proxy, api_key, run
 from chatd_util import Chat
@@ -44,12 +44,17 @@ def _gateway():
                 assert not self.headers.get("Authorization")
                 assert ws_accept(self)
                 ws = WsConn(self)
+                epoch = 1
                 while msg := ws.recv():
                     op, data = msg
                     if op == 2:
                         received.put(data)
-                        ws.binary(AUDIO)
-                        ws.text(json.dumps(dict(type="duplex.unit_done", gen_epoch=1, kv_pos=91,
+                        if epoch > 1:
+                            ws.binary(AUDIO)  # Delayed old PCM must never be relabelled.
+                            ws.text(json.dumps(dict(type="duplex.state", state="speaking", gen_epoch=epoch)))
+                            ws.text(json.dumps(dict(type="duplex.text.delta", delta="OK", gen_epoch=epoch)))
+                        ws.binary(struct.pack("<BI", 3, epoch) + AUDIO[5:])
+                        ws.text(json.dumps(dict(type="duplex.unit_done", gen_epoch=epoch, kv_pos=91,
                                                 kv_max=256, prefill_ms=20, first_pcm_ms=42)))
                         continue
                     event = json.loads(data)
@@ -62,6 +67,7 @@ def _gateway():
                                                 name=name, arguments={"path": "notes.txt", **(
                                                     {"content": "new"} if name == "write_file" else {})})))
                     if event["type"] == "duplex.interrupt":
+                        epoch = 2  # Reproduce the older engine coalescing both interrupts.
                         ws.binary(AUDIO)
                         ws.text('{"type":"duplex.state","state":"listening","gen_epoch":2,"p_speak":0.1}')
                 return
@@ -164,29 +170,87 @@ def test_bridge_relay_tools_and_interrupt():
                     until("tool.result")
                 interrupt = {"type": "duplex.interrupt", "reason": "barge_in"}
                 client.send_json(interrupt)
-                assert received.get(timeout=3) == interrupt
-                events, pcm = client.collect_until(lambda e: e["type"] == "duplex.state", timeout=4)
-                assert not pcm and events[-1]["gen_epoch"] == 2
+                client.send_json(interrupt)
+                for _ in range(2):
+                    assert received.get(timeout=3) == interrupt
+                    events, pcm = client.collect_until(lambda e: e["type"] == "duplex.state", timeout=4)
+                    assert not pcm and events[-1]["state"] == "listening"
+                assert events[-1]["gen_epoch"] == 3
+                for seq in (2, 3):
+                    unit = struct.pack("<BIIII", 17, seq, 0, 32000, 0) + bytes(32000)
+                    client.send_binary(unit)
+                    assert received.get(timeout=3) == unit
+                    assert until("duplex.state")["gen_epoch"] == 3
+                    delta = until("duplex.text.delta")
+                    assert delta["delta"] == "OK" and delta["gen_epoch"] == 3
+                    assert client.recv_frame(3) == (2, struct.pack("<BI", 3, 3) + AUDIO[5:])
+                    assert until("duplex.unit_done")["gen_epoch"] == 3
                 client.send_json({"type": "duplex.reset"})
                 assert received.get(timeout=3) == {"type": "duplex.reset"}
                 client.send_json(dict(type="call.settings", call_mode="turn_based", aec_mode="off"))
                 ready = until("session.ready")
                 assert ready["call_mode"] == "turn_based" and ready["aec_mode"] == "off"
                 client.send_json(dict(type="call.settings", call_mode="full_duplex"))
-                assert until("session.ready")["call_mode"] == "full_duplex"
+                ready = until("session.ready")
+                assert ready["call_mode"] == "full_duplex"
                 assert received.get(timeout=3)["type"] == "session.update"
-                assert until("duplex.state")["gen_epoch"] == 1
+                assert until("duplex.state")["gen_epoch"] == ready["epoch"] > 3
 
 
 def test_audio_passes_same_object_to_ws_writer():
     bridge = DuplexBridge.__new__(DuplexBridge)
     writer = Mock()
-    bridge.call = SimpleNamespace(epoch=1, ws=SimpleNamespace(ws=writer, WRITE_LOCK_TIMEOUT_S=2))
+    bridge._upstream_epoch = 1
+    bridge._interrupt_seq = None
+    bridge.seq = 1
+    bridge.ws = SimpleNamespace(closed=False)
+    bridge.call = SimpleNamespace(epoch=1, lock=threading.RLock(), duplex=bridge, ended=False,
+                                  ws=SimpleNamespace(ws=writer, WRITE_LOCK_TIMEOUT_S=2))
     bridge.audio(AUDIO)
     assert writer.send.call_args.args[0] == 2 and writer.send.call_args.args[1] is AUDIO
+    current = writer.send.call_args.kwargs["still_current"]
+    assert current()
     bridge.call.epoch = 2
+    bridge.begin_interrupt()
+    assert not current()
     bridge.audio(AUDIO)
     writer.send.assert_called_once()
+
+
+def test_overlapping_interrupts_with_independent_epochs(tmp_path):
+    svc, cid, _ = _in_process_call(tmp_path)
+    try:
+        call = svc.calls.by_id[svc.calls.start(cid, {})["call_id"]]
+        with patch("chatd.call_duplex.connect"), patch("chatd.call_duplex.WebSocket"):
+            bridge = call.duplex = DuplexBridge(call)
+        bridge.ws.closed = False
+        events = []
+        call._send_json = events.append
+        call.ws = Mock()
+        call.epoch = 7
+        bridge.event(dict(type="session.ready", gen_epoch=1))
+        for _ in range(2):
+            bridge.control(dict(type="duplex.interrupt", reason="barge_in"))
+        assert call.epoch == 9
+        assert [json.loads(c.args[1])["type"] for c in bridge.ws.send.call_args_list] == [
+            "duplex.interrupt", "duplex.interrupt"]
+        bridge.audio(AUDIO)
+        call.ws.ws.send.assert_not_called()
+        for epoch in (2, 3):
+            bridge.event(dict(type="duplex.state", state="listening", gen_epoch=epoch))
+        bridge.event(dict(type="duplex.unit_done", unit_seq=1, gen_epoch=4))
+        bridge.event(dict(type="duplex.state", state="speaking", gen_epoch=3))
+        assert bridge._upstream_epoch == 4
+        bridge.event(dict(type="duplex.text.delta", delta="OK", gen_epoch=4))
+        assert [e["type"] for e in events[-4:]] == [
+            "duplex.state", "duplex.state", "duplex.unit_done", "duplex.text.delta"]
+        assert all(e["gen_epoch"] == 9 for e in events[-4:])
+        for epoch in (1, 2, 3, 4):
+            bridge.audio(struct.pack("<BI", 3, epoch) + AUDIO[5:])
+        call.ws.ws.send.assert_called_once()
+        assert call.ws.ws.send.call_args.args == (2, struct.pack("<BI", 3, 9) + AUDIO[5:])
+    finally:
+        svc.close()
 
 
 def test_unsupported_falls_back_without_changing_defaults(tmp_path):
