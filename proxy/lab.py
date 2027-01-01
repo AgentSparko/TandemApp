@@ -27,11 +27,13 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -63,7 +65,7 @@ CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: ids the Lab host serves itself or uses as a path prefix; a plugin may not take them
 RESERVED_IDS = frozenset({"status", "skills", "plugins", "lab", "host"})
-DEFAULT_REGISTRY = "https://raw.githubusercontent.com/TandemLLM/lab-plugins/main/index.json"
+DEFAULT_REGISTRY = "https://raw.githubusercontent.com/TandemLLM/TandemPlugins/main/lab/index.json"
 #: engine files no plugin may patch (the protocol's section 5.3: no shared files)
 SHARED_PATHS = ("engine/settings.py", "server/app.py", "NOTICE")
 SHARED_GLOBS = (re.compile(r"^engine/models/[^/]+/knobs\.py$"), re.compile(r"^docs/reference/"))
@@ -74,6 +76,30 @@ LAN_RE = re.compile(r"\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1
 MAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 EMAIL_FILES = ("engine/", "app/", "tests/", "lab.toml")
 MAX_BODY = 2 * 1024 * 1024
+#: `[ui] element`: the one custom element a panel registers. A tag outside this shape (uppercase, a
+#: dot, a name the page itself uses) is refused: the panel frame creates exactly this element.
+ELEMENT_RE = re.compile(r"^lab-[a-z0-9]+(?:-[a-z0-9]+)*$")
+#: environment names a plugin's [env] may not set: the loader, the interpreter, the search path, and
+#: the engine's own and the Lab's variables (a drop-in would otherwise rewrite how the engine starts)
+ENV_BLOCKED = (re.compile(r"^LD_"), re.compile(r"^PYTHON"), re.compile(r"^PATH$"),
+               re.compile(r"^QSE_"), re.compile(r"^TANDEM_"))
+#: git, for anything the Lab runs on a repository it did not write: no hook, no symlink, no submodule
+GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false")
+#: git, on the engine checkout itself: no hook (its own hooks are the user's), symlinks untouched
+GIT_SAFE_ENGINE = ("-c", "core.hooksPath=/dev/null",)
+#: a cloned plugin repository: at most this many bytes in all, and this many in one file
+MAX_CLONE_BYTES = 256 * 1024 * 1024
+MAX_FILE_BYTES = 32 * 1024 * 1024
+#: the Lab asks the registry for newer plugin versions at most this often (TANDEM_LAB_UPDATE_CHECK=off
+#: turns the check off)
+UPDATE_CHECK_S = 24 * 3600
+#: the panel files a plugin may serve: scripts, styles, data, images and fonts. Markup is not served
+#: (an .html or .svg file would run or draw in the controller's origin)
+PANEL_MIME = {".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+              ".css": "text/css; charset=utf-8", ".json": "application/json", ".map": "application/json",
+              ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+              ".webp": "image/webp", ".woff": "font/woff", ".woff2": "font/woff2",
+              ".txt": "text/plain; charset=utf-8"}
 
 
 class LabError(Exception):
@@ -278,7 +304,7 @@ def _git_apply_probe(text: str) -> dict:
         env["GIT_TERMINAL_PROMPT"] = "0"
 
         def run(flag: str) -> tuple[int, str, str]:
-            proc = subprocess.run(["git", "apply", flag, "--", path], cwd=tmp, capture_output=True,
+            proc = subprocess.run(["git", *GIT_SAFE, "apply", flag, "--", path], cwd=tmp, capture_output=True,
                                   text=True, timeout=30, check=False, env=env)
             return proc.returncode, proc.stdout or "", proc.stderr or ""
 
@@ -497,7 +523,15 @@ def validate_plugin(plugin_dir: str, *, compute: bool = False) -> dict:
                 errors.append("symlinks are not allowed in a plugin: "
                               + os.path.relpath(os.path.join(base, n), plugin_dir))
                 break
-    has_patch = any(re.fullmatch(r"engine/[^/]+\.patch", f) for f in files)
+    has_patch = False
+    patch_files_on_disk = [f for f in files if re.fullmatch(r"engine/[^/]+\.patch", f)]
+    if ID_RE.match(pid):
+        for f in patch_files_on_disk:
+            if f != f"engine/{pid}.patch":
+                errors.append(f"{f}: a plugin's patch is engine/{pid}.patch, and no other patch file")
+        has_patch = f"engine/{pid}.patch" in files
+    else:
+        has_patch = bool(patch_files_on_disk)      # the id is wrong already; the patch is reported with it
     has_ext = "engine/ext.py" in files
     has_app = "app/panel.js" in files
     if kind == "patch" and not has_patch:
@@ -508,13 +542,17 @@ def validate_plugin(plugin_dir: str, *, compute: bool = False) -> dict:
         errors.append("an app plugin needs app/panel.js")
     if kind == "mixed" and not (has_patch or has_ext or has_app):
         errors.append("a mixed plugin needs at least one of app/panel.js, engine/ext.py, engine/<id>.patch")
+    ui = manifest.get("ui") if isinstance(manifest.get("ui"), dict) else {}
+    if has_app and not ELEMENT_RE.match(str(ui.get("element") or "")):
+        errors.append("a plugin with app/panel.js needs [ui] element = \"lab-<lower-kebab-case>\"")
     for need in ("README.md", "CREDITS.md"):
         if need not in files:
             errors.append(f"{need} is required")
     patch_text = ""
     pfiles: list[str] = []
     if has_patch:
-        ppath = next(os.path.join(plugin_dir, f) for f in files if re.fullmatch(r"engine/[^/]+\.patch", f))
+        # exactly the file install and enable apply: engine/<id>.patch
+        ppath = os.path.join(plugin_dir, f"engine/{pid}.patch" if ID_RE.match(pid) else patch_files_on_disk[0])
         try:
             pfiles, patch_text = validate_patch(ppath, label=os.path.basename(ppath))
         except LabError as exc:
@@ -529,6 +567,8 @@ def validate_plugin(plugin_dir: str, *, compute: bool = False) -> dict:
     for k, v in env.items():
         if not ENV_NAME_RE.match(k):
             errors.append(f"env knob name {k!r} is not a variable name")
+        elif any(rx.match(k) for rx in ENV_BLOCKED):
+            errors.append(f"env knob {k} is reserved (LD_*, PYTHON*, PATH, QSE_*, TANDEM_*)")
         if CONTROL_RE.search(str(v)):
             errors.append(f"env knob {k} has a control character")
     if env:
@@ -714,11 +754,26 @@ def _unit_name(cfg: dict) -> str:
     return unit if unit.endswith(".service") else unit + ".service"
 
 
+#: where the engine keeps its serve.env: the checkout's ops/ first, then an installed tree's run/ops/
+SERVE_ENV_RELS = ("ops/serve.env", "run/ops/serve.env")
+
+
+def _serve_env_rel(repo: str) -> str | None:
+    """The serve.env this checkout has, as a path relative to it (None: neither place has one)."""
+    for rel in SERVE_ENV_RELS:
+        if os.path.isfile(os.path.join(repo, rel)):
+            return rel
+    return None
+
+
 def _serve_env_path(cfg: dict) -> str:
     repo = (cfg.get("engine_repo") or "").strip()
     if not repo:
         raise LabError(409, "not_configured", "engine_repo is not configured (POST /v1/dashboard/lab/config)")
-    return os.path.join(repo, "run", "serve.env")
+    rel = _serve_env_rel(repo)
+    if rel is None:
+        raise LabError(409, "serve_env", "the engine checkout has no ops/serve.env or run/ops/serve.env")
+    return os.path.join(repo, rel)
 
 
 def host_on(cfg: dict) -> bool:
@@ -765,13 +820,16 @@ def _rewrite_env_text(text: str, on: bool) -> tuple[str, bool]:
 
 
 def _serve_env_is_lab_only(repo: str) -> bool:
-    """True when the checkout's run/serve.env differs from HEAD only by the Lab host's one line
+    """True when the checkout's serve.env differs from HEAD only by the Lab host's one line
     (or not at all), so the Lab's own switch does not count as a dirty checkout."""
-    code, base = _git_raw(repo, ["show", "HEAD:run/serve.env"])
+    rel = _serve_env_rel(repo)
+    if rel is None:
+        return False
+    code, base = _git_raw(repo, ["show", f"HEAD:{rel}"])
     if code != 0:
         return False
     try:
-        with open(os.path.join(repo, "run", "serve.env"), "r", encoding="utf-8", errors="surrogateescape") as fh:
+        with open(os.path.join(repo, rel), "r", encoding="utf-8", errors="surrogateescape") as fh:
             work = fh.read()
     except OSError:
         return False
@@ -787,12 +845,12 @@ def _rewrite_serve_env(cfg: dict, on: bool) -> bool:
         with open(path, "rb") as fh:
             data = fh.read()
     except OSError as exc:
-        raise LabError(409, "serve_env", f"the engine's run/serve.env is not readable: {exc}") from None
+        raise LabError(409, "serve_env", f"the engine's serve.env is not readable: {exc}") from None
     text = data.decode("utf-8", errors="surrogateescape")
     out_text, found = _rewrite_env_text(text, on)
     if not found:
         if on:
-            raise LabError(409, "serve_env", "no engine-mode `QSE_EXT=` line found in run/serve.env; "
+            raise LabError(409, "serve_env", "no engine-mode `QSE_EXT=` line found in the engine's serve.env; "
                                             "cannot switch the Lab host on")
         return False
     out = out_text.encode("utf-8", errors="surrogateescape")
@@ -869,7 +927,8 @@ def _dropin_path(cfg: dict, name: str) -> str:
 
 
 def _env_escape(value: str) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    # a drop-in line is a systemd unit line: `%` starts a specifier there, and `%%` is one percent
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("%", "%%")
 
 
 def _write_dropin(cfg: dict, name: str, title: str, env: dict) -> str:
@@ -1099,32 +1158,32 @@ def _in_flight(svc, cfg: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------- git & the patch stack
-def _git_raw(repo: str, args: list[str], *, timeout: float = 60.0) -> tuple[int, str]:
-    """git stdout, unstripped (for file contents such as `show HEAD:run/serve.env`)."""
+def _git_env() -> dict:
+    """git's environment for the Lab's own commits on the engine checkout: who they are is the
+    operator's choice (TANDEM_LAB_GIT_NAME and TANDEM_LAB_GIT_EMAIL), and a neutral Lab identity
+    when nothing is set. No person's name or address is written into this file."""
     env = dict(os.environ)
-    env.update({"GIT_TERMINAL_PROMPT": "0",
-                "GIT_AUTHOR_NAME": "AgentSparko",
-                "GIT_AUTHOR_EMAIL": "124781906+AgentSparko@users.noreply.github.com",
-                "GIT_COMMITTER_NAME": "AgentSparko",
-                "GIT_COMMITTER_EMAIL": "124781906+AgentSparko@users.noreply.github.com"})
+    name = (os.environ.get("TANDEM_LAB_GIT_NAME") or "").strip() or "TandemLLM Lab"
+    email = (os.environ.get("TANDEM_LAB_GIT_EMAIL") or "").strip() or "lab@tandemllm.invalid"
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email})
+    return env
+
+
+def _git_raw(repo: str, args: list[str], *, timeout: float = 60.0) -> tuple[int, str]:
+    """git stdout, unstripped (for file contents such as `show HEAD:ops/serve.env`)."""
     try:
-        proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
-                              check=False, env=env)
+        proc = subprocess.run(["git", *GIT_SAFE_ENGINE, *args], cwd=repo, capture_output=True, text=True,
+                              timeout=timeout, check=False, env=_git_env())
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return 127, ""
     return proc.returncode, proc.stdout or ""
 
 
 def _git(repo: str, args: list[str], *, timeout: float = 120.0, check: bool = True) -> tuple[int, str]:
-    env = dict(os.environ)
-    env.update({"GIT_TERMINAL_PROMPT": "0",
-                "GIT_AUTHOR_NAME": "AgentSparko",
-                "GIT_AUTHOR_EMAIL": "124781906+AgentSparko@users.noreply.github.com",
-                "GIT_COMMITTER_NAME": "AgentSparko",
-                "GIT_COMMITTER_EMAIL": "124781906+AgentSparko@users.noreply.github.com"})
     try:
-        proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
-                              check=False, env=env)
+        proc = subprocess.run(["git", *GIT_SAFE_ENGINE, *args], cwd=repo, capture_output=True, text=True,
+                              timeout=timeout, check=False, env=_git_env())
     except FileNotFoundError:
         raise LabError(500, "git", "git is not installed") from None
     except subprocess.TimeoutExpired:
@@ -1157,7 +1216,7 @@ def _require_clean(repo: str) -> None:
     for ln in dirty.splitlines():
         parts = ln.strip().split(None, 1)
         path = parts[1].strip() if len(parts) == 2 else ln.strip()
-        if path == "run/serve.env" and _serve_env_is_lab_only(repo):
+        if path in SERVE_ENV_RELS and _serve_env_is_lab_only(repo):
             continue        # the Lab's own QSE_EXT=lab_host switch, not the user's change
         bad.append(path)
     if bad:
@@ -1235,7 +1294,7 @@ def _trial_stack(repo: str, root: str, state: dict, pid: str, patch: str, existi
 
 
 def _add_paths(repo: str, text: str) -> None:
-    """Stage only the files the patch touches (never run/serve.env, lab_host.py or anything the
+    """Stage only the files the patch touches (never ops/serve.env, lab_host.py or anything the
     user left in the checkout)."""
     files = list(dict.fromkeys(patch_files(text) + patch_new_files(text)))
     if files:
@@ -1405,12 +1464,28 @@ def _plugin_results(root: str, pid: str) -> dict:
             "verify": slot.get("verify") or _not_run("tests.verify has not run")}
 
 
+def _test_env(plugin_dir: str, engine_url: str, tmpbin: str) -> dict:
+    """The environment a plugin's test command gets: the interpreter's directory first on PATH, the
+    plugin and the engine it is for, CPU only, and nothing else of the app's process. A plugin's
+    code never sees the proxy's secrets, tokens or session state."""
+    return {
+        "PATH": tmpbin + os.pathsep + "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.path.expanduser("~"),
+        "LANG": "C.UTF-8",
+        "TMPDIR": tempfile.gettempdir(),
+        "TANDEM_LAB_PLUGIN_DIR": str(plugin_dir),
+        "TANDEM_LAB_ENGINE": engine_url or "",
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+
+
 def _run_manifest_tests(interpreter: str, command: str, plugin_dir: str, engine_url: str, cwd: str,
                         *, timeout: float = _TESTS_TIMEOUT) -> dict:
     """Run a manifest test command in `cwd` (the scratch worktree) with the configured interpreter:
     `python` and `python3` on PATH point at it; TANDEM_LAB_PLUGIN_DIR and TANDEM_LAB_ENGINE name
-    the plugin and the engine; CUDA_VISIBLE_DEVICES is empty (CPU only); timeout 300 s. Never raises
-    for a failing command: the result carries status, command, exit code and the output tail."""
+    the plugin and the engine; CUDA_VISIBLE_DEVICES is empty (CPU only); the environment is
+    `_test_env`'s and nothing more; timeout 300 s. Never raises for a failing command: the result
+    carries status, command, exit code and the output tail."""
     tmpbin = tempfile.mkdtemp(prefix="lab-bin-")
     try:
         for name in ("python", "python3"):
@@ -1420,10 +1495,7 @@ def _run_manifest_tests(interpreter: str, command: str, plugin_dir: str, engine_
             except OSError:
                 shutil.copyfile(interpreter, link)
                 os.chmod(link, 0o755)
-        env = dict(os.environ)
-        env.update({"TANDEM_LAB_PLUGIN_DIR": str(plugin_dir), "TANDEM_LAB_ENGINE": engine_url or "",
-                    "CUDA_VISIBLE_DEVICES": "",
-                    "PATH": tmpbin + os.pathsep + env.get("PATH", "")})
+        env = _test_env(plugin_dir, engine_url, tmpbin)
         t0 = time.time()
         try:
             proc = subprocess.run(["/bin/bash", "-c", command], cwd=cwd, env=env, capture_output=True,
@@ -1469,27 +1541,10 @@ def _engine_base(svc, cfg: dict) -> str:
     return _base_url(str(backend.get("url") or ""))
 
 
-def _run_verify(svc, root: str, cfg: dict, facts: dict, pid: str) -> dict:
-    """After a successful enable: run tests.verify in a scratch worktree against the running
-    engine. A failure is reported (never rolled back); 'not run' when nothing can run it."""
-    cmd = _tests_cmd(facts["manifest"], "verify")
-    if not cmd:
-        res = _not_run("tests.verify is not set")
-    elif not cfg.get("engine_python"):
-        res = _not_run("engine_python is not configured")
-    elif not cfg.get("engine_repo"):
-        res = _not_run("engine_repo is not configured")
-    else:
-        try:
-            repo = _require_repo(cfg)
-            engine_url = _engine_base(svc, cfg)
-            plugin_dir = _plugin_dir(root, pid)
-            res = _with_worktree(repo, root, lambda wt: _run_manifest_tests(
-                cfg["engine_python"], cmd, plugin_dir, engine_url, wt))
-        except LabError as exc:
-            res = _not_run(f"the verify could not start: {exc.message}")
-    _save_result(root, pid, "verify", res)
-    return res
+def _stored_verify(root: str, pid: str) -> dict:
+    """The plugin's saved tests.verify result. Enabling runs no plugin code, so it is what the
+    last on-request run left (or 'not run')."""
+    return _plugin_results(root, pid).get("verify") or _not_run("tests.verify has not run")
 
 
 # ---------------------------------------------------------------------------- plugin install
@@ -1498,35 +1553,141 @@ def _plugin_dir(root: str, pid: str) -> str:
 
 
 def _valid_url(url: str) -> str:
+    """An https URL whose host resolves to public addresses. file://, a plain path, credentials in
+    the URL, loopback, link-local and private addresses are refused: an install must not reach the
+    box's own services or the LAN."""
     url = (url or "").strip()
     if not url:
         raise LabError(400, "bad_request", "url is required")
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme in ("https", "file") or (parts.scheme == "" and os.path.isabs(url)):
-        return url
-    raise LabError(400, "bad_request", "install from an https GitHub URL, a file:// URL or an absolute local path")
+    if parts.scheme != "https" or not parts.hostname:
+        raise LabError(400, "bad_request", "install from an https URL")
+    if parts.username or parts.password:
+        raise LabError(400, "bad_request", "the URL may not carry credentials")
+    try:
+        port = parts.port or 443
+    except ValueError:
+        raise LabError(400, "bad_request", "the URL's port is not a number") from None
+    try:
+        infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise LabError(400, "bad_request", f"the host {parts.hostname!r} does not resolve: {exc}") from None
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        mapped = getattr(ip, "ipv4_mapped", None)          # ::ffff:10.0.0.1 is 10.0.0.1
+        if not ip.is_global or (mapped is not None and not mapped.is_global):
+            raise LabError(400, "bad_request",
+                           f"the host {parts.hostname} resolves to the non-public address {ip}")
+    return url
+
+
+def _check_size(root: str, what: str) -> None:
+    """Refuse a cloned repository that is too large in all or in one file (a plugin is text)."""
+    total = 0
+    for base, _dirs, names in os.walk(root):
+        for n in names:
+            path = os.path.join(base, n)
+            try:
+                size = os.lstat(path).st_size
+            except OSError:
+                continue
+            if size > MAX_FILE_BYTES:
+                raise LabError(413, "too_large", f"{what}: {os.path.relpath(path, root)} is {size} bytes "
+                                                f"(the limit for one file is {MAX_FILE_BYTES})")
+            total += size
+            if total > MAX_CLONE_BYTES:
+                raise LabError(413, "too_large", f"{what} is larger than {MAX_CLONE_BYTES} bytes")
+
+
+def _dir_bytes(root: str) -> int:
+    total = 0
+    for base, _dirs, names in os.walk(root):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(base, n)).st_size
+            except OSError:
+                pass
+    return total
 
 
 def _clone(url: str, ref: str | None, dest: str) -> None:
-    args = ["clone", "--depth", "1"]
+    args = [*GIT_SAFE, "clone", "--depth", "1", "--no-recurse-submodules"]
     if ref:
         args += ["--branch", ref]
     args += ["--", url, dest]
     env = dict(os.environ)
     env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true"})
     try:
-        proc = subprocess.run(["git", *args], capture_output=True, text=True, timeout=300, check=False, env=env)
+        proc = subprocess.Popen(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     except FileNotFoundError:
         raise LabError(500, "git", "git is not installed") from None
-    except subprocess.TimeoutExpired:
-        raise LabError(504, "clone_timeout", "the repository clone timed out") from None
+    # the cap holds while the clone runs, not only after it: a repository that grows past it is
+    # stopped, so a huge blob cannot fill the disk first
+    deadline = time.monotonic() + 300
+    over = False
+    while True:
+        try:
+            out, err = proc.communicate(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            if os.path.isdir(dest) and _dir_bytes(dest) > MAX_CLONE_BYTES:
+                over = True
+                proc.kill()
+                out, err = proc.communicate()
+                break
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                raise LabError(504, "clone_timeout", "the repository clone timed out") from None
+    if over:
+        raise LabError(413, "too_large", f"the plugin repository is larger than {MAX_CLONE_BYTES} bytes")
     if proc.returncode != 0:
-        raise LabError(400, "clone_failed", f"git clone failed: {(proc.stderr or proc.stdout).strip()[:600]}")
+        raise LabError(400, "clone_failed", f"git clone failed: {(err or out).strip()[:600]}")
+    _check_size(dest, "the plugin repository")
+
+
+def _plugin_src(repo_dir: str, subdir: str | None) -> str:
+    """The plugin directory inside a clone: the root, or `subdir` under it, with the same checks
+    install makes (no symlink on the way, nothing outside the clone, a lab.toml at the end)."""
+    src = repo_dir if not subdir else os.path.join(repo_dir, subdir)
+    if subdir:
+        cur = repo_dir
+        for part in subdir.replace("\\", "/").split("/"):
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                raise LabError(400, "symlink", f"symlinks are not allowed: the subdir {subdir!r} goes through one")
+    if os.path.islink(src):
+        raise LabError(400, "symlink", "symlinks are not allowed: the plugin directory is one")
+    real_repo, real_src = os.path.realpath(repo_dir), os.path.realpath(src)
+    if not (real_src == real_repo or real_src.startswith(real_repo + os.sep)):
+        raise LabError(400, "bad_request", "subdir leaves the repository")
+    if not os.path.isdir(src):
+        raise LabError(400, "bad_plugin", f"no plugin at subdir {subdir!r}")
+    if not os.path.isfile(_manifest_path(src)):
+        raise LabError(400, "bad_plugin", "no lab.toml at the repository root or the subdir")
+    return src
+
+
+def _source_of(entry: dict) -> tuple[str, str, str]:
+    """(url, ref, subdir) an installed plugin came from: the entry's own fields, else its `source`
+    line (`url@ref#subdir`) for an entry written before they existed."""
+    url = str(entry.get("source_url") or "")
+    ref = str(entry.get("source_ref") or "")
+    subdir = str(entry.get("source_subdir") or "")
+    if not url:
+        src = str(entry.get("source") or "")
+        if "#" in src:
+            src, _, subdir = src.rpartition("#")
+        if "@" in src and not src.rsplit("@", 1)[1].count("/"):
+            src, _, ref = src.rpartition("@")
+        url = src
+    return url, ref, subdir
 
 
 def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = None) -> dict:
-    """Clone, validate and install a plugin disabled. Config's engine_repo is used for the
-    patch-stack check of a patch plugin."""
+    """Clone, validate and install a plugin disabled. No plugin code runs here: the tests are run
+    when the operator asks for them (`POST /plugins/<id>/tests`). Config's engine_repo is used for
+    the patch-stack check of a patch plugin."""
     root = root or lab_root()
     cfg = read_config(root)
     if not isinstance(body, dict):
@@ -1547,22 +1708,7 @@ def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = 
     try:
         repo_dir = os.path.join(tmp, "repo")
         _clone(url, ref, repo_dir)
-        src = repo_dir if not subdir else os.path.join(repo_dir, subdir)
-        if subdir:
-            cur = repo_dir
-            for part in subdir.replace("\\", "/").split("/"):
-                cur = os.path.join(cur, part)
-                if os.path.islink(cur):
-                    raise LabError(400, "symlink", f"symlinks are not allowed: the subdir {subdir!r} goes through one")
-        if os.path.islink(src):
-            raise LabError(400, "symlink", "symlinks are not allowed: the plugin directory is one")
-        real_repo, real_src = os.path.realpath(repo_dir), os.path.realpath(src)
-        if not (real_src == real_repo or real_src.startswith(real_repo + os.sep)):
-            raise LabError(400, "bad_request", "subdir leaves the repository")
-        if not os.path.isdir(src):
-            raise LabError(400, "bad_plugin", f"no plugin at subdir {subdir!r}")
-        if not os.path.isfile(_manifest_path(src)):
-            raise LabError(400, "bad_plugin", "no lab.toml at the repository root or the subdir")
+        src = _plugin_src(repo_dir, subdir)
         facts = validate_plugin(src)
         pid = facts["id"]
         dest = _plugin_dir(root, pid)
@@ -1571,15 +1717,11 @@ def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = 
             raise LabError(409, "conflict", f"plugin {pid!r} is already installed")
         # the stack check (protocol 8.2) for a patch: merges with the stack and the enabled
         # patches stay revertable
-        unit_cmd = _tests_cmd(facts["manifest"], "unit")
-        unit_result: dict = _not_run("tests.unit is not set")
-        if unit_cmd:
-            if not cfg.get("engine_python"):
-                raise LabError(400, "not_configured",
-                               "engine_python must be configured (an executable interpreter) to run tests.unit")
-            if not cfg.get("engine_repo"):
-                raise LabError(400, "not_configured",
-                               "engine_repo must be configured to run tests.unit in a scratch worktree")
+        # no repository command runs at install: a plugin is installed in its off state, and its
+        # tests are run when the operator asks for them (POST /plugins/<id>/tests)
+        unit_result: dict = _not_run("tests.unit has not run (install runs no plugin code)")
+        # the stack check (protocol 8.2) for a patch: merges with the stack and the enabled
+        # patches stay revertable
         if facts["has_patch"]:
             if not cfg.get("engine_repo"):
                 raise LabError(400, "not_configured", "engine_repo must be configured before installing a patch plugin")
@@ -1587,24 +1729,7 @@ def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = 
             _require_clean(repo)
             existing = _existing_patches(root, state, pid)
             patch_path = os.path.join(src, "engine", f"{pid}.patch")
-            if unit_cmd:
-                engine_url = _engine_base(svc, cfg)
-                _requires, unit_result = _trial_stack(
-                    repo, root, state, pid, patch_path, existing,
-                    run_unit=lambda wt: _run_manifest_tests(cfg["engine_python"], unit_cmd, src, engine_url, wt))
-            else:
-                _requires, _u = _trial_stack(repo, root, state, pid, patch_path, existing)
-        elif unit_cmd:
-            repo = _require_repo(cfg)
-            engine_url = _engine_base(svc, cfg)
-            unit_result = _with_worktree(repo, root, lambda wt: _run_manifest_tests(
-                cfg["engine_python"], unit_cmd, src, engine_url, wt))
-        if unit_result.get("status") == "failed":
-            raise LabError(400, "plugin_tests_failed",
-                           f"the plugin's tests.unit failed (exit {unit_result.get('code')}): "
-                           f"{unit_result.get('output') or unit_result.get('reason') or ''}",
-                           command=unit_cmd, code=unit_result.get("code"),
-                           output=unit_result.get("output"), reason=unit_result.get("reason"))
+            _requires, _u = _trial_stack(repo, root, state, pid, patch_path, existing)
         _mkdir(os.path.join(root, "plugins"))
         stage = os.path.join(root, "plugins", f".{pid}.installing")
         if os.path.exists(stage):
@@ -1619,6 +1744,7 @@ def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = 
             "enabled": False,
             "installed_at": _now(),
             "source": url + (f"@{ref}" if ref else "") + (f"#{subdir.strip('/')}" if subdir else ""),
+            "source_url": url, "source_ref": ref or "", "source_subdir": subdir or "",
             "files": facts["patch_files"] if facts["has_patch"] else facts["files"],
             "requires": [],
             "needs": list(facts.get("needs") or []),
@@ -1633,6 +1759,198 @@ def install_plugin(svc, body: dict, *, actor: str = "local", root: str | None = 
                 "tests": {"unit": unit_result, "verify": _not_run("tests.verify has not run")}}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def update_plugin(svc, pid: str, *, actor: str = "local", root: str | None = None) -> dict:
+    """Re-install an installed plugin from its own source, in its off state: the plugin must be
+    disabled, the new files are validated and replace the old ones in one step, and nothing of the
+    plugin runs here."""
+    root = root or lab_root()
+    state = read_state(root)
+    entry = (state["plugins"] or {}).get(pid)
+    if entry is None:
+        raise LabError(404, "not_found", f"no plugin {pid!r}")
+    if entry.get("enabled"):
+        raise LabError(409, "enabled", f"disable {pid!r} before updating it", plugin=pid)
+    url, ref, subdir = _source_of(entry)
+    if not url:
+        raise LabError(409, "no_source", f"{pid!r} has no recorded source to update from", plugin=pid)
+    tmp = tempfile.mkdtemp(prefix="lab-update-")
+    try:
+        repo_dir = os.path.join(tmp, "repo")
+        _clone(_valid_url(url), ref or None, repo_dir)
+        src = _plugin_src(repo_dir, subdir or None)
+        facts = validate_plugin(src)
+        if facts["id"] != pid:
+            raise LabError(409, "conflict", f"the source now holds plugin {facts['id']!r}, not {pid!r}")
+        plugins = os.path.join(root, "plugins")
+        dest = _plugin_dir(root, pid)
+        stage = os.path.join(plugins, f".{pid}.updating")
+        old = os.path.join(plugins, f".{pid}.previous")
+        os.makedirs(plugins, exist_ok=True)
+        if os.path.isdir(old) and not os.path.exists(dest):
+            os.replace(old, dest)        # an update was interrupted between its two renames: the old files are back
+        for path in (stage, old):
+            if os.path.exists(path):
+                shutil.rmtree(path)
+        shutil.copytree(src, stage, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules"))
+        os.replace(dest, old)
+        try:
+            os.replace(stage, dest)
+        except OSError:
+            os.replace(old, dest)        # the old files are back; the update did not happen
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+        old_version = str(entry.get("version") or "")
+        new_version = str((facts["plugin"] or {}).get("version") or "")
+
+        def change(st):
+            e = st["plugins"][pid]
+            e.update({"version": new_version, "kind": facts["kind"], "reload": facts["reload"],
+                      "files": facts["patch_files"] if facts["has_patch"] else facts["files"],
+                      "needs": list(facts.get("needs") or []), "updated_at": _now(),
+                      "source_url": url, "source_ref": ref, "source_subdir": subdir})
+
+        update_state(root, change)
+        _drop_results(root, pid)
+        known = updates_state(root)        # the registry's newer version is this one now
+        if pid in known["updates"] and _version_key(new_version) >= _version_key(known["updates"][pid]):
+            del known["updates"][pid]
+            _atomic_write(_updates_path(root), (json.dumps(known, indent=2, sort_keys=True) + "\n").encode(),
+                          mode=0o600)
+        audit(root, actor, "update", pid, new_version, "ok", **{"from": old_version})
+        return {"ok": True, "plugin": plugin_summary(root, pid, facts=facts),
+                "updated_from": old_version, "updated_to": new_version}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_plugin_tests(svc, pid: str, *, actor: str = "local", root: str | None = None) -> dict:
+    """Run an installed plugin's tests on request: tests.unit in a scratch worktree of the engine
+    checkout, and tests.verify when the plugin is enabled, both with the plain environment of
+    `_test_env`. Nothing else runs plugin code."""
+    root = root or lab_root()
+    entry = (read_state(root).get("plugins") or {}).get(pid)
+    if not ID_RE.match(pid) or entry is None:
+        raise LabError(404, "not_found", f"no plugin {pid!r}")
+    cfg = read_config(root)
+    facts = plugin_facts(root, pid)
+    out = {"id": pid}
+    for which in ("unit", "verify"):
+        cmd = _tests_cmd(facts["manifest"], which)
+        if which == "verify" and not entry.get("enabled"):
+            res = _not_run("tests.verify runs on an enabled plugin")
+        elif not cmd:
+            res = _not_run(f"tests.{which} is not set")
+        elif not cfg.get("engine_python"):
+            res = _not_run("engine_python is not configured")
+        elif not cfg.get("engine_repo"):
+            res = _not_run("engine_repo is not configured")
+        else:
+            try:
+                repo = _require_repo(cfg)
+                engine_url = _engine_base(svc, cfg)
+                res = _with_worktree(repo, root, lambda wt, cmd=cmd: _run_manifest_tests(
+                    cfg["engine_python"], cmd, _plugin_dir(root, pid), engine_url, wt))
+            except LabError as exc:
+                res = _not_run(f"the tests could not start: {exc.message}")
+        _save_result(root, pid, which, res)
+        out[which] = res
+    audit(root, actor, "tests", pid, str((facts["plugin"] or {}).get("version") or ""),
+          f"{out['unit'].get('status') or ''}/{out['verify'].get('status') or ''}")
+    return out
+
+
+def _version_key(version: str) -> tuple:
+    """A sort key for MAJOR.MINOR.PATCH[-suffix]: a release sorts after its pre-releases, and a
+    version that is not that shape sorts before every one."""
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-+](.*))?$", str(version or "").strip())
+    if not m:
+        return (-1, 0, 0, 0, "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, m.group(4) or "")
+
+
+def _updates_path(root: str) -> str:
+    return os.path.join(root, "updates.json")
+
+
+def updates_state(root: str | None = None) -> dict:
+    """The last update check: when it ran, and which installed plugins the registry has newer
+    versions of ({id: latest version})."""
+    root = root or lab_root()
+    doc = _read_json(_updates_path(root), {})
+    if not isinstance(doc, dict):
+        doc = {}
+    updates = doc.get("updates")
+    return {"checked_at": str(doc.get("checked_at") or ""),
+            "updates": {str(k): str(v) for k, v in updates.items()} if isinstance(updates, dict) else {}}
+
+
+def check_updates(root: str | None = None, *, url: str | None = None) -> dict:
+    """Ask the registry for the plugins' versions and remember which installed ones are behind."""
+    root = root or lab_root()
+    index = registry_index(root, url=url)
+    latest = {}
+    for item in index.get("plugins") or []:
+        pid, version = str(item.get("id") or ""), str(item.get("version") or "")
+        if ID_RE.match(pid) and version:
+            latest[pid] = version
+    state = read_state(root)
+    updates = {}
+    for pid, entry in (state.get("plugins") or {}).items():
+        want = latest.get(pid)
+        if want and _version_key(want) > _version_key(str(entry.get("version") or "")):
+            updates[pid] = want
+    out = {"checked_at": _now(), "updates": updates}
+    _atomic_write(_updates_path(root), (json.dumps(out, indent=2, sort_keys=True) + "\n").encode(), mode=0o600)
+    audit(root, "system", "update_check", "", "", "ok", found=len(updates))
+    return out
+
+
+_UPDATE_CHECK: dict = {"started": False}
+_UPDATE_LOCK = threading.Lock()
+
+
+def _update_check_due(root: str) -> bool:
+    if (os.environ.get("TANDEM_LAB_UPDATE_CHECK") or "").strip().lower() == "off":
+        return False
+    try:
+        last = datetime.datetime.strptime(updates_state(root)["checked_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return True
+    return (datetime.datetime.now(datetime.timezone.utc) - last).total_seconds() >= UPDATE_CHECK_S
+
+
+def maybe_check_updates(root: str | None = None) -> None:
+    """The daily check: one background fetch when the last one is older than a day. It is started
+    from a Lab request, never at import, and TANDEM_LAB_UPDATE_CHECK=off turns it off. A check that
+    fails still counts as the day's attempt (the known updates stay), so an unreachable registry is
+    not asked again on every read."""
+    root = root or lab_root()
+    with _UPDATE_LOCK:
+        if _UPDATE_CHECK["started"] or not _update_check_due(root):
+            return
+        _UPDATE_CHECK["started"] = True
+
+    def run():
+        try:
+            check_updates(root)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                doc = updates_state(root)
+                doc["checked_at"] = _now()
+                _atomic_write(_updates_path(root), (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode(),
+                              mode=0o600)
+            except Exception:  # noqa: BLE001
+                pass
+            audit(root, "system", "update_check", "", "", "failed", reason=f"{type(exc).__name__}: {exc}")
+        finally:
+            with _UPDATE_LOCK:
+                _UPDATE_CHECK["started"] = False
+
+    threading.Thread(target=run, name="lab-update-check", daemon=True).start()
 
 
 # ---------------------------------------------------------------------------- plugin views
@@ -1654,6 +1972,8 @@ def plugin_summary(root: str, pid: str, *, facts: dict | None = None, engine_env
     ks = knob_status(facts, engine_env)
     enabled = bool(entry.get("enabled"))
     results = _plugin_results(root, pid)
+    upd = updates_state(root)
+    latest = str((upd["updates"] or {}).get(pid) or "")
     return {
         "id": pid,
         "name": str(plug.get("name") or pid),
@@ -1680,6 +2000,9 @@ def plugin_summary(root: str, pid: str, *, facts: dict | None = None, engine_env
         "verify_ok": _result_status(results["verify"])[0],
         "verify": results["verify"],
         "unit": {k: results["unit"].get(k) for k in ("status", "command", "code")},
+        "update_available": bool(latest),
+        "latest_version": latest,
+        "last_checked": upd["checked_at"],
     }
 
 
@@ -1693,7 +2016,7 @@ def list_plugins(root: str | None = None, engine_env: dict | None = None) -> dic
         try:
             out.append(plugin_summary(root, pid, engine_env=engine_env))
         except LabError as exc:
-            out.append({"id": pid, "name": pid, "error": exc.message, "enabled": bool(
+            out.append({"id": pid, "name": pid, "error": exc.message, "requires": [], "enabled": bool(
                 (state["plugins"].get(pid) or {}).get("enabled"))})
     return {"plugins": out, "epoch": state.get("epoch", "default"), "lab_dir": root}
 
@@ -1946,47 +2269,57 @@ def enable_plugin(svc, pid: str, *, confirm_restart: bool = False, runner=None, 
                                     "missing": sorted(facts["env"]), "effective": None}
             if not ok:
                 # safe mode: the engine's Lab host loads no plugin, then one more restart
-                _atomic_write(os.path.join(root, "safe-mode"), b"")
+                _atomic_write(_safe_mode_path(root), b"")
                 marker = _log_marker(_repo(cfg))
                 try:
                     runner.restart(unit, _repo(cfg))
                     ok, kstat = _verify_engine(runner, svc, cfg, facts, crashed=_crash_cb(runner, cfg, marker))
                 except LabError:
                     ok = False
-                if ok:
-                    try:
-                        os.remove(os.path.join(root, "safe-mode"))
-                    except OSError:
-                        pass
-                if not ok:
-                    logs = runner.log_tail(unit, _repo(cfg))
-                    _rollback_enable(svc, root, cfg, pid, old_entry, old_stack, old_epoch, old_host,
-                                     facts, runner, unit, patch_text=(facts["patch_text"] if is_patch else ""))
-                    try:
-                        os.remove(os.path.join(root, "safe-mode"))
-                    except OSError:
-                        pass
-                    try:
-                        runner.daemon_reload()
-                        runner.restart(unit, _repo(cfg))
-                        _poll_health(svc, cfg)
-                    except LabError:
-                        pass
-                    audit(root, actor, "enable", pid, version, "rolled_back", reason="engine_unhealthy")
-                    if kstat.get("healthy"):
-                        missing = ", ".join(kstat.get("missing") or []) or "the plugin's knobs"
-                        raise LabError(503, "knobs_missing",
-                                       f"the engine came back after enabling {pid!r} but its environment lacks "
-                                       f"{missing}; the last change was rolled back and safe-mode run. "
-                                       f"Last log lines follow.",
-                                       plugin=pid, logs=logs, rolled_back=True, env_ok=False,
-                                       knobs=kstat.get("knobs"), missing=kstat.get("missing"),
-                                       effective=kstat.get("effective"))
-                    raise LabError(503, "engine_unhealthy",
-                                   f"the engine did not come back after enabling {pid!r}; the last change was "
-                                   f"rolled back and safe-mode run. Last log lines follow.",
-                                   plugin=pid, logs=logs, rolled_back=True, env_ok=False,
+                # a failed restart rolls the enable back, whether or not safe mode brought the engine
+                # up: the plugin is what kept it down, and it is not left enabled
+                logs = runner.log_tail(unit, _repo(cfg))
+                rolled_back = _rollback_enable(svc, root, cfg, pid, old_entry, old_stack, old_epoch, old_host,
+                                               facts, runner, unit,
+                                               patch_text=(facts["patch_text"] if is_patch else ""))
+                back = _restart_without_safe_mode(svc, root, cfg, runner, unit) if rolled_back else "down"
+                audit(root, actor, "enable", pid, version, "rolled_back", reason="engine_unhealthy",
+                      safe_mode=(back != "normal"))
+                if not rolled_back:
+                    raise LabError(503, "rollback_failed",
+                                   f"the engine did not come back after enabling {pid!r}, and the rollback did "
+                                   f"not finish: {pid!r} may still be enabled. Safe mode is on (the Lab host "
+                                   f"loads no plugin). Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=False, safe_mode=True, env_ok=False,
                                    knobs=kstat.get("knobs"), missing=kstat.get("missing"))
+                if back == "down":
+                    raise LabError(503, "engine_unhealthy",
+                                   f"the engine did not come back after enabling {pid!r}; the enable was rolled "
+                                   f"back and safe mode is on (the Lab host loads no plugin). Last log lines "
+                                   f"follow.",
+                                   plugin=pid, logs=logs, rolled_back=True, safe_mode=True, env_ok=False,
+                                   knobs=kstat.get("knobs"), missing=kstat.get("missing"))
+                if back == "safe":
+                    raise LabError(503, "engine_unhealthy",
+                                   f"the engine came back only in safe mode after enabling {pid!r}; the enable "
+                                   f"was rolled back and the Lab host loads no plugin until safe mode is "
+                                   f"cleared. Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=True, safe_mode=True, env_ok=False,
+                                   knobs=kstat.get("knobs"), missing=kstat.get("missing"))
+                if kstat.get("healthy") and kstat.get("env_ok") is False:
+                    missing = ", ".join(kstat.get("missing") or []) or "the plugin's knobs"
+                    raise LabError(503, "knobs_missing",
+                                   f"the engine came back after enabling {pid!r} but its environment lacks "
+                                   f"{missing}; the enable was rolled back and the engine is back without it. "
+                                   f"Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=True, safe_mode=False, env_ok=False,
+                                   knobs=kstat.get("knobs"), missing=kstat.get("missing"),
+                                   effective=kstat.get("effective"))
+                raise LabError(503, "engine_unhealthy",
+                               f"the engine came back only without {pid!r}; the enable was rolled back and the "
+                               f"engine is back without it. Last log lines follow.",
+                               plugin=pid, logs=logs, rolled_back=True, safe_mode=False, env_ok=False,
+                               knobs=kstat.get("knobs"), missing=kstat.get("missing"))
             engine_status = {}
             try:
                 _, engine_status = _engine_call(svc, cfg, "GET", "/status")
@@ -1996,7 +2329,7 @@ def enable_plugin(svc, pid: str, *, confirm_restart: bool = False, runner=None, 
             for p in (engine_status.get("plugins") or []) if isinstance(engine_status, dict) else []:
                 if isinstance(p, dict) and p.get("id") == pid:
                     loaded = bool(p.get("loaded"))
-            verify = _run_verify(svc, root, cfg, facts, pid)
+            verify = _stored_verify(root, pid)
             verify_ok, _vstatus = _result_status(verify)
             audit(root, actor, "enable", pid, version, "ok", restarted=True, loaded=loaded,
                   verify=verify.get("status"))
@@ -2019,7 +2352,7 @@ def enable_plugin(svc, pid: str, *, confirm_restart: bool = False, runner=None, 
             for p in (doc.get("plugins") or []) if isinstance(doc, dict) else []:
                 if isinstance(p, dict) and p.get("id") == pid:
                     loaded = bool(p.get("loaded"))
-            verify = _run_verify(svc, root, cfg, facts, pid)
+            verify = _stored_verify(root, pid)
             verify_ok, _vstatus = _result_status(verify)
             audit(root, actor, "enable", pid, version, "ok", restarted=False, loaded=loaded,
                   verify=verify.get("status"))
@@ -2027,7 +2360,7 @@ def enable_plugin(svc, pid: str, *, confirm_restart: bool = False, runner=None, 
                     "loaded": loaded, "env_ok": True, "knobs": dict(facts["env"]), "effective": {},
                     "verify_ok": verify_ok, "verify": verify, "tests": _plugin_results(root, pid),
                     "engine": doc}
-        verify = _run_verify(svc, root, cfg, facts, pid)
+        verify = _stored_verify(root, pid)
         verify_ok, _vstatus = _result_status(verify)
         audit(root, actor, "enable", pid, version, "ok", restarted=False, verify=verify.get("status"))
         return {"id": pid, "enabled": True, "restarted": False, "reload": facts["reload"],
@@ -2039,9 +2372,50 @@ def enable_plugin(svc, pid: str, *, confirm_restart: bool = False, runner=None, 
         raise LabError(500, "lab_error", f"{type(exc).__name__}: {exc}") from None
 
 
+def _safe_mode_path(root: str) -> str:
+    return os.path.join(root, "safe-mode")
+
+
+def _restart_without_safe_mode(svc, root: str, cfg: dict, runner, unit: str) -> str:
+    """After a rollback: the engine leaves safe mode only when it comes back without it. "normal"
+    when it is back and normal; otherwise safe mode stays on (the Lab host loads no plugin) and the
+    engine is restarted once more in it: "safe" when it answers then, "down" when it does not."""
+    try:
+        try:
+            os.remove(_safe_mode_path(root))
+        except OSError:
+            pass
+        runner.daemon_reload()
+        runner.restart(unit, _repo(cfg))
+        if _poll_health(svc, cfg):
+            return "normal"
+    except LabError:
+        pass
+    _atomic_write(_safe_mode_path(root), b"")
+    try:
+        runner.restart(unit, _repo(cfg))
+        return "safe" if _poll_health(svc, cfg) else "down"
+    except LabError:
+        return "down"
+
+
 def _rollback_enable(svc, root: str, cfg: dict, pid: str, old_entry: dict, old_stack: dict | None,
-                     old_epoch: str, old_host: bool, facts: dict, runner, unit: str, *, patch_text: str) -> None:
-    """Undo an enable that left the engine unhealthy."""
+                     old_epoch: str, old_host: bool, facts: dict, runner, unit: str, *, patch_text: str) -> bool:
+    """Undo an enable that left the engine unhealthy. The state goes first, so the plugin is off
+    again whatever else fails; the stack, the drop-in and the host follow as far as they can.
+    True when the state was restored."""
+    restored = False
+    try:
+        def restore(st):
+            if old_entry:
+                st["plugins"][pid] = old_entry
+            else:
+                st["plugins"].pop(pid, None)
+            st["epoch"] = old_epoch
+        update_state(root, restore)
+        restored = True
+    except Exception:  # noqa: BLE001
+        audit(root, "system", "enable", pid, "", "rollback_failed")
     try:
         if facts["has_patch"]:
             repo = _require_repo(cfg)
@@ -2049,12 +2423,6 @@ def _rollback_enable(svc, root: str, cfg: dict, pid: str, old_entry: dict, old_s
             cur = _rev(repo, "HEAD")
             if now and cur == (now.get("tip") or ""):
                 target = (old_stack or {}).get("tip") or now.get("base_commit")
-                envp = _serve_env_path(cfg)
-                try:
-                    with open(envp, "rb") as fh:
-                        saved_env = fh.read()
-                except OSError:
-                    saved_env = None
                 if target:
                     _git(repo, ["reset", "--hard", target], check=False)
                     for f in patch_new_files(patch_text):
@@ -2062,8 +2430,6 @@ def _rollback_enable(svc, root: str, cfg: dict, pid: str, old_entry: dict, old_s
                             os.remove(os.path.join(repo, f))
                         except OSError:
                             pass
-                if saved_env is not None:
-                    _atomic_write(envp, saved_env)
                 if old_stack:
                     _write_stack(root, old_stack)
                 else:
@@ -2083,15 +2449,9 @@ def _rollback_enable(svc, root: str, cfg: dict, pid: str, old_entry: dict, old_s
                 set_host(cfg, root, False)
             except LabError:
                 pass
-        def restore(st):
-            if old_entry:
-                st["plugins"][pid] = old_entry
-            else:
-                st["plugins"].pop(pid, None)
-            st["epoch"] = old_epoch
-        update_state(root, restore)
     except Exception:  # noqa: BLE001
-        audit(root, "system", "enable", pid, "", "rollback_failed")
+        audit(root, "system", "enable", pid, "", "rollback_incomplete")
+    return restored
 
 
 def _needs_of(root: str | None, q: str, entry: dict) -> list:
@@ -2237,37 +2597,43 @@ def disable_plugin(svc, pid: str, *, confirm_restart: bool = False, cascade: boo
             except LabError:
                 healthy = False
             if not healthy:
-                _atomic_write(os.path.join(root, "safe-mode"), b"")
+                _atomic_write(_safe_mode_path(root), b"")
                 marker = _log_marker(_repo(cfg))
                 try:
                     runner.restart(unit, _repo(cfg))
                     healthy = _poll_health(svc, cfg, crashed=_crash_cb(runner, cfg, marker))
                 except LabError:
                     healthy = False
-                if healthy:
-                    try:
-                        os.remove(os.path.join(root, "safe-mode"))
-                    except OSError:
-                        pass
-                if not healthy:
-                    logs = runner.log_tail(unit, _repo(cfg))
-                    _rollback_disable(svc, root, cfg, order, snap, old_stack, old_epoch, old_host, runner, unit)
-                    try:
-                        os.remove(os.path.join(root, "safe-mode"))
-                    except OSError:
-                        pass
-                    try:
-                        runner.daemon_reload()
-                        runner.restart(unit, _repo(cfg))
-                        _poll_health(svc, cfg)
-                    except LabError:
-                        pass
-                    audit(root, actor, "disable", pid, snap[pid].get("version", ""), "rolled_back",
-                          reason="engine_unhealthy")
+                # a failed restart rolls the disable back, whether or not safe mode brought the
+                # engine up: the plugins are enabled again, not left half switched off
+                logs = runner.log_tail(unit, _repo(cfg))
+                rolled_back = _rollback_disable(svc, root, cfg, order, snap, old_stack, old_epoch, old_host,
+                                                runner, unit)
+                back = _restart_without_safe_mode(svc, root, cfg, runner, unit) if rolled_back else "down"
+                audit(root, actor, "disable", pid, snap[pid].get("version", ""), "rolled_back",
+                      reason="engine_unhealthy", safe_mode=(back != "normal"))
+                if not rolled_back:
+                    raise LabError(503, "rollback_failed",
+                                   f"the engine did not come back after disabling {', '.join(order)}, and the "
+                                   f"rollback did not finish: they may still be disabled. Safe mode is on (the "
+                                   f"Lab host loads no plugin). Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=False, safe_mode=True)
+                if back == "down":
                     raise LabError(503, "engine_unhealthy",
-                                   f"the engine did not come back after disabling {', '.join(order)}; the last "
-                                   f"change was rolled back and safe-mode run. Last log lines follow.",
-                                   plugin=pid, logs=logs, rolled_back=True)
+                                   f"the engine did not come back after disabling {', '.join(order)}; the "
+                                   f"disable was rolled back and safe mode is on (the Lab host loads no "
+                                   f"plugin). Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=True, safe_mode=True)
+                if back == "safe":
+                    raise LabError(503, "engine_unhealthy",
+                                   f"the engine came back only in safe mode after disabling {', '.join(order)}; "
+                                   f"the disable was rolled back and the Lab host loads no plugin until safe "
+                                   f"mode is cleared. Last log lines follow.",
+                                   plugin=pid, logs=logs, rolled_back=True, safe_mode=True)
+                raise LabError(503, "engine_unhealthy",
+                               f"the engine came back only with {', '.join(order)} enabled again; the disable "
+                               f"was rolled back. Last log lines follow.",
+                               plugin=pid, logs=logs, rolled_back=True, safe_mode=False)
         for q in order:
             _save_result(root, q, "verify", _not_run("the plugin is disabled"))
             audit(root, actor, "disable", q, str((snap[q] or {}).get("version") or ""), "ok",
@@ -2281,9 +2647,21 @@ def disable_plugin(svc, pid: str, *, confirm_restart: bool = False, cascade: boo
 
 
 def _rollback_disable(svc, root: str, cfg: dict, order: list[str], snap: dict, old_stack: dict | None,
-                      old_epoch: str, old_host: bool, runner, unit: str) -> None:
-    """Undo a disable that left the engine unhealthy: re-enable state, re-apply patches, drop-ins,
-    and the host."""
+                      old_epoch: str, old_host: bool, runner, unit: str) -> bool:
+    """Undo a disable that left the engine unhealthy. The state goes first, so the plugins are
+    enabled again whatever else fails; their patches, drop-ins and the host follow as far as they
+    can. True when the state was restored."""
+    restored = False
+    try:
+        def restore(st):
+            for q, e in snap.items():
+                if e:
+                    st["plugins"][q] = {**e, "enabled": True, "stack_commit": ""}
+            st["epoch"] = old_epoch
+        update_state(root, restore)
+        restored = True
+    except Exception:  # noqa: BLE001
+        audit(root, "system", "disable", ",".join(order), "", "rollback_failed")
     try:
         for q in reversed(order):
             qf = plugin_facts(root, q)
@@ -2299,26 +2677,16 @@ def _rollback_disable(svc, root: str, cfg: dict, order: list[str], snap: dict, o
                     stack["order"] = list(stack.get("order") or []) + [q]
                 stack["tip"] = commit
                 _write_stack(root, stack)
-                _update_entry(root, q, enabled=True, stack_commit=commit, requires=list(qe.get("requires") or []))
-            else:
-                _update_entry(root, q, enabled=True)
-            if qe.get("requires"):
+                _update_entry(root, q, stack_commit=commit, requires=list(qe.get("requires") or []))
+            elif qe.get("requires"):
                 _update_entry(root, q, requires=list(qe.get("requires") or []))
             if qf["env"] and _needs_engine(qf):
                 _plugin_dropin(cfg, q, str(qe.get("version") or ""), qf["env"])
         if old_host:
             set_host(cfg, root, True)
-        def restore(st):
-            for q, e in snap.items():
-                if e:
-                    cur = (read_state(root)["plugins"] or {}).get(q) or {}
-                    st["plugins"][q] = {**e, "enabled": True,
-                                        "stack_commit": cur.get("stack_commit", e.get("stack_commit", "")),
-                                        "requires": e.get("requires") or cur.get("requires") or []}
-            st["epoch"] = old_epoch
-        update_state(root, restore)
     except Exception:  # noqa: BLE001
-        audit(root, "system", "disable", ",".join(order), "", "rollback_failed")
+        audit(root, "system", "disable", ",".join(order), "", "rollback_incomplete")
+    return restored
 
 
 def uninstall_plugin(root: str | None, pid: str, *, actor: str = "local") -> dict:
@@ -2429,6 +2797,56 @@ def _actor(handler) -> str:
     return str(getattr(p, "name", "") or getattr(p, "kind", "") or "unknown")
 
 
+#: keys a viewer (a reader without the write right) is not shown: the host's paths, the audit trail,
+#: a test's output and where a plugin was installed from (an entry written before the https rule may
+#: hold a local path or a URL with credentials)
+_HIDDEN_FOR_VIEWER = frozenset({"lab_dir", "config", "audit", "logs", "dir", "path", "engine_repo",
+                                "engine_python", "source_path", "source", "source_url", "source_ref",
+                                "source_subdir", "output"})
+
+#: an absolute path of the box inside free text (an error message, a reason)
+_ABS_PATH_RE = re.compile(r"(?<![\w:])/(?:home|root|tmp|var|usr|opt|srv|etc|mnt|media|Users|private|run|proc|sys)"
+                          r"(?:/[^\s'\"`:,;)\]]*)?")
+
+
+def _hide_paths(obj):
+    """A copy of an answer without the host's paths, the audit trail and a test's output, and with
+    every remaining free text stripped of absolute paths: what a viewer reads."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _HIDDEN_FOR_VIEWER:
+                continue
+            if k == "verify" and isinstance(v, dict):
+                out[k] = {x: _hide_paths(v.get(x)) for x in ("status", "code", "reason")}
+            elif k == "unit" and isinstance(v, dict):
+                out[k] = {x: _hide_paths(v.get(x)) for x in ("status",)}
+            else:
+                out[k] = _hide_paths(v)
+        return out
+    if isinstance(obj, list):
+        return [_hide_paths(v) for v in obj]
+    if isinstance(obj, str):
+        return _ABS_PATH_RE.sub("<path>", obj)
+    return obj
+
+
+@contextlib.contextmanager
+def _operation_lock(root: str):
+    """One Lab operation at a time (install, update, enable, disable, uninstall, config, tests): a
+    second one is refused, not queued behind an engine restart."""
+    _mkdir(root)
+    with open(os.path.join(root, "operation.lock"), "a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise LabError(409, "busy", "another Lab operation is running; wait for it to finish") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
     """`/v1/dashboard/lab/*` (the gate has already checked the route's permission)."""
     sub = [urllib.parse.unquote(p) for p in path[len(PREFIX):].split("/") if p]
@@ -2442,43 +2860,63 @@ def handle(handler, svc, method: str, path: str, raw: bytes | None) -> None:
         if not handler._allowed("lab_write"):
             return
     root = lab_root()
+    viewer = method == "GET" and not handler._may("lab_write")
     try:
+        if method == "GET":
+            maybe_check_updates(root)
         code, doc = _route(handler, svc, method, sub, raw, root)
     except LabError as exc:
         code, doc = exc.status, exc.body()
     except Exception as exc:  # noqa: BLE001
         code, doc = 500, {"error": {"type": "lab_error", "message": f"{type(exc).__name__}: {exc}"}}
+    if viewer:                 # an error answer names paths as much as a successful one
+        doc = _hide_paths(doc)
     return handler._json(code, doc, extra_headers=(("Cache-Control", "no-store"),))
 
 
 def _route(handler, svc, method: str, sub: list[str], raw: bytes | None, root: str) -> tuple[int, dict]:
     actor = _actor(handler)
-    if method == "GET" and sub == ["plugins"]:
-        return 200, list_plugins(root, engine_env=_read_engine_env(RUNNER, read_config(root)))
-    if method == "GET" and len(sub) == 2 and sub[0] == "plugins":
-        return 200, describe_plugin(root, sub[1], engine_env=_read_engine_env(RUNNER, read_config(root)))
-    if method == "GET" and sub == ["registry"]:
-        return 200, registry_index(root)
-    if method == "GET" and sub == ["engine"]:
-        return 200, engine_status(svc, root)
-    if method == "POST" and sub == ["install"]:
-        return 200, install_plugin(svc, _body(raw), actor=actor, root=root)
-    if method == "POST" and sub == ["config"]:
-        return 200, set_config(svc, _body(raw), actor=actor, root=root)
-    if method == "POST" and len(sub) == 3 and sub[0] == "plugins" and sub[2] in ("enable", "disable"):
-        pid, action = sub[1], sub[2]
-        body = _body(raw)
-        if set(body) - {"confirm_restart", "cascade"}:
-            raise LabError(400, "bad_request", "the body is {confirm_restart?, cascade?}")
-        confirm = body.get("confirm_restart") is True
-        if action == "enable":
-            if "cascade" in body:
-                raise LabError(400, "bad_request", "cascade only applies to disable")
-            return 200, enable_plugin(svc, pid, confirm_restart=confirm, root=root, actor=actor)
-        cascade = body.get("cascade") is True
-        return 200, disable_plugin(svc, pid, confirm_restart=confirm, cascade=cascade, root=root, actor=actor)
-    if method == "DELETE" and len(sub) == 2 and sub[0] == "plugins":
-        return 200, uninstall_plugin(root, sub[1], actor=actor)
+    if sub[:1] == ["plugins"] and len(sub) >= 2 and not ID_RE.match(sub[1]):
+        raise LabError(404, "not_found", f"no plugin {sub[1]!r}")
+    if method == "GET":
+        if sub == ["plugins"]:
+            return 200, list_plugins(root, engine_env=_read_engine_env(RUNNER, read_config(root)))
+        if len(sub) == 2 and sub[0] == "plugins":
+            return 200, describe_plugin(root, sub[1], engine_env=_read_engine_env(RUNNER, read_config(root)))
+        if sub == ["registry"]:
+            return 200, registry_index(root)
+        if sub == ["engine"]:
+            return 200, engine_status(svc, root)
+        if sub == ["updates"]:
+            return 200, updates_state(root)
+        raise LabError(404, "not_found", f"no route {method} {PREFIX}/" + "/".join(sub))
+    with _operation_lock(root):
+        if method == "POST" and sub == ["install"]:
+            return 200, install_plugin(svc, _body(raw), actor=actor, root=root)
+        if method == "POST" and sub == ["config"]:
+            return 200, set_config(svc, _body(raw), actor=actor, root=root)
+        if method == "POST" and sub == ["updates", "check"]:
+            return 200, check_updates(root)
+        if method == "POST" and len(sub) == 3 and sub[0] == "plugins" and sub[2] in ("enable", "disable", "update", "tests"):
+            pid, action = sub[1], sub[2]
+            body = _body(raw)
+            if action in ("enable", "disable"):
+                if set(body) - {"confirm_restart", "cascade"}:
+                    raise LabError(400, "bad_request", "the body is {confirm_restart?, cascade?}")
+                confirm = body.get("confirm_restart") is True
+                if action == "enable":
+                    if "cascade" in body:
+                        raise LabError(400, "bad_request", "cascade only applies to disable")
+                    return 200, enable_plugin(svc, pid, confirm_restart=confirm, root=root, actor=actor)
+                cascade = body.get("cascade") is True
+                return 200, disable_plugin(svc, pid, confirm_restart=confirm, cascade=cascade, root=root, actor=actor)
+            if body:
+                raise LabError(400, "bad_request", f"{action} takes no body")
+            if action == "update":
+                return 200, update_plugin(svc, pid, actor=actor, root=root)
+            return 200, run_plugin_tests(svc, pid, actor=actor, root=root)
+        if method == "DELETE" and len(sub) == 2 and sub[0] == "plugins":
+            return 200, uninstall_plugin(root, sub[1], actor=actor)
     raise LabError(404, "not_found", f"no route {method} {PREFIX}/" + "/".join(sub))
 
 
@@ -2504,7 +2942,24 @@ def _pick_relay_backend(svc, backend_id: str | None, cfg: dict) -> dict:
     return backends[0]
 
 
+#: the Lab host's own switch of a plugin under the running engine
+_HOST_SWITCH_RE = re.compile(r"^/plugins/[^/]+/(?:enable|disable)$")
+
+
 def handle_engine(handler, svc, method: str, path: str, raw: bytes | None) -> None:
+    """`/v1/engine/lab/*` → the engine's `/v1/lab/*` (like the live-weights relay). The Lab host's
+    own enable and disable switch a plugin under the running engine, so they take the Lab's
+    operation lock: they cannot land in the middle of an app-side enable, disable or update."""
+    if method != "GET" and _HOST_SWITCH_RE.match(path[len(RELAY):]):
+        try:
+            with _operation_lock(lab_root()):
+                return _relay(handler, svc, method, path, raw)
+        except LabError as exc:
+            return _json_err(handler, exc.status, exc.kind, exc.message)
+    return _relay(handler, svc, method, path, raw)
+
+
+def _relay(handler, svc, method: str, path: str, raw: bytes | None) -> None:
     """`/v1/engine/lab/*` → the engine's `/v1/lab/*` (like the live-weights relay)."""
     sub = [urllib.parse.unquote(p) for p in path[len(RELAY):].split("/") if p]
     if any(s in (".", "..") or "/" in s or "\\" in s or "\x00" in s for s in sub):
@@ -2536,7 +2991,9 @@ def handle_engine(handler, svc, method: str, path: str, raw: bytes | None) -> No
     if fwd:
         target += "?" + urllib.parse.urlencode(fwd)
     headers = {"Accept": "application/json"}
-    has_body = raw is not None and method in ("POST", "PUT", "PATCH", "DELETE")
+    # a DELETE carries no body: the engine reads none for it (the Lab's own routes take their
+    # arguments in the path)
+    has_body = raw is not None and method in ("POST", "PUT", "PATCH")
     if has_body:
         headers["Content-Type"] = "application/json"
     key = _key(svc, backend["id"])
@@ -2559,43 +3016,181 @@ def handle_engine(handler, svc, method: str, path: str, raw: bytes | None) -> No
     except ValueError:
         return _json_err(handler, 502, "bad_gateway",
                          f"engine backend {backend['id']!r} returned non-JSON response ({status})")
+    if is_read and not handler._may("lab_write"):
+        doc = _hide_paths(doc)
     return handler._json(status, doc, extra_headers=(("Cache-Control", "no-store"),))
 
 
 # ---------------------------------------------------------------------------- HTTP: plugin panels
-_MIME = {".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-         ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml",
-         ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-         ".webp": "image/webp", ".woff": "font/woff", ".woff2": "font/woff2", ".map": "application/json",
-         ".txt": "text/plain; charset=utf-8", ".html": "text/html; charset=utf-8"}
+#: the app's bridge, the one script a panel frame runs: it loads the plugin's panel module inside
+#: the sandboxed frame (an opaque origin), puts the panel's element into the frame, and forwards
+#: the panel's calls to its own Lab routes to the page, which makes them with the page's session.
+_BRIDGE_JS = r"""// TandemLLM Lab panel bridge (served by the app, runs in the plugin's sandboxed frame).
+const q = new URLSearchParams(location.search);
+// the plugin's id comes from this frame's own path (/dashboard/lab/<id>/frame), not from the query
+const id = decodeURIComponent(location.pathname.split('/')[3] || '') || q.get('id') || '';
+const tag = q.get('tag') || '';
+const v = q.get('v') || '0';
+const n = q.get('n') || '0';
+const here = new URL(location.href);
+const prefix = `/v1/engine/lab/${id}/`;
+const parentWin = window.parent;
+let seq = 0;
+const pending = new Map();
+window.addEventListener('message', (ev) => {
+  if (ev.source !== parentWin) return;
+  const m = ev.data;
+  if (!m || m.type !== 'lab-fetch-result' || !pending.has(m.rid)) return;
+  const { resolve, reject } = pending.get(m.rid);
+  pending.delete(m.rid);
+  if (m.error) { reject(new Error(m.error)); return; }
+  resolve(new Response(m.body ?? '', { status: m.status, headers: { 'Content-Type': m.contentType || 'application/json' } }));
+});
+window.fetch = (input, init = {}) => {
+  const raw = typeof input === 'string' ? input : (input && input.url) || String(input);
+  const u = new URL(raw, here);
+  if (u.origin !== here.origin || !u.pathname.startsWith(prefix)) {
+    return Promise.reject(new TypeError(`a Lab panel may only call ${prefix}...`));
+  }
+  const method = String(init.method || (typeof input === 'object' && input && input.method) || 'GET').toUpperCase();
+  const body = typeof init.body === 'string' ? init.body : null;
+  if (init.body != null && body === null) return Promise.reject(new TypeError('a Lab panel sends string bodies only'));
+  const rid = ++seq;
+  return new Promise((resolve, reject) => {
+    pending.set(rid, { resolve, reject });
+    parentWin.postMessage({ type: 'lab-fetch', id, rid, method, path: u.pathname + u.search, body }, '*');
+  });
+};
+import(`/dashboard/lab/${encodeURIComponent(id)}/app/panel.js?v=${encodeURIComponent(v)}&n=${encodeURIComponent(n)}`)
+  .then(() => {
+    if (!customElements.get(tag)) throw new Error(`the panel module did not register <${tag}>`);
+    document.getElementById('lab-slot').appendChild(document.createElement(tag));
+    parentWin.postMessage({ type: 'lab-panel', id, state: 'ready' }, '*');
+  })
+  .catch((err) => parentWin.postMessage({ type: 'lab-panel', id, state: 'error', message: String((err && err.message) || err) }, '*'));
+"""
+
+
+def _send(handler, status: int, ctype: str, data: bytes, extra=()) -> None:
+    handler.send_response(status)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    for name, value in extra:
+        handler.send_header(name, value)
+    handler.end_headers()
+    try:
+        handler.wfile.write(data)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _origin(handler) -> str | None:
+    """The page's own origin (scheme://host[:port]) from the request, or None when the Host header
+    is not a plain host: the frame's Content-Security-Policy names it."""
+    host = str(handler.headers.get("Host") or "")
+    if not re.fullmatch(r"(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.\-]+)(?::\d{1,5})?", host):
+        return None
+    proto = str(handler.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    return f"{'https' if proto == 'https' else 'http'}://{host}"
+
+
+def _panel_query(handler) -> dict:
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(getattr(handler, "path", "") or "").query)
+    return {k: (v[0] if v else "") for k, v in query.items()}
+
+
+def _plugin_enabled(pid: str) -> bool:
+    try:
+        return bool(((read_state(lab_root())["plugins"] or {}).get(pid) or {}).get("enabled"))
+    except LabError:
+        return False
+
+
+def _plugin_element(pid: str) -> str:
+    """The element the plugin's manifest names for its panel ("" when it names none)."""
+    try:
+        ui = load_manifest(_plugin_dir(lab_root(), pid)).get("ui") or {}
+        return str(ui.get("element") or "") if isinstance(ui, dict) else ""
+    except (LabError, OSError):
+        return ""
+
+
+def _serve_frame(handler, pid: str, q: dict) -> None:
+    """The sandbox document a plugin's panel runs in: an opaque origin (CSP sandbox, no
+    allow-same-origin), no network of its own, and the app's bridge as its only script."""
+    tag = q.get("tag") or ""
+    origin = _origin(handler)
+    if not ELEMENT_RE.match(tag) or tag != _plugin_element(pid) or origin is None:
+        return _json_err(handler, 400, "bad_request", "tag must be the plugin's [ui] element")
+    csp = (f"sandbox allow-scripts; default-src 'none'; script-src {origin}; style-src {origin} 'unsafe-inline'; "
+           f"img-src {origin} data:; font-src {origin} data:; connect-src 'none'; form-action 'none'; "
+           f"base-uri 'none'; frame-ancestors 'self'")
+    bridge = "/dashboard/lab/" + pid + "/app/_bridge.js?" + urllib.parse.urlencode(
+        {"id": pid, "tag": tag, "v": q.get("v") or "0", "n": q.get("n") or "0"})
+    html = ("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            f"<title>Lab panel: {pid}</title>"
+            "<style>html,body{margin:0;height:100%;background:transparent}#lab-slot{height:100%}</style>"
+            f"</head><body><div id=\"lab-slot\"></div><script type=\"module\" src=\"{bridge}\"></script>"
+            "</body></html>\n").encode()
+    _send(handler, 200, "text/html; charset=utf-8", html,
+          extra=(("Content-Security-Policy", csp), ("X-Frame-Options", "SAMEORIGIN"),
+                 ("Referrer-Policy", "no-referrer")))
+
+
+def _serve_page(handler, pid: str, q: dict) -> None:
+    """The full-page wrapper: a page of the app with nothing but the sandboxed frame in it."""
+    tag = q.get("tag") or ""
+    if not ELEMENT_RE.match(tag) or tag != _plugin_element(pid):
+        return _json_err(handler, 400, "bad_request", "tag must be the plugin's [ui] element")
+    src = "/dashboard/lab/" + pid + "/frame?" + urllib.parse.urlencode(
+        {"id": pid, "tag": tag, "v": q.get("v") or "0", "n": q.get("n") or "0"})
+    html = ("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            f"<title>Lab panel: {pid}</title>"
+            "<style>html,body{margin:0;height:100%;background:#0b0d10}"
+            "iframe{border:0;width:100%;height:100%;display:block}</style>"
+            f"</head><body><iframe sandbox=\"allow-scripts\" src=\"{src}\" title=\"Lab panel {pid}\"></iframe>"
+            "</body></html>\n").encode()
+    _send(handler, 200, "text/html; charset=utf-8", html,
+          extra=(("Content-Security-Policy", "default-src 'none'; frame-src 'self'; style-src 'unsafe-inline'"),
+                 ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "no-referrer")))
 
 
 def serve_panel(handler, raw_path: str) -> None:
-    """`/dashboard/lab/<id>/app/<file>` from `<lab>/plugins/<id>/app/`, nothing else, no escapes."""
+    """`/dashboard/lab/<id>/...`: a plugin's panel frame, the page that embeds it full-screen, the
+    bridge script (the app's own), and the plugin's panel files. The plugin must be enabled; the
+    files are scripts, styles, data, images and fonts, never markup a plugin wrote."""
     rest = raw_path[len(PANELS):]
     parts = [urllib.parse.unquote(p) for p in rest.split("/")]
-    if len(parts) < 3 or parts[1] != "app":
+    if len(parts) < 2 or not ID_RE.match(parts[0]):
         return _json_err(handler, 404, "not_found", "no such Lab panel file")
-    pid, files = parts[0], parts[2:]
-    if not ID_RE.match(pid) or any(not f or f in (".", "..") or "/" in f or "\\" in f or "\x00" in f for f in files):
+    pid, kind = parts[0], parts[1]
+    if not _plugin_enabled(pid):
         return _json_err(handler, 404, "not_found", "no such Lab panel file")
+    q = _panel_query(handler)
+    if kind == "frame" and len(parts) == 2:
+        return _serve_frame(handler, pid, q)
+    if kind == "page" and len(parts) == 2:
+        return _serve_page(handler, pid, q)
+    if kind != "app" or len(parts) < 3:
+        return _json_err(handler, 404, "not_found", "no such Lab panel file")
+    files = parts[2:]
+    if any(not f or f in (".", "..") or "/" in f or "\\" in f or "\x00" in f for f in files):
+        return _json_err(handler, 404, "not_found", "no such Lab panel file")
+    cross = (("Access-Control-Allow-Origin", "*"), ("Cross-Origin-Resource-Policy", "cross-origin"))
+    if files == ["_bridge.js"]:
+        return _send(handler, 200, "text/javascript; charset=utf-8", _BRIDGE_JS.encode(), extra=cross)
     base = os.path.realpath(os.path.join(lab_root(), "plugins", pid, "app"))
     target = os.path.realpath(os.path.join(base, *files))
     if not (target == base or target.startswith(base + os.sep)) or not os.path.isfile(target):
+        return _json_err(handler, 404, "not_found", "no such Lab panel file")
+    ctype = PANEL_MIME.get(os.path.splitext(target)[1].lower())
+    if ctype is None:          # .html, .svg and anything else: not served
         return _json_err(handler, 404, "not_found", "no such Lab panel file")
     try:
         with open(target, "rb") as fh:
             data = fh.read(16 * 1024 * 1024)
     except OSError:
         return _json_err(handler, 404, "not_found", "no such Lab panel file")
-    ctype = _MIME.get(os.path.splitext(target)[1].lower(), "application/octet-stream")
-    handler.send_response(200)
-    handler.send_header("Content-Type", ctype)
-    handler.send_header("Content-Length", str(len(data)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.end_headers()
-    try:
-        handler.wfile.write(data)
-    except (BrokenPipeError, ConnectionResetError):
-        pass
+    _send(handler, 200, ctype, data, extra=cross)

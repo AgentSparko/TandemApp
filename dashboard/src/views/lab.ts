@@ -1,21 +1,19 @@
 // <qse-lab>: the TandemLLM Lab. Installed plugins, one plugin's description (manifest, README,
-// credits, paper, skills, files, audit), Install from GitHub, the registry, the engine's Lab
-// status and the config; an enabled plugin's panel is imported from /dashboard/lab/<id>/app/
-// panel.js into a slot and removed again when it is disabled.
+// credits, paper, skills, files, audit, and a newer version when the registry has one), Install
+// from GitHub, the registry, the engine's Lab status and the config. An enabled plugin's panel is
+// a sandboxed iframe of /dashboard/lab/<id>/frame in a slot that stays while another tab is
+// shown; the page relays the panel's fetches and never loads a plugin's files itself. The state
+// and the actions are LabPage's (lib/lab.ts); this file draws them.
 
 import { css, html, nothing, LitElement, type TemplateResult } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement } from 'lit/decorators.js';
 import { auth, type Me } from '../api/auth';
-import { describeError } from '../api/client';
-import { labApi, type LabConfig, type LabDetail, type LabEngineStatus, type LabPlugin, type LabRegistry, type LabResult, type LabTestResult } from '../api/lab';
+import { labApi, type LabConfig, type LabDetail, type LabEngineStatus, type LabPlugin, type LabRegistry, type LabTestResult } from '../api/lab';
 import {
-  CHAT_MODE_NOTE, LAB_HOST_OFF_NOTE, MANIFEST_RULES, READ_ONLY_NOTE, TABS, PanelLoader, auditWords, canWriteLab,
-  configError, detailCounts, disablePlan, enablePlan, engineWords, envWords, kindWords, knobsText, labHostRunning,
-  manifestRows, refusalOf, registryInstall, resultWords, safeExternalUrl, statusFor, tabTitle, type Ask, type LabTab,
+  CHAT_MODE_NOTE, LAB_HOST_OFF_NOTE, MANIFEST_RULES, PANEL_TAG_NOTE, READ_ONLY_NOTE, TABS, LabPage, auditWords, detailCounts,
+  engineWords, envWords, kindWords, knobsText, labHostRunning, lastCheckedWords, manifestRows, pageUrl, panelSlotFor,
+  registryInstall, safeExternalUrl, statusFor, tabTitle, updateState, type Ask, type LabTab, type PanelHost,
 } from '../lib/lab';
-import { ApiError } from '../api/client';
-
-const EMPTY: LabConfig = { engine_repo: '', engine_unit: '', backend_id: '', engine_python: '' };
 
 @customElement('qse-lab')
 export class QseLab extends LitElement {
@@ -33,6 +31,7 @@ export class QseLab extends LitElement {
     .lab-tabs button { border: 0; background: none; padding: 9px 12px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; color: inherit; opacity: .8; }
     .lab-tabs button[aria-selected=true] { border-bottom-color: currentColor; opacity: 1; font-weight: 600; }
     .lab-tabs button:disabled { cursor: default; opacity: .5; }
+    .lab-installed[hidden] { display: none; }
     .lab-cols { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 18px; align-items: start; }
     @media (max-width: 820px) { .lab-cols { grid-template-columns: 1fr; } }
     .lab-list ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -52,6 +51,7 @@ export class QseLab extends LitElement {
     .lab-detail h2 { margin: 0 0 2px; font-size: 1.12rem; }
     .lab-meta { opacity: .75; font-size: .86rem; margin: 0 0 8px; word-break: break-all; }
     .lab-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 10px; }
+    .lab-update { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
     .lab-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 8px 0; font-size: .9rem; }
     .lab-kv dt { opacity: .7; }
     .lab-kv dd { margin: 0; word-break: break-word; }
@@ -61,10 +61,9 @@ export class QseLab extends LitElement {
     .lab-section ul { margin: 0; padding-left: 18px; }
     .lab-panel-slot { margin-top: 10px; }
     .lab-panel-slot:empty { display: none; }
-    .lab-full-bar { display: flex; gap: 10px; align-items: center; margin: 0 0 10px; }
-    .lab-full-bar button { font: inherit; cursor: pointer; border: 1px solid #9a9484; border-radius: 7px; padding: 5px 10px; background: transparent; color: inherit; }
-    .lab-full .lab-panel-slot { margin-top: 0; min-height: calc(100vh - 150px); }
-    .lab-section h3 button { margin-left: 10px; font-size: .8rem; text-transform: none; letter-spacing: 0; }
+    .lab-panel-slot iframe { display: block; width: 100%; min-height: 480px; border: 1px solid #c9c3b4; border-radius: 8px; background: #fff; }
+    .lab-panel-slot iframe[data-state=error] { border-color: #b0433a; }
+    .lab-section h3 a { margin-left: 10px; font-size: .8rem; text-transform: none; letter-spacing: 0; }
     .lab-empty { opacity: .75; }
     .lab-form { display: grid; gap: 10px; max-width: 680px; }
     .lab-form label { display: grid; gap: 3px; font-size: .9rem; }
@@ -75,337 +74,74 @@ export class QseLab extends LitElement {
     .lab-audit li { padding: 2px 0; border-bottom: 1px dashed #c9c3b4; }
   `;
 
-  @state() private tab: LabTab = 'installed';
-  @state() private plugins: LabPlugin[] = [];
-  @state() private selected: string | null = null;
-  @state() private detail: LabDetail | null = null;
-  @state() private registry: LabRegistry | null = null;
-  @state() private engine: LabEngineStatus | null = null;
-  @state() private engineError: string | null = null;
-  @state() private me: Me | null = null;
-  @state() private loading = true;
-  @state() private busy: string | null = null;
-  @state() private notice = '';
-  @state() private error = '';
-  @state() private pending: Ask | null = null;
-  @state() private panelError = '';
-  @state() private full = false;
-  @state() private installUrl = '';
-  @state() private installRef = '';
-  @state() private installSubdir = '';
-  @state() private cfg: LabConfig = { ...EMPTY };
+  private page: LabPage;
 
-  private loader: PanelLoader | null = null;
-  private loadSeq = 0;
+  constructor() {
+    super();
+    // the panel's slot: the page creates the frame, keeps it while it is there, answers its
+    // window messages and makes its fetches with its own session
+    const panel: PanelHost<HTMLIFrameElement> = {
+      create: (tag, attrs) => {
+        const el = document.createElement(tag) as HTMLIFrameElement;
+        for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+        return el;
+      },
+      append: (el) => { this.panelSlot()?.appendChild(el); },
+      remove: (el) => el.remove(),
+      holds: (el) => !!this.panelSlot()?.contains(el),
+      listen: (fn) => {
+        const on = (ev: MessageEvent) => fn(ev);
+        window.addEventListener('message', on);
+        return () => window.removeEventListener('message', on);
+      },
+      fetch: (path, init) => fetch(path, init),
+      ready: () => this.updateComplete,
+    };
+    this.page = new LabPage({ api: labApi, me: () => auth.me(), panel, confirm: (message) => window.confirm(message) });
+    this.page.onChange = () => this.requestUpdate();
+  }
 
   connectedCallback(): void {
     super.connectedCallback();
-    void this.init();
+    void this.page.init();
   }
 
-  private get canWrite(): boolean {
-    return canWriteLab(this.me);
+  disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this.page.dispose();
   }
 
-  private async init(): Promise<void> {
-    this.loading = true;
-    try {
-      const [me, list] = await Promise.all([auth.me(), labApi.plugins()]);
-      this.me = me;
-      this.plugins = list.plugins;
-      if (this.selected && !this.plugins.some((p) => p.id === this.selected)) this.selected = null;
-      if (!this.selected && this.plugins.length) this.selected = this.plugins[0].id;
-      if (this.selected) await this.loadDetail(this.selected);
-      await this.loadEngine();
-    } catch (e) {
-      this.error = describeError(e).message;
-    } finally {
-      this.loading = false;
-      await this.updateComplete;
-      await this.syncPanel();
-    }
-  }
-
-  private async refresh(): Promise<void> {
-    try {
-      const list = await labApi.plugins();
-      this.plugins = list.plugins;
-      if (this.selected && !this.plugins.some((p) => p.id === this.selected)) {
-        this.selected = null;
-        this.detail = null;
-        this.loader?.clear();
-      } else if (this.selected) {
-        await this.loadDetail(this.selected);
-      }
-    } catch (e) {
-      this.error = describeError(e).message;
-    }
-    await this.updateComplete;
-    await this.syncPanel();
-  }
-
-  private async loadDetail(id: string): Promise<void> {
-    const seq = ++this.loadSeq;
-    try {
-      const d = await labApi.plugin(id);
-      if (seq === this.loadSeq) this.detail = d;
-    } catch (e) {
-      if (seq === this.loadSeq) {
-        this.detail = null;
-        this.error = describeError(e).message;
-      }
-    }
-  }
-
-  private async loadEngine(): Promise<void> {
-    try {
-      this.engine = await labApi.engine();
-      this.engineError = null;
-      this.cfg = { ...EMPTY, ...(this.engine?.config ?? {}) };
-    } catch (e) {
-      this.engine = null;
-      this.engineError = describeError(e).message;
-    }
-  }
-
-  private async select(id: string): Promise<void> {
-    if (this.selected === id) return;
-    this.selected = id;
-    this.full = false;
-    this.error = '';
-    this.notice = '';
-    this.panelError = '';
-    this.detail = null;
-    this.loader?.clear();
-    await this.loadDetail(id);
-    await this.updateComplete;
-    await this.syncPanel();
-  }
+  // the page's state, as the templates read it
+  private get tab(): LabTab { return this.page.tab; }
+  private get plugins(): LabPlugin[] { return this.page.plugins; }
+  private get selected(): string | null { return this.page.selected; }
+  private get detail(): LabDetail | null { return this.page.detail; }
+  private get registry(): LabRegistry | null { return this.page.registry; }
+  private get engine(): LabEngineStatus | null { return this.page.engine; }
+  private get engineError(): string | null { return this.page.engineError; }
+  private get me(): Me | null { return this.page.me; }
+  private get loading(): boolean { return this.page.loading; }
+  private get busy(): string | null { return this.page.busy; }
+  private get notice(): string { return this.page.notice; }
+  private get error(): string { return this.page.error; }
+  private get pending(): Ask | null { return this.page.pending; }
+  private get panelError(): string { return this.page.panelError; }
+  private get installUrl(): string { return this.page.installUrl; }
+  private get installRef(): string { return this.page.installRef; }
+  private get installSubdir(): string { return this.page.installSubdir; }
+  private get cfg(): LabConfig { return this.page.cfg; }
+  private get canWrite(): boolean { return this.page.canWrite; }
 
   private panelSlot(): HTMLElement | null {
-    return (this.renderRoot as ShadowRoot).querySelector('.lab-panel-slot') as HTMLElement | null;
-  }
-
-  private ensureLoader(): PanelLoader {
-    if (!this.loader) {
-      this.loader = new PanelLoader({
-        create: (tag) => document.createElement(tag),
-        append: (el) => {
-          const slot = this.panelSlot();
-          if (slot && el instanceof Node) slot.appendChild(el);
-        },
-        remove: (el) => {
-          if (el instanceof HTMLElement) el.remove();
-        },
-      });
-    }
-    return this.loader;
-  }
-
-  private async syncPanel(): Promise<void> {
-    const p = this.plugins.find((x) => x.id === this.selected);
-    if (!p || !p.enabled || !p.panel) {
-      this.loader?.clear();
-      this.panelError = '';
-      return;
-    }
-    try {
-      this.panelError = '';
-      await this.ensureLoader().show(p);
-    } catch (e) {
-      this.panelError = `The panel did not load: ${describeError(e).message}`;
-    }
-  }
-
-  /** The panel as a page of its own. The panel element is moved into the full-page slot, not
-   *  imported again, so the plugin keeps whatever it was showing. */
-  private async setFull(on: boolean): Promise<void> {
-    this.full = on;
-    await this.updateComplete;
-    const el = this.loader?.element;
-    const slot = this.panelSlot();
-    if (el instanceof Node && slot && el.parentElement !== slot) slot.appendChild(el);
-  }
-
-  private switchTab(t: LabTab): void {
-    this.tab = t;
-    this.full = false;
-    this.error = '';
-    this.notice = '';
-    if (t === 'registry' && !this.registry) void this.loadRegistry();
-    if (t === 'engine') void this.loadEngine();
-  }
-
-  private async loadRegistry(): Promise<void> {
-    this.busy = 'registry';
-    try {
-      this.registry = await labApi.registry();
-    } catch (e) {
-      this.registry = { plugins: [], error: describeError(e).message };
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private async doEnable(id: string, confirmed = false): Promise<void> {
-    const p = this.plugins.find((x) => x.id === id);
-    if (!p) return;
-    const plan = enablePlan(p, confirmed);
-    if (plan.confirm) {
-      this.pending = plan;
-      return;
-    }
-    this.pending = null;
-    this.busy = `enable:${id}`;
-    this.error = '';
-    try {
-      const r = await labApi.enable(id, plan.confirmRestart);
-      this.notice = resultWords(r, 'enable');
-      await this.refresh();
-      await this.loadEngine();
-    } catch (e) {
-      await this.failed(e, 'enable', id);
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private async doDisable(id: string, confirmed = false, cascade = false): Promise<void> {
-    const p = this.plugins.find((x) => x.id === id);
-    if (!p) return;
-    const dependants = cascade ? [] : this.plugins.filter((x) => x.enabled && x.requires.includes(id)).map((x) => x.id);
-    const plan = disablePlan(p, dependants, confirmed, cascade);
-    if (plan.confirm) {
-      this.pending = plan;
-      return;
-    }
-    this.pending = null;
-    this.busy = `disable:${id}`;
-    this.error = '';
-    try {
-      const r = await labApi.disable(id, plan.confirmRestart, plan.cascade);
-      this.loader?.onDisabled(id);
-      this.notice = resultWords(r, 'disable');
-      await this.refresh();
-      await this.loadEngine();
-    } catch (e) {
-      await this.failed(e, 'disable', id);
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private async failed(e: unknown, action: 'enable' | 'disable', id: string): Promise<void> {
-    const body = e instanceof ApiError ? e.body : undefined;
-    const refusal = refusalOf(body);
-    if (refusal) {
-      // the server refused without confirmation, or a dependency stopped it: ask with its words
-      this.pending = {
-        confirm: true, id, action,
-        ...(refusal.type === 'needs_dependants' ? { cascade: true } : {}),
-        message: refusal.message,
-      };
-      this.error = '';
-      return;
-    }
-    this.error = describeError(e).message;
-  }
-
-  private async confirmPending(): Promise<void> {
-    const ask = this.pending;
-    if (!ask) return;
-    this.pending = null;
-    if (ask.action === 'enable') await this.doEnable(ask.id, true);
-    else await this.doDisable(ask.id, true, ask.cascade === true);
-  }
-
-  private async doUninstall(id: string): Promise<void> {
-    const p = this.plugins.find((x) => x.id === id);
-    if (!p) return;
-    if (!window.confirm(`Remove ${p.name || p.id}? Its files in the Lab directory are deleted.`)) return;
-    this.busy = `uninstall:${id}`;
-    this.error = '';
-    try {
-      const r = await labApi.uninstall(id);
-      this.loader?.onDisabled(id);
-      this.notice = resultWords(r, 'uninstall');
-      if (this.selected === id) {
-        this.selected = null;
-        this.detail = null;
-      }
-      await this.refresh();
-    } catch (e) {
-      this.error = describeError(e).message;
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private async doInstall(): Promise<void> {
-    const url = this.installUrl.trim();
-    if (!url) {
-      this.error = 'A repository URL (or a local git path) is required.';
-      return;
-    }
-    this.busy = 'install';
-    this.error = '';
-    this.notice = '';
-    try {
-      const r = await labApi.install({
-        url,
-        ...(this.installRef.trim() ? { ref: this.installRef.trim() } : {}),
-        ...(this.installSubdir.trim() ? { subdir: this.installSubdir.trim() } : {}),
-      });
-      this.installUrl = '';
-      this.installRef = '';
-      this.installSubdir = '';
-      this.tab = 'installed';
-      await this.refresh();
-      const id = (r as LabResult & { plugin?: { id?: string } }).plugin?.id;
-      if (id) await this.select(id);
-      this.notice = resultWords(r, 'install');     // select() clears the notice; set it after
-    } catch (e) {
-      this.error = describeError(e).message;
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private async saveConfig(): Promise<void> {
-    const bad = configError(this.cfg);
-    if (bad) {
-      this.error = bad;
-      return;
-    }
-    this.busy = 'config';
-    this.error = '';
-    try {
-      const r = await labApi.config({
-        engine_repo: this.cfg.engine_repo.trim(),
-        engine_unit: this.cfg.engine_unit.trim(),
-        backend_id: this.cfg.backend_id.trim(),
-        engine_python: (this.cfg.engine_python || '').trim(),
-      });
-      this.cfg = { ...EMPTY, ...r.config };
-      this.notice = 'Lab settings saved.';
-      await this.loadEngine();
-    } catch (e) {
-      this.error = describeError(e).message;
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  private setCfg(key: keyof LabConfig, value: string): void {
-    this.cfg = { ...this.cfg, [key]: value };
+    return (this.renderRoot as ShadowRoot | null)?.querySelector('.lab-panel-slot') ?? null;
   }
 
   private renderAsk(): TemplateResult {
     const ask = this.pending!;
     return html`<div class="lab-ask" role="alertdialog" aria-live="assertive">
       <p>${ask.message}</p>
-      <button class="primary" ?disabled=${!!this.busy} @click=${() => this.confirmPending()}>${ask.cascade ? 'Disable all and restart' : ask.action === 'enable' ? 'Restart and enable' : 'Restart and disable'}</button>
-      <button ?disabled=${!!this.busy} @click=${() => (this.pending = null)}>Cancel</button>
+      <button class="primary" ?disabled=${!!this.busy} @click=${() => this.page.confirmPending()}>${ask.cascade ? 'Disable all and restart' : ask.action === 'enable' ? 'Restart and enable' : 'Restart and disable'}</button>
+      <button ?disabled=${!!this.busy} @click=${() => this.page.cancelPending()}>Cancel</button>
     </div>`;
   }
 
@@ -417,17 +153,27 @@ export class QseLab extends LitElement {
     const unit: LabTestResult | undefined = d.tests?.unit ?? p.unit ?? undefined;
     const verify: LabTestResult | undefined = d.tests?.verify ?? p.verify ?? undefined;
     const busy = !!this.busy;
+    const upd = updateState(p);
+    const checked = lastCheckedWords(p.last_checked);
+    const framed = panelSlotFor(p);
     return html`
       <h2>${p.name || p.id} <span class="lab-badge">${p.version}</span></h2>
       <p class="lab-meta">${p.id} · ${kindWords(p)} · ${p.enabled ? 'enabled' : 'disabled'}${p.source ? ` · from ${p.source}` : ''}</p>
       ${this.panelError ? html`<div class="lab-note bad" role="alert">${this.panelError}</div>` : nothing}
       <div class="lab-actions">
         ${p.enabled
-          ? html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.doDisable(p.id)}>Disable</button>`
-          : html`<button class="primary" ?disabled=${!this.canWrite || busy} @click=${() => this.doEnable(p.id)}>Enable</button>`}
-        <button ?disabled=${!this.canWrite || busy || p.enabled} title=${p.enabled ? 'Disable it first' : ''} @click=${() => this.doUninstall(p.id)}>Uninstall</button>
-        <button ?disabled=${busy} @click=${() => this.select(p.id)}>Reload</button>
+          ? html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.page.doDisable(p.id)}>Disable</button>`
+          : html`<button class="primary" ?disabled=${!this.canWrite || busy} @click=${() => this.page.doEnable(p.id)}>Enable</button>`}
+        <button ?disabled=${!this.canWrite || busy || p.enabled} title=${p.enabled ? 'Disable it first' : ''} @click=${() => this.page.doUninstall(p.id)}>Uninstall</button>
+        <button ?disabled=${busy} @click=${() => this.page.reload()}>Reload</button>
+        <button ?disabled=${!this.canWrite || busy} @click=${() => this.page.checkUpdates()}>Check for updates</button>
       </div>
+      ${upd.show ? html`<div class="lab-update" role="status">
+        <span>${upd.words}</span>
+        <button ?disabled=${!this.canWrite || busy || upd.disabled} @click=${() => this.page.doUpdate(p.id)}>Update</button>
+        ${upd.note ? html`<span class="lab-hint">${upd.note}</span>` : nothing}
+      </div>` : nothing}
+      ${checked ? html`<p class="lab-hint">${checked}</p>` : nothing}
       ${!this.canWrite ? html`<p class="lab-hint">${READ_ONLY_NOTE}</p>` : nothing}
       ${p.requires.length ? html`<p class="lab-hint">Requires, on the engine stack: ${p.requires.join(', ')}</p>` : nothing}
       ${p.needs?.length ? html`<p class="lab-hint">Needs these plugins enabled first: ${p.needs.join(', ')}</p>` : nothing}
@@ -441,7 +187,8 @@ export class QseLab extends LitElement {
       </dl>
       <p class="lab-hint">${detailCounts(d)}</p>
       ${p.enabled && p.panel
-        ? html`<div class="lab-section"><h3>Panel <button ?disabled=${busy} @click=${() => this.setFull(true)}>Open full page</button></h3><div class="lab-panel-slot" data-plugin=${p.id}></div></div>`
+        ? html`<div class="lab-section"><h3>Panel ${framed ? html`<a href=${pageUrl(p, this.page.loader.nonceFor(p.id))} target="_blank" rel="noopener">Open full page</a>` : nothing}</h3>
+          ${framed ? html`<div class="lab-panel-slot" data-plugin=${p.id}></div>` : html`<p class="lab-hint">${PANEL_TAG_NOTE}</p>`}</div>`
         : p.panel ? html`<p class="lab-hint">This plugin has a panel; enable it to load it here.</p>` : nothing}
       ${d.paper ? html`<div class="lab-section"><h3>Paper</h3>
         <p>${paperHref ? html`<a href=${paperHref} target="_blank" rel="noopener noreferrer">${d.paper.title || paperHref}</a>` : d.paper.title || 'Untitled'}</p>
@@ -476,7 +223,7 @@ export class QseLab extends LitElement {
         ${this.plugins.length === 0
           ? html`<p class="lab-empty">No Lab plugins are installed yet. Install one from GitHub, or pick one from the Registry.</p>`
           : html`<ul>${this.plugins.map((p) => html`<li class=${p.enabled ? 'on' : ''}>
-              <button class="lab-pick" aria-pressed=${this.selected === p.id} @click=${() => this.select(p.id)}>
+              <button class="lab-pick" aria-pressed=${this.selected === p.id} @click=${() => this.page.select(p.id)}>
                 <strong>${p.name || p.id}</strong>
                 <span class="lab-badge">${kindWords(p)}</span>
                 <span class="lab-badge ${p.enabled ? 'good' : ''}">${p.enabled ? 'enabled' : 'disabled'}</span>
@@ -488,9 +235,9 @@ export class QseLab extends LitElement {
               </button>
               <div class="lab-row-actions">
                 ${p.enabled
-                  ? html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.doDisable(p.id)}>Disable</button>`
-                  : html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.doEnable(p.id)}>Enable</button>`}
-                <button ?disabled=${busy} @click=${() => this.select(p.id)}>Details</button>
+                  ? html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.page.doDisable(p.id)}>Disable</button>`
+                  : html`<button ?disabled=${!this.canWrite || busy} @click=${() => this.page.doEnable(p.id)}>Enable</button>`}
+                <button ?disabled=${busy} @click=${() => this.page.select(p.id)}>Details</button>
               </div>
             </li>`)}</ul>`}
       </section>
@@ -501,15 +248,15 @@ export class QseLab extends LitElement {
   }
 
   private renderInstall(): TemplateResult {
-    return html`<form class="lab-form" @submit=${(e: Event) => { e.preventDefault(); void this.doInstall(); }}>
+    return html`<form class="lab-form" @submit=${(e: Event) => { e.preventDefault(); void this.page.doInstall(); }}>
       <label>Repository URL
-        <input type="text" name="url" placeholder="https://github.com/owner/repo" .value=${this.installUrl} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.installUrl = (e.target as HTMLInputElement).value)} />
+        <input type="text" name="url" placeholder="https://github.com/owner/repo" .value=${this.installUrl} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.page.installUrl = (e.target as HTMLInputElement).value)} />
       </label>
       <label>Branch or tag <span class="lab-hint">(optional; the default branch when empty)</span>
-        <input type="text" name="ref" .value=${this.installRef} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.installRef = (e.target as HTMLInputElement).value)} />
+        <input type="text" name="ref" .value=${this.installRef} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.page.installRef = (e.target as HTMLInputElement).value)} />
       </label>
       <label>Subdirectory <span class="lab-hint">(optional; a repo that holds several plugins, e.g. plugins/my-plugin)</span>
-        <input type="text" name="subdir" .value=${this.installSubdir} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.installSubdir = (e.target as HTMLInputElement).value)} />
+        <input type="text" name="subdir" .value=${this.installSubdir} ?disabled=${!this.canWrite || this.busy === 'install'} @input=${(e: Event) => (this.page.installSubdir = (e.target as HTMLInputElement).value)} />
       </label>
       <div><button class="primary" type="submit" ?disabled=${!this.canWrite || this.busy === 'install'}>${this.busy === 'install' ? 'Installing…' : 'Install (disabled)'}</button></div>
       <p class="lab-hint">The Lab clones the repository, checks its manifest, files, patch and leaks, and installs it disabled. Turning it on is a separate step. Patch plugins check the engine stack at install.</p>
@@ -534,17 +281,11 @@ export class QseLab extends LitElement {
               ${e.summary ? html`<div class="lab-sum">${e.summary}</div>` : nothing}
               <div class="lab-actions">
                 ${href ? html`<a href=${href} target="_blank" rel="noopener noreferrer">Homepage</a>` : nothing}
-                <button ?disabled=${!this.canWrite || !src} title=${src ? '' : 'This entry names no repository'} @click=${() => {
-                  if (!src) return;
-                  this.installUrl = src.url;
-                  this.installRef = src.ref || '';
-                  this.installSubdir = src.subdir || '';
-                  this.tab = 'install';
-                }}>Use in Install…</button>
+                <button ?disabled=${!this.canWrite || !src} title=${src ? '' : 'This entry names no repository'} @click=${() => { if (src) this.page.useInInstall(src); }}>Use in Install…</button>
               </div>
             </div>`;
           })}</div>`}
-      <div class="lab-actions"><button ?disabled=${this.busy === 'registry'} @click=${() => this.loadRegistry()}>Reload registry</button></div>`;
+      <div class="lab-actions"><button ?disabled=${this.busy === 'registry'} @click=${() => this.page.loadRegistry()}>Reload registry</button></div>`;
   }
 
   private renderEngine(): TemplateResult {
@@ -571,18 +312,18 @@ export class QseLab extends LitElement {
         <p class="lab-hint">${CHAT_MODE_NOTE}</p>
       </div>
       <div class="lab-section"><h3>Lab settings</h3>
-        <form class="lab-form" @submit=${(ev: Event) => { ev.preventDefault(); void this.saveConfig(); }}>
+        <form class="lab-form" @submit=${(ev: Event) => { ev.preventDefault(); void this.page.saveConfig(); }}>
           <label>Engine checkout (git) — <code>engine_repo</code>
-            <input type="text" name="engine_repo" placeholder="/path/to/TandemEngine" .value=${this.cfg.engine_repo} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.setCfg('engine_repo', (ev.target as HTMLInputElement).value)} />
+            <input type="text" name="engine_repo" placeholder="/path/to/TandemEngine" .value=${this.cfg.engine_repo} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.page.setCfg('engine_repo', (ev.target as HTMLInputElement).value)} />
           </label>
           <label>Engine systemd user unit — <code>engine_unit</code>
-            <input type="text" name="engine_unit" placeholder="tandem-engine-8020" .value=${this.cfg.engine_unit} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.setCfg('engine_unit', (ev.target as HTMLInputElement).value)} />
+            <input type="text" name="engine_unit" placeholder="tandem-engine-8020" .value=${this.cfg.engine_unit} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.page.setCfg('engine_unit', (ev.target as HTMLInputElement).value)} />
           </label>
           <label>Engine Python interpreter — <code>engine_python</code> <span class="lab-hint">(an executable file; runs a plugin's tests.unit / tests.verify, CPU only)</span>
-            <input type="text" name="engine_python" placeholder="/path/to/python" .value=${this.cfg.engine_python || ''} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.setCfg('engine_python', (ev.target as HTMLInputElement).value)} />
+            <input type="text" name="engine_python" placeholder="/path/to/python" .value=${this.cfg.engine_python || ''} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.page.setCfg('engine_python', (ev.target as HTMLInputElement).value)} />
           </label>
           <label>Engine backend — <code>backend_id</code> <span class="lab-hint">(empty: the first enabled TandemEngine)</span>
-            <input type="text" name="backend_id" placeholder="engine" .value=${this.cfg.backend_id} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.setCfg('backend_id', (ev.target as HTMLInputElement).value)} />
+            <input type="text" name="backend_id" placeholder="engine" .value=${this.cfg.backend_id} ?disabled=${!this.canWrite || busy} @input=${(ev: Event) => this.page.setCfg('backend_id', (ev.target as HTMLInputElement).value)} />
           </label>
           <div><button class="primary" type="submit" ?disabled=${!this.canWrite || busy}>Save Lab settings</button></div>
           <p class="lab-hint">Restarting is done with systemctl --user (no sudo); the Lab polls the backend's /health and falls back to safe-mode on failure. In chat mode TandemApp's conductor holds the engine's one extension slot, so the Lab host cannot run there.</p>
@@ -591,14 +332,6 @@ export class QseLab extends LitElement {
   }
 
   render(): TemplateResult {
-    if (this.full && this.detail) {
-      const p = this.detail.plugin;
-      return html`<div class="lab-page lab-full">
-        <div class="lab-full-bar"><strong>${p.name || p.id}</strong><button @click=${() => this.setFull(false)}>Back to the plugin</button></div>
-        ${this.panelError ? html`<div class="lab-note bad" role="alert">${this.panelError}</div>` : nothing}
-        <div class="lab-panel-slot" data-plugin=${p.id}></div>
-      </div>`;
-    }
     return html`<div class="lab-page">
       <h1>Lab</h1>
       <p class="lab-sub">Experiments and ported papers for this TandemLLM engine: install a plugin, turn it on, use its panel or routes, turn it off and remove it. Patches live on the engine checkout's <code>lab/stack</code> branch and revert exactly.</p>
@@ -607,14 +340,12 @@ export class QseLab extends LitElement {
       ${this.error ? html`<div class="lab-note bad" role="alert">${this.error}</div>` : nothing}
       ${this.pending ? this.renderAsk() : nothing}
       <nav class="lab-tabs" role="tablist" aria-label="Lab pages">
-        ${TABS.map((t) => html`<button role="tab" aria-selected=${this.tab === t} ?disabled=${this.loading || !!this.busy} @click=${() => this.switchTab(t)}>${tabTitle(t)}</button>`)}
+        ${TABS.map((t) => html`<button role="tab" aria-selected=${this.tab === t} ?disabled=${this.loading || !!this.busy} @click=${() => this.page.switchTab(t)}>${tabTitle(t)}</button>`)}
       </nav>
       ${this.loading
         ? html`<p class="lab-empty">Loading the Lab…</p>`
-        : this.tab === 'installed' ? this.renderInstalled()
-        : this.tab === 'install' ? this.renderInstall()
-        : this.tab === 'registry' ? this.renderRegistry()
-        : this.renderEngine()}
+        : html`<div class="lab-installed" ?hidden=${this.tab !== 'installed'}>${this.renderInstalled()}</div>
+          ${this.tab === 'install' ? this.renderInstall() : this.tab === 'registry' ? this.renderRegistry() : this.tab === 'engine' ? this.renderEngine() : nothing}`}
     </div>`;
   }
 }

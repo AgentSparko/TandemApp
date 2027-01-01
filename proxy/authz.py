@@ -142,7 +142,8 @@ ROUTES: tuple = (
     # admin/owner (`trust`), and the handlers require a same-origin request on top of that.
     (("POST", "DELETE"), "prefix", "/v1/dashboard/lab", "trust"),
     (GET, "prefix", "/v1/engine/lab", "read"),
-    (("POST", "DELETE"), "prefix", "/v1/engine/lab", "trust"),
+    # the relay carries every method a plugin's route may use (the engine's Lab host answers `*`)
+    (("POST", "PUT", "PATCH", "DELETE"), "prefix", "/v1/engine/lab", "trust"),
     # families whose handlers check a route kind of their own (KIND_PERMISSION)
     (ANY, "prefix", "/v1/fleet", "read"),
     (ANY, "prefix", "/v1/settings", "read"),

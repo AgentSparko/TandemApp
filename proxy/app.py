@@ -403,6 +403,11 @@ class Handler(BaseHTTPRequestHandler):
                        extra_headers=(("WWW-Authenticate", 'Bearer realm="TandemLLM"'),))
         return False
 
+    def _may(self, route: str) -> bool:
+        """Whether this request may use `route`, without answering: `_allowed` sends the refusal.
+        A handler that only wants to know (to show a reader less) asks here."""
+        return STATE["auth"].decide(route, self._peer(), self.headers) == "ok"
+
     def _cross_site(self) -> bool:
         """A write from another site or origin (tandemapp/auth.py same_origin): 403, True. The
         configuration's and the conductor's writes take no cookie on an open controller or from

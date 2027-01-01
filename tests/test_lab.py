@@ -10,16 +10,21 @@ are local git repositories (or plain directories) in a temp dir.
 
 from __future__ import annotations
 
+import functools
 import glob
+import inspect
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -75,6 +80,27 @@ def labenv(tmp_path, monkeypatch):
     monkeypatch.setenv("TANDEM_LAB_HEALTH_TIMEOUT", "0.6")
     monkeypatch.setenv("TANDEM_LAB_HEALTH_INTERVAL", "0.03")
     return types.SimpleNamespace(root=root, systemd=systemd, host=host)
+
+
+REAL_VALID_URL = lab._valid_url
+
+
+def _local_valid_url(url):
+    """The tests install from local repositories and directories; the public-https rule of
+    `_valid_url` has its own test (`@pytest.mark.real_urls`)."""
+    url = (url or "").strip()
+    if not url:
+        raise lab.LabError(400, "bad_request", "url is required")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme in ("https", "file") or (parts.scheme == "" and os.path.isabs(url)):
+        return url
+    raise lab.LabError(400, "bad_request", "install from an https URL")
+
+
+@pytest.fixture(autouse=True)
+def local_install_urls(monkeypatch, request):
+    if request.node.name != "test_install_takes_public_https_urls_only":
+        monkeypatch.setattr(lab, "_valid_url", _local_valid_url)
 
 
 class FakeEngine:
@@ -174,7 +200,7 @@ class FakeRunner:
                     continue
         if repo:
             try:
-                with open(os.path.join(repo, "run", "serve.env"), "r", encoding="utf-8") as fh:
+                with open(os.path.join(repo, "ops", "serve.env"), "r", encoding="utf-8") as fh:
                     for line in fh:
                         if line.strip().startswith("QSE_EXT="):
                             env["QSE_EXT"] = line.strip().split("=", 1)[1]
@@ -270,8 +296,8 @@ def make_engine(tmp_path):
     (repo / "engine").mkdir()
     (repo / "engine" / "ops.py").write_text("def scale():\n    x = 1\n    y = 2\n    return x + y\n")
     (repo / "engine" / "other.py").write_text("def other():\n    return 2\n")
-    (repo / "run").mkdir()
-    (repo / "run" / "serve.env").write_text(ENV_TEXT)
+    (repo / "ops").mkdir()
+    (repo / "ops" / "serve.env").write_text(ENV_TEXT)
     (repo / "README.md").write_text("engine\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-m", "base")
@@ -517,7 +543,7 @@ def test_patch_stack_apply_dependency_revert_and_host(environment, tmp_path):
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     config_for(root, repo)
-    env_text = (repo / "run" / "serve.env").read_text()
+    env_text = (repo / "ops" / "serve.env").read_text()
     alpha = restart_plugin(repo, root, "alpha", env={"NEMOCHONK_MOE_TOPK": "4"}, epoch="expert-v1")
     # beta's patch is written against alpha's stack: it changes the y line in a tree that already
     # has alpha's x line, so it merges on alpha and alpha can no longer revert under it
@@ -563,7 +589,7 @@ def test_patch_stack_apply_dependency_revert_and_host(environment, tmp_path):
     # one commit per enabled patch on lab/stack
     assert git(repo, "log", "-1", "--format=%s").strip() == "lab: alpha 0.1.0"
     # the Lab host: QSE_EXT=lab_host in serve.env, lab_host.py installed, host drop-in with the dir
-    assert "QSE_EXT=lab_host" in (repo / "run" / "serve.env").read_text()
+    assert "QSE_EXT=lab_host" in (repo / "ops" / "serve.env").read_text()
     assert (repo / "lab_host.py").read_text() == "# fake Lab host\n"
     host_drop = env.labenv.systemd / "tandem-engine-8120.service.d" / "50-lab-host.conf"
     assert 'Environment="TANDEM_LAB_DIR=' + str(root) + '"' in host_drop.read_text()
@@ -603,7 +629,7 @@ def test_patch_stack_apply_dependency_revert_and_host(environment, tmp_path):
     assert "y = 2" in (repo / "engine" / "ops.py").read_text() and "x = 10" in (repo / "engine" / "ops.py").read_text()
     assert not (env.labenv.systemd / "tandem-engine-8120.service.d" / "50-lab-beta.conf").exists()
     # one patch still enabled: the Lab host stays on
-    assert "QSE_EXT=lab_host" in (repo / "run" / "serve.env").read_text()
+    assert "QSE_EXT=lab_host" in (repo / "ops" / "serve.env").read_text()
 
     out = lab.disable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
     assert out["enabled"] is False and out["host_changed"] is True
@@ -614,7 +640,7 @@ def test_patch_stack_apply_dependency_revert_and_host(environment, tmp_path):
     assert not (root / "stack.json").exists()
     # serve.env is byte-identical to before, the host drop-in is gone, and the lab_host.py the
     # Lab installed is removed again (with its host.json marker)
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert not host_drop.exists()
     assert not (repo / "lab_host.py").exists()
     assert not (root / "host.json").exists()
@@ -627,7 +653,7 @@ def test_safe_mode_and_rollback_when_the_engine_does_not_come_back(environment, 
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     config_for(root, repo)
-    env_text = (repo / "run" / "serve.env").read_text()
+    env_text = (repo / "ops" / "serve.env").read_text()
     restart_plugin(repo, root, "alpha", env={"NEMOCHONK_MOE_TOPK": "4"})
     # the first and the safe-mode restart both fail; the rollback restart comes up
     engine.fail_until = 2
@@ -643,7 +669,7 @@ def test_safe_mode_and_rollback_when_the_engine_does_not_come_back(environment, 
     assert lab.read_state(str(root))["plugins"]["alpha"]["enabled"] is False
     assert lab._branch(str(repo)) == "main" and "x = 1" in (repo / "engine" / "ops.py").read_text()
     assert git(repo, "branch", "--list", "lab/stack").strip() == ""
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert not (root / "safe-mode").exists()
     assert not (env.labenv.systemd / "tandem-engine-8120.service.d" / "50-lab-alpha.conf").exists()
     assert not (env.labenv.systemd / "tandem-engine-8120.service.d" / "50-lab-host.conf").exists()
@@ -668,23 +694,30 @@ def test_safe_mode_and_rollback_when_the_engine_does_not_come_back(environment, 
     # and a later disable (engine healthy now) takes the tree back to the base exactly
     out = lab.disable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
     assert out["enabled"] is False and lab._branch(str(repo)) == "main"
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert git(repo, "status", "--porcelain", "--untracked-files=no").strip() == ""
 
 
-def test_safe_mode_recovery_keeps_the_plugin_and_removes_safe_mode(environment, tmp_path):
+def test_a_failed_restart_rolls_back_even_when_safe_mode_comes_up(environment, tmp_path):
     env = environment
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     config_for(root, repo)
+    env_text = (repo / "ops" / "serve.env").read_text()
     restart_plugin(repo, root, "alpha")
     engine.fail_until = 1          # the normal restart fails; the safe-mode restart comes up
-    out = lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
-    assert out["enabled"] is True and out["restarted"] is True
-    assert [c for c in runner.calls if c[0] == "restart"] == [("restart", "tandem-engine-8120.service")] * 2
-    assert not (root / "safe-mode").exists()          # removed once the engine answered
-    assert lab.read_state(str(root))["plugins"]["alpha"]["enabled"] is True
-    assert "x = 10" in (repo / "engine" / "ops.py").read_text()
+    with pytest.raises(lab.LabError) as e:
+        lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
+    assert e.value.status == 503 and e.value.kind == "engine_unhealthy"
+    assert e.value.facts["rolled_back"] is True and e.value.facts["safe_mode"] is False
+    # the failed restart, the safe-mode one, and the one after the rollback
+    assert [c for c in runner.calls if c[0] == "restart"] == [("restart", "tandem-engine-8120.service")] * 3
+    # rolled back: the plugin is off, its patch is gone, the checkout is back on main, no safe-mode
+    assert lab.read_state(str(root))["plugins"]["alpha"]["enabled"] is False
+    assert lab._branch(str(repo)) == "main" and "x = 1" in (repo / "engine" / "ops.py").read_text()
+    assert not (root / "safe-mode").exists()
+    assert (repo / "ops" / "serve.env").read_text() == env_text
+    assert lab.audit_lines(str(root), "alpha")[-1]["outcome"] == "rolled_back"
 
 
 def test_hot_extensions_use_the_engine_without_a_restart_once_the_host_is_on(environment, tmp_path):
@@ -704,7 +737,7 @@ def test_hot_extensions_use_the_engine_without_a_restart_once_the_host_is_on(env
     assert e.value.kind == "needs_confirmation" and "in flight" in e.value.message
     out = lab.enable_plugin(svc, "hot1", confirm_restart=True, root=str(root), runner=runner)
     assert out["enabled"] is True and out["restarted"] is True
-    assert "QSE_EXT=lab_host" in (repo / "run" / "serve.env").read_text()
+    assert "QSE_EXT=lab_host" in (repo / "ops" / "serve.env").read_text()
     assert any(r[1] == "/v1/lab/status" for r in engine.requests)
 
     # the host is on: another hot plugin enables and disables hot (no runner calls)
@@ -715,7 +748,7 @@ def test_hot_extensions_use_the_engine_without_a_restart_once_the_host_is_on(env
     out = lab.disable_plugin(svc, "hot2", root=str(root), runner=runner)
     assert out["enabled"] is False and out["restarted"] is False
     assert any(r[0] == "POST" and r[1] == "/v1/lab/plugins/hot2/disable" for r in engine.requests)
-    assert "QSE_EXT=lab_host" in (repo / "run" / "serve.env").read_text()
+    assert "QSE_EXT=lab_host" in (repo / "ops" / "serve.env").read_text()
     assert len(runner.calls) == n
 
     # disabling the last engine plugin turns the Lab host off, which needs a restart
@@ -724,7 +757,7 @@ def test_hot_extensions_use_the_engine_without_a_restart_once_the_host_is_on(env
     assert e.value.kind == "needs_confirmation"
     out = lab.disable_plugin(svc, "hot1", confirm_restart=True, root=str(root), runner=runner)
     assert out["restarted"] is True and out["host_changed"] is True
-    assert "QSE_EXT=\n" in (repo / "run" / "serve.env").read_text()
+    assert "QSE_EXT=\n" in (repo / "ops" / "serve.env").read_text()
     assert len(runner.calls) > n
 
 
@@ -889,10 +922,15 @@ def test_http_roles_same_origin_relay_and_panels(environment, tmp_path, monkeypa
         st, doc = ok(px.post("/v1/dashboard/lab/install", body, {**own, **origin}))
         assert st == 409
 
-        # detail for a viewer: manifest, README, credits, skills, files, audit
+        # detail for a viewer: manifest, README, credits, skills, files; the audit trail and the
+        # host's paths are the admin's
         st, doc = ok(px.get("/v1/dashboard/lab/plugins/webby", view))
         assert st == 200 and doc["manifest"]["plugin"]["id"] == "webby" and "# Webby" in doc["readme"]
-        assert doc["skills"][0]["name"] == "webby-tuning" and doc["audit"][-1]["action"] == "install"
+        assert doc["skills"][0]["name"] == "webby-tuning" and "audit" not in doc and "lab_dir" not in doc
+        assert "lab_dir" not in ok(px.get("/v1/dashboard/lab/plugins", view))[1]
+        st, doc = ok(px.get("/v1/dashboard/lab/plugins/webby", own))
+        assert doc["audit"][-1]["action"] == "install"
+        assert ok(px.get("/v1/dashboard/lab/plugins", own))[1]["lab_dir"] == str(root)
 
         # enable/disable an app plugin: operator refused, owner allowed
         st, doc = ok(px.post("/v1/dashboard/lab/plugins/webby/enable", {}, {**ops, **origin}))
@@ -912,13 +950,39 @@ def test_http_roles_same_origin_relay_and_panels(environment, tmp_path, monkeypa
         assert st in (401, 403), (st, out[:120])
         st, h, out = px.get("/dashboard/lab/webby/app/panel.js", view)
         assert st == 200 and h.get("Content-Type", "").startswith("text/javascript") and out == b"// webby panel\n"
+        assert h.get("Access-Control-Allow-Origin") == "*" and h.get("X-Content-Type-Options") == "nosniff"
+        # markup a plugin wrote is never served
+        (root / "plugins" / "webby" / "app" / "x.html").write_text("<script>1</script>")
+        (root / "plugins" / "webby" / "app" / "x.svg").write_text("<svg/>")
         for path in ("/dashboard/lab/webby/app/..%2F..%2Fstate.json", "/dashboard/lab/webby/app/%2e%2e/secret.txt",
                      "/dashboard/lab/webby/app/..%2Fsecret.txt", "/dashboard/lab/webby/lab.toml",
                      "/dashboard/lab/webby/app/nope.js", "/dashboard/lab/webby/app/../../state.json",
-                     "/dashboard/lab/..%2F..%2Fetc/app/panel.js", "/dashboard/lab/webby/app/"):
+                     "/dashboard/lab/..%2F..%2Fetc/app/panel.js", "/dashboard/lab/webby/app/",
+                     "/dashboard/lab/webby/app/x.html", "/dashboard/lab/webby/app/x.svg"):
             st, h, out = px.get(path, view)
             assert st == 404, (path, st, out[:120])
             assert b"SECRET" not in out and b"engine_repo" not in out
+
+        # the frame: a sandboxed document (CSP sandbox, no allow-same-origin, no network of its own)
+        # whose only script is the app's bridge; the page: a wrapper with the frame in it
+        st, h, out = px.get("/dashboard/lab/webby/frame?tag=lab-webby&v=0.1.0&n=1", view)
+        assert st == 200 and h["Content-Type"].startswith("text/html")
+        csp = h.get("Content-Security-Policy", "")
+        assert "sandbox allow-scripts" in csp and "allow-same-origin" not in csp and "connect-src 'none'" in csp
+        assert h.get("X-Frame-Options") == "SAMEORIGIN" and h.get("Referrer-Policy") == "no-referrer"
+        assert b"/dashboard/lab/webby/app/_bridge.js?" in out and b"tag=lab-webby" in out
+        assert b"<script" in out and out.count(b"<script") == 1 and b"panel.js" not in out
+        st, h, out = px.get("/dashboard/lab/webby/frame?tag=script", view)
+        assert st == 400                                   # the tag must be the plugin's [ui] element
+        st, h, out = px.get("/dashboard/lab/webby/frame?tag=lab-other", view)
+        assert st == 400                                   # another plugin's element is not this one's
+        st, h, out = px.get("/dashboard/lab/webby/page?tag=lab-webby", view)
+        assert st == 200 and b'<iframe sandbox="allow-scripts"' in out and b"/dashboard/lab/webby/frame?" in out
+        st, h, out = px.get("/dashboard/lab/webby/app/_bridge.js?id=webby&tag=lab-webby", view)
+        assert st == 200 and h["Content-Type"].startswith("text/javascript") and b"lab-fetch" in out
+        assert h.get("Access-Control-Allow-Origin") == "*"
+        # the bridge takes the id from the frame's own path (the frame's query has no id of its own)
+        assert b"location.pathname.split('/')[3]" in out
 
         # the relay: reads for any role, writes admin/owner + same-origin; the backend key only
         engine.requests.clear()
@@ -933,6 +997,11 @@ def test_http_roles_same_origin_relay_and_panels(environment, tmp_path, monkeypa
         assert st == 403
         st, doc = ok(px.post("/v1/engine/lab/plugins/hotplug/enable", {}, {**own, **origin}))
         assert st == 200 and doc["loaded"] is True
+        # the Lab host's own switch takes the Lab's operation lock: it cannot land in the middle of
+        # an app-side enable, disable or update
+        with lab._operation_lock(str(root)):
+            st, doc = ok(px.post("/v1/engine/lab/plugins/hotplug/disable", {}, {**own, **origin}))
+            assert st == 409 and doc["error"]["type"] == "busy", (st, doc)
         # a plugin's own DELETE route goes through the relay too, under the same rules
         engine.requests.clear()
         st, doc = ok(px.request("DELETE", "/v1/engine/lab/plugins/hotplug/thing", None, {**ops, **origin}))
@@ -942,10 +1011,10 @@ def test_http_roles_same_origin_relay_and_panels(environment, tmp_path, monkeypa
         st, doc = ok(px.request("DELETE", "/v1/engine/lab/plugins/hotplug/thing", None, {**own, **origin}))
         assert st == 200 and doc["unloaded"] == "thing", (st, doc)
         assert [r[:2] for r in engine.requests] == [("DELETE", "/v1/lab/plugins/hotplug/thing")], engine.requests
-        # a DELETE body reaches the engine too
+        # a DELETE carries no body: the engine reads none for it
         st, doc = ok(px.request("DELETE", "/v1/engine/lab/plugins/hotplug/thing", {"reason": "done"}, {**own, **origin}))
-        assert st == 200 and doc["bytes"] == len(b'{"reason": "done"}'), (st, doc)
-        assert engine.bodies[-1] == ("/v1/lab/plugins/hotplug/thing", b'{"reason": "done"}'), engine.bodies
+        assert st == 200 and doc["bytes"] == 0, (st, doc)
+        assert engine.bodies[-1] == ("/v1/lab/plugins/hotplug/thing", b""), engine.bodies
 
         # traversal through the relay: dot segments and escaped slashes are refused before any
         # backend call; a normal segment with a space is re-quoted as one segment
@@ -1043,7 +1112,7 @@ def test_cascade_disables_dependants_together(environment, tmp_path):
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     config_for(root, repo)
-    env_text = (repo / "run" / "serve.env").read_text()
+    env_text = (repo / "ops" / "serve.env").read_text()
     dependent_pair(repo, root)
     assert lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)["enabled"] is True
     out = lab.enable_plugin(svc, "beta", confirm_restart=True, root=str(root), runner=runner)
@@ -1058,7 +1127,7 @@ def test_cascade_disables_dependants_together(environment, tmp_path):
     state = lab.read_state(str(root))
     assert not state["plugins"]["alpha"]["enabled"] and not state["plugins"]["beta"]["enabled"]
     assert lab._branch(str(repo)) == "main"
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert not (root / "stack.json").exists()
     assert git(repo, "status", "--porcelain", "--untracked-files=no").strip() == ""
 
@@ -1071,7 +1140,7 @@ def test_detached_base_is_restored_and_the_installed_lab_host_removed(environmen
     base_commit = git(repo, "rev-parse", "HEAD").strip()
     git(repo, "checkout", "--detach", base_commit)          # the side engine's pinned origin/main
     config_for(root, repo)
-    env_text = (repo / "run" / "serve.env").read_text()
+    env_text = (repo / "ops" / "serve.env").read_text()
     restart_plugin(repo, root, "alpha", env={"NEMOCHONK_MOE_TOPK": "7"})
     out = lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
     assert out["enabled"] is True and out["requires"] == []
@@ -1084,7 +1153,7 @@ def test_detached_base_is_restored_and_the_installed_lab_host_removed(environmen
     assert lab._branch(str(repo)) == ""
     assert git(repo, "rev-parse", "HEAD").strip() == base_commit
     assert git(repo, "branch", "--list", "lab/stack").strip() == ""
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert not (repo / "lab_host.py").exists()
     assert not (root / "host.json").exists()
     assert git(repo, "status", "--porcelain").strip() == ""
@@ -1121,7 +1190,7 @@ def test_patch_that_adds_a_file_reverts_cleanly(environment, tmp_path):
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     config_for(root, repo)
-    env_text = (repo / "run" / "serve.env").read_text()
+    env_text = (repo / "ops" / "serve.env").read_text()
     add_plugin(root, "adds", kind="patch", reload="restart", patch_text=ADD_FILE_PATCH)
     out = lab.enable_plugin(svc, "adds", confirm_restart=True, root=str(root), runner=runner)
     assert out["enabled"] is True and out["requires"] == []
@@ -1130,7 +1199,7 @@ def test_patch_that_adds_a_file_reverts_cleanly(environment, tmp_path):
     assert out["enabled"] is False
     assert not (repo / "tests" / "lab_added.py").exists()
     assert lab._branch(str(repo)) == "main"
-    assert (repo / "run" / "serve.env").read_text() == env_text
+    assert (repo / "ops" / "serve.env").read_text() == env_text
     assert git(repo, "status", "--porcelain").strip() == ""
 
 def test_effective_knobs_are_checked_and_reported(environment, tmp_path):
@@ -1243,13 +1312,14 @@ def test_app_plugin_env_writes_no_dropin(environment):
     assert out["enabled"] is False
 
 
-def test_install_refuses_symlinks(tmp_path, labenv):
+def test_a_symlink_in_the_repository_never_becomes_a_link(tmp_path, labenv):
+    """The clone runs with core.symlinks=false: a symlink in the repository is checked out as a
+    plain file holding the link's target, so nothing outside the plugin can be read through it."""
     root = labenv.root
     src = tmp_path / "src"
     target = tmp_path / "secret.txt"
     target.write_text("TOP SECRET\n")
 
-    # a symlinked app panel file: refused before anything is copied or installed
     d = add_plugin(src, "leak", install=False)
     (d / "app" / "panel.js").unlink()
     os.symlink(target, d / "app" / "panel.js")
@@ -1260,13 +1330,14 @@ def test_install_refuses_symlinks(tmp_path, labenv):
     git(repo, "config", "user.name", "Test")
     git(repo, "add", "-A")
     git(repo, "commit", "-m", "leak panel")
-    with pytest.raises(lab.LabError) as e:
-        lab.install_plugin(None, {"url": str(repo), "subdir": "plugins/leak"}, root=str(root))
-    assert e.value.status == 400 and "symlink" in e.value.message, e.value.message
-    assert not (root / "plugins" / "leak").exists()
-    assert "leak" not in lab.read_state(str(root))["plugins"]
+    out = lab.install_plugin(None, {"url": str(repo), "subdir": "plugins/leak"}, root=str(root))
+    assert out["ok"] is True
+    installed = root / "plugins" / "leak" / "app" / "panel.js"
+    assert installed.is_file() and not installed.is_symlink()
+    assert "TOP SECRET" not in installed.read_text()
 
-    # a symlinked directory (app -> outside): refused as well, never copied whole
+    # a symlinked directory (app -> outside) is checked out as a plain file as well: the plugin has
+    # no app/panel.js, and nothing of the outside directory is copied
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "panel.js").write_text("// outside\n")
@@ -1282,7 +1353,7 @@ def test_install_refuses_symlinks(tmp_path, labenv):
     git(repo2, "commit", "-m", "leak dir")
     with pytest.raises(lab.LabError) as e:
         lab.install_plugin(None, {"url": str(repo2), "subdir": "plugins/leakdir"}, root=str(root))
-    assert e.value.status == 400 and "symlink" in e.value.message, e.value.message
+    assert e.value.status == 400 and "app/panel.js" in e.value.message, e.value.message
     assert not (root / "plugins" / "leakdir").exists()
 
 
@@ -1338,30 +1409,38 @@ def plugin_repo(tmp_path, pid, **plugin_kw):
 UNIT_PROBE = ("python3 -c 'import json, os, sys; print(json.dumps({\"cwd\": os.getcwd(), "
               "\"plugin\": os.environ.get(\"TANDEM_LAB_PLUGIN_DIR\"), \"engine\": os.environ.get(\"TANDEM_LAB_ENGINE\"), "
               "\"cuda\": os.environ.get(\"CUDA_VISIBLE_DEVICES\"), \"argv0\": sys.argv[0], \"exe\": sys.executable, "
+              "\"secret\": os.environ.get(\"LAB_TEST_SECRET\"), "
               "\"ops\": os.path.isfile(\"engine/ops.py\")}))'")
 VERIFY_PROBE = ("python3 -c 'import os; print(\"verify-ok\", os.environ.get(\"TANDEM_LAB_ENGINE\"), "
                 "repr(os.environ.get(\"CUDA_VISIBLE_DEVICES\")), os.environ.get(\"TANDEM_LAB_PLUGIN_DIR\"))'")
 
 
-def test_install_runs_unit_tests_and_enable_runs_verify(environment, tmp_path):
+def test_install_runs_no_plugin_code_and_tests_run_on_request(environment, tmp_path, monkeypatch):
     env = environment
     engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
     repo = make_engine(tmp_path)
     fake = fake_interpreter(tmp_path)
     lab.write_config(str(root), {"engine_repo": str(repo), "engine_unit": "tandem-engine-8120",
                                  "backend_id": "engine", "engine_python": str(fake)})
+    monkeypatch.setenv("LAB_TEST_SECRET", "the app's own secret")
     prepo = plugin_repo(tmp_path, "tester", unit=UNIT_PROBE, verify=VERIFY_PROBE)
     out = lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/tester"}, root=str(root))
     assert out["ok"] is True
     unit = out["tests"]["unit"]
-    assert unit["status"] == "passed" and unit["command"] == UNIT_PROBE and unit["code"] == 0, unit
-    seen = json.loads(unit["output"].splitlines()[-1])
+    assert unit["status"] == "not run" and unit["output"] == "" and "no plugin code" in unit["reason"], unit
+
+    # asked for: the tests run in a scratch worktree, with the plugin's and the engine's names, CPU
+    # only, and nothing else of the app's environment
+    res = lab.run_plugin_tests(svc, "tester", root=str(root))["unit"]
+    assert res["status"] == "passed" and res["command"] == UNIT_PROBE and res["code"] == 0, res
+    seen = json.loads(res["output"].splitlines()[-1])
     assert seen["cwd"] != str(repo) and seen["cwd"].endswith("/wt"), seen["cwd"]
     assert seen["ops"] is True                                                 # the scratch worktree's engine
     assert os.path.basename(seen["plugin"]) == "tester"                       # TANDEM_LAB_PLUGIN_DIR
     assert seen["engine"] == f"http://127.0.0.1:{engine.port}"               # TANDEM_LAB_ENGINE
     assert seen["cuda"] == ""                                                 # CPU only
     assert seen["argv0"] == "-c" and seen["exe"] == sys.executable            # the fake ran the real interpreter
+    assert seen["secret"] is None                                             # not the app's environment
     detail = lab.describe_plugin(str(root), "tester")
     assert detail["tests"]["unit"]["status"] == "passed" and detail["tests"]["unit"]["command"] == UNIT_PROBE
     assert detail["tests"]["verify"]["status"] == "not run"
@@ -1371,12 +1450,15 @@ def test_install_runs_unit_tests_and_enable_runs_verify(environment, tmp_path):
     out2 = lab.install_plugin(svc, {"url": str(plain), "subdir": "plugins/plain"}, root=str(root))
     assert out2["tests"]["unit"]["status"] == "not run" and out2["tests"]["unit"]["output"] == ""
 
-    # enable (app plugin, no restart) runs tests.verify and reports it
+    # enable (app plugin, no restart) runs no plugin code either: tests.verify is "not run" until asked for
     out = lab.enable_plugin(svc, "tester", root=str(root), runner=runner)
     assert out["enabled"] is True and out["restarted"] is False
-    assert out["verify_ok"] is True and out["verify"]["status"] == "passed", out.get("verify")
-    assert "verify-ok" in out["verify"]["output"] and f"http://127.0.0.1:{engine.port}" in out["verify"]["output"]
-    assert "''" in out["verify"]["output"]                                     # CUDA_VISIBLE_DEVICES empty
+    assert out["verify_ok"] is None and out["verify"]["status"] == "not run", out.get("verify")
+    # asked for on the enabled plugin: tests.verify runs against the running engine
+    res = lab.run_plugin_tests(svc, "tester", root=str(root))["verify"]
+    assert res["status"] == "passed" and res["command"] == VERIFY_PROBE and res["code"] == 0, res
+    assert "verify-ok" in res["output"] and f"http://127.0.0.1:{engine.port}" in res["output"]
+    assert "''" in res["output"]                                              # CUDA_VISIBLE_DEVICES empty
     listed = {p["id"]: p for p in lab.list_plugins(str(root), engine_env=runner.engine_env(str(repo)))["plugins"]}
     assert listed["tester"]["verify_ok"] is True and "verify-ok" in listed["tester"]["verify"]["output"]
     assert "verify-ok" in lab.describe_plugin(str(root), "tester")["tests"]["verify"]["output"]
@@ -1389,7 +1471,7 @@ def test_install_runs_unit_tests_and_enable_runs_verify(environment, tmp_path):
     assert listed["tester"]["unit"]["status"] == "passed"
 
 
-def test_install_refuses_failed_unit_tests_and_missing_interpreter_or_repo(environment, tmp_path):
+def test_tests_on_request_report_a_failure_and_need_the_interpreter_and_the_repo(environment, tmp_path):
     env = environment
     root, svc = env.root, env.svc
     repo = make_engine(tmp_path)
@@ -1397,25 +1479,27 @@ def test_install_refuses_failed_unit_tests_and_missing_interpreter_or_repo(envir
     bad_unit = "python3 -c 'import sys; print(\"boom-unit\"); sys.exit(3)'"
     prepo = plugin_repo(tmp_path, "badunit", unit=bad_unit)
 
-    lab.write_config(str(root), {"engine_repo": str(repo), "engine_unit": "tandem-engine-8120", "backend_id": "engine"})
-    with pytest.raises(lab.LabError) as e:
-        lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/badunit"}, root=str(root))
-    assert e.value.status == 400 and "engine_python must be configured" in e.value.message
-    lab.write_config(str(root), {"engine_unit": "tandem-engine-8120", "backend_id": "engine", "engine_python": str(fake)})
-    with pytest.raises(lab.LabError) as e:
-        lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/badunit"}, root=str(root))
-    assert e.value.status == 400 and "engine_repo must be configured" in e.value.message
-    assert "badunit" not in lab.read_state(str(root))["plugins"]
+    # an app plugin installs without an interpreter and without the engine checkout, and nothing runs
+    lab.write_config(str(root), {"engine_unit": "tandem-engine-8120", "backend_id": "engine"})
+    out = lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/badunit"}, root=str(root))
+    assert out["ok"] is True and out["tests"]["unit"]["status"] == "not run"
+    assert lab.read_state(str(root))["plugins"]["badunit"]["enabled"] is False
 
+    # asked for without an interpreter, then without the checkout: not run, with the reason
+    res = lab.run_plugin_tests(svc, "badunit", root=str(root))["unit"]
+    assert res["status"] == "not run" and "engine_python" in res["reason"]
+    lab.write_config(str(root), {"engine_unit": "tandem-engine-8120", "backend_id": "engine", "engine_python": str(fake)})
+    res = lab.run_plugin_tests(svc, "badunit", root=str(root))["unit"]
+    assert res["status"] == "not run" and "engine_repo" in res["reason"]
+
+    # asked for with both: the failing command is reported, and the plugin stays installed, disabled
     lab.write_config(str(root), {"engine_repo": str(repo), "engine_unit": "tandem-engine-8120",
                                  "backend_id": "engine", "engine_python": str(fake)})
-    with pytest.raises(lab.LabError) as e:
-        lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/badunit"}, root=str(root))
-    assert e.value.status == 400 and e.value.kind == "plugin_tests_failed", (e.value.status, e.value.kind)
-    assert "boom-unit" in e.value.message and "boom-unit" in (e.value.facts.get("output") or "")
-    assert e.value.facts.get("code") == 3 and e.value.facts.get("command") == bad_unit
-    assert "badunit" not in lab.read_state(str(root))["plugins"]
-    assert not (root / "plugins" / "badunit").exists()
+    res = lab.run_plugin_tests(svc, "badunit", root=str(root))["unit"]
+    assert res["status"] == "failed" and res["code"] == 3 and res["command"] == bad_unit
+    assert "boom-unit" in res["output"]
+    assert "badunit" in lab.read_state(str(root))["plugins"] and (root / "plugins" / "badunit").exists()
+    assert lab.audit_lines(str(root), "badunit")[-1]["action"] == "tests"
 
 
 def test_failed_verify_is_reported_not_rolled_back(environment, tmp_path):
@@ -1430,11 +1514,12 @@ def test_failed_verify_is_reported_not_rolled_back(environment, tmp_path):
     out = lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/badverify"}, root=str(root))
     assert out["tests"]["unit"]["status"] == "not run"
     out = lab.enable_plugin(svc, "badverify", root=str(root), runner=runner)
-    assert out["enabled"] is True and out["verify_ok"] is False and out["verify"]["status"] == "failed", out.get("verify")
-    assert out["verify"]["code"] == 2 and "verify-boom" in out["verify"]["output"]
+    assert out["enabled"] is True and out["verify_ok"] is None and out["verify"]["status"] == "not run", out.get("verify")
+    res = lab.run_plugin_tests(svc, "badverify", root=str(root))["verify"]
+    assert res["status"] == "failed" and res["code"] == 2 and "verify-boom" in res["output"]
     state = lab.read_state(str(root))["plugins"]["badverify"]
     assert state["enabled"] is True                                             # not rolled back
-    assert lab.audit_lines(str(root), "badverify")[-1]["outcome"] == "ok"
+    assert lab.audit_lines(str(root), "badverify")[-1]["action"] == "tests"
     listed = {p["id"]: p for p in lab.list_plugins(str(root))["plugins"]}
     assert listed["badverify"]["verify_ok"] is False and "verify-boom" in listed["badverify"]["verify"]["output"]
     detail = lab.describe_plugin(str(root), "badverify")
@@ -1522,7 +1607,7 @@ def test_health_wait_ends_on_a_traceback_and_rolls_back(environment, tmp_path):
     assert engine.health_calls <= 6, engine.health_calls      # one health miss per wait, then the traceback ended it
     assert elapsed < 0.4, elapsed                             # the 0.6 s timeouts were not waited out
     assert lab._branch(str(repo)) == "main"
-    assert (repo / "run" / "serve.env").read_text() == ENV_TEXT
+    assert (repo / "ops" / "serve.env").read_text() == ENV_TEXT
     assert not (root / "safe-mode").exists()
 
 
@@ -1546,3 +1631,312 @@ def test_traceback_in_log_needs_new_bytes_or_a_new_log(tmp_path):
     os.utime(newlog, (time.time() + 5, time.time() + 5))
     assert lab._traceback_in_log(str(repo), marker2) is True        # a fresh log with a traceback
     assert lab._traceback_in_log(str(tmp_path / "nope"), marker) is False
+
+
+# ---------------------------------------------------------------------------- the review of 2027-01-01
+def test_install_takes_public_https_urls_only(monkeypatch):
+    """The real rule (the other tests install from local repositories through `_local_valid_url`):    file://, a plain path, loopback and private addresses are refused, and so is a public name that
+    resolves into the LAN."""
+    for bad in ("file:///etc/passwd", "/etc/passwd", "http://127.0.0.1:8000/x.git", "https://localhost/x.git",
+                "https://192.168.1.20/x.git", "https://10.0.0.5/x.git", "https://[::1]/x.git",
+                "https://100.64.0.1/x.git", "https://[::ffff:10.0.0.5]/x.git",
+                "https://user:pw@example.com/x.git", "ftp://example.com/x.git", ""):
+        with pytest.raises(lab.LabError) as e:
+            REAL_VALID_URL(bad)
+        assert e.value.status == 400, bad
+    monkeypatch.setattr(lab.socket, "getaddrinfo", lambda host, port, type=None: [(2, 1, 6, "", ("140.82.121.4", 443))])
+    assert REAL_VALID_URL("https://github.com/TandemLLM/TandemPlugins") == "https://github.com/TandemLLM/TandemPlugins"
+    monkeypatch.setattr(lab.socket, "getaddrinfo", lambda host, port, type=None: [(2, 1, 6, "", ("192.168.1.20", 443))])
+    with pytest.raises(lab.LabError):
+        REAL_VALID_URL("https://github.com/TandemLLM/TandemPlugins")
+
+
+def test_a_plugin_has_one_patch_file_named_after_it(tmp_path, labenv):
+    root = labenv.root
+    repo = make_engine(tmp_path)
+    patch = make_patch(repo, "one", "engine/ops.py", "    x = 1", "    x = 10")
+    d = add_plugin(root, "one", kind="patch", reload="restart", patch_text=patch, install=False)
+    lab.validate_plugin(str(d))                                   # engine/one.patch, and nothing else
+    (d / "engine" / "extra.patch").write_text(patch)
+    with pytest.raises(lab.LabError) as e:
+        lab.validate_plugin(str(d))
+    assert e.value.status == 400 and "engine/extra.patch" in e.value.message and "engine/one.patch" in e.value.message
+    (d / "engine" / "extra.patch").unlink()
+    (d / "engine" / "one.patch").rename(d / "engine" / "other.patch")
+    with pytest.raises(lab.LabError) as e:
+        lab.validate_plugin(str(d))
+    assert "engine/other.patch" in e.value.message
+
+
+def test_a_panel_element_and_the_env_keys_are_checked(labenv):
+    root = labenv.root
+    for bad in ("script", "lab-Webby", "lab_webby", "x-lab-webby", "lab-", ""):
+        d = add_plugin(root, "webby", kind="app", reload="none", install=False)
+        toml = d / "lab.toml"
+        toml.write_text(re.sub(r'element = "[^"]*"', f'element = "{bad}"', toml.read_text()))
+        with pytest.raises(lab.LabError) as e:
+            lab.validate_plugin(str(d))
+        assert e.value.status == 400 and "[ui] element" in e.value.message, bad
+    lab.validate_plugin(str(add_plugin(root, "webby", kind="app", reload="none", install=False)))
+    for key in ("LD_PRELOAD", "PYTHONPATH", "PYTHONHOME", "PATH", "QSE_EXT", "TANDEM_LAB_DIR"):
+        d = add_plugin(root, "knob", kind="extension", reload="restart", env={key: "x"}, install=False)
+        with pytest.raises(lab.LabError) as e:
+            lab.validate_plugin(str(d))
+        assert e.value.status == 400 and "reserved" in e.value.message, key
+    lab.validate_plugin(str(add_plugin(root, "knob", kind="extension", reload="restart",
+                                       env={"NEMOCHONK_MOE_TOPK": "7"}, install=False)))
+
+
+def test_a_drop_in_escapes_percent(labenv):
+    path = lab._write_dropin({"engine_unit": "tandem-engine-8120"}, "50-lab-x.conf", "x 1.0", {"NEMOCHONK_X": "100%"})
+    with open(path, encoding="utf-8") as fh:
+        assert 'Environment="NEMOCHONK_X=100%%"' in fh.read()
+
+
+def test_the_labs_commits_are_not_a_person(environment, tmp_path, monkeypatch):
+    env = environment
+    root, runner, svc = env.root, env.runner, env.svc
+    repo = make_engine(tmp_path)
+    config_for(root, repo)
+    restart_plugin(repo, root, "alpha")
+    monkeypatch.delenv("TANDEM_LAB_GIT_NAME", raising=False)
+    monkeypatch.delenv("TANDEM_LAB_GIT_EMAIL", raising=False)
+    lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
+    who = git(repo, "log", "-1", "--format=%an <%ae>").strip()
+    assert who == "TandemLLM Lab <lab@tandemllm.invalid>", who
+    lab.disable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
+    monkeypatch.setenv("TANDEM_LAB_GIT_NAME", "Lab Operator")
+    monkeypatch.setenv("TANDEM_LAB_GIT_EMAIL", "operator@example.invalid")
+    lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
+    who = git(repo, "log", "-1", "--format=%an <%ae>").strip()
+    assert who == "Lab Operator <operator@example.invalid>", who
+
+
+def test_the_serve_env_is_found_where_the_engine_keeps_it(environment, tmp_path):
+    root = env_root = environment.root
+    repo = make_engine(tmp_path)                      # ops/serve.env
+    cfg = {"engine_repo": str(repo), "engine_unit": "tandem-engine-8120"}
+    assert lab._serve_env_path(cfg) == str(repo / "ops" / "serve.env") and lab.host_on(cfg) is False
+    (repo / "run" / "ops").mkdir(parents=True, exist_ok=True)
+    shutil.move(repo / "ops" / "serve.env", repo / "run" / "ops" / "serve.env")      # an installed tree
+    assert lab._serve_env_path(cfg) == str(repo / "run" / "ops" / "serve.env")
+    (repo / "run" / "ops" / "serve.env").unlink()
+    with pytest.raises(lab.LabError) as e:
+        lab._serve_env_path(cfg)
+    assert e.value.status == 409 and e.value.kind == "serve_env"
+    assert lab.host_on(cfg) is False and env_root == root
+
+
+def test_one_lab_operation_at_a_time(environment):
+    root = str(environment.root)
+    with lab._operation_lock(root):
+        with pytest.raises(lab.LabError) as e:
+            with lab._operation_lock(root):
+                pass
+        assert e.value.status == 409 and e.value.kind == "busy"
+    with lab._operation_lock(root):                   # free again
+        pass
+
+
+def test_update_replaces_a_disabled_plugin_from_its_source(environment, tmp_path):
+    env = environment
+    root, svc = env.root, env.svc
+    prepo = plugin_repo(tmp_path, "up", version="0.1.0")
+    out = lab.install_plugin(svc, {"url": str(prepo), "subdir": "plugins/up"}, root=str(root))
+    assert out["ok"] is True and out["plugin"]["version"] == "0.1.0"
+    d = prepo / "plugins" / "up"                        # the source moves on
+    toml = d / "lab.toml"
+    toml.write_text(toml.read_text().replace('version = "0.1.0"', 'version = "0.2.0"'))
+    (d / "README.md").write_text("# up 0.2\n")
+    git(prepo, "add", "-A")
+    git(prepo, "commit", "-m", "0.2.0")
+    lab.enable_plugin(svc, "up", root=str(root), runner=env.runner)
+    with pytest.raises(lab.LabError) as e:             # an enabled plugin is not updated under the engine
+        lab.update_plugin(svc, "up", root=str(root))
+    assert e.value.status == 409 and e.value.kind == "enabled"
+    lab.disable_plugin(svc, "up", root=str(root), runner=env.runner)
+    res = lab.update_plugin(svc, "up", root=str(root))
+    assert res["ok"] is True and res["updated_from"] == "0.1.0" and res["updated_to"] == "0.2.0"
+    assert res["plugin"]["version"] == "0.2.0"
+    assert (root / "plugins" / "up" / "README.md").read_text() == "# up 0.2\n"
+    assert lab.read_state(str(root))["plugins"]["up"]["version"] == "0.2.0"
+    assert not (root / "plugins" / ".up.previous").exists() and not (root / "plugins" / ".up.updating").exists()
+    assert lab.audit_lines(str(root), "up")[-1]["action"] == "update"
+    assert lab._source_of({"source": "https://github.com/o/r"}) == ("https://github.com/o/r", "", "")
+
+    # the registry moves to 0.3.0: the check offers it, the update takes it, and the offer is gone
+    toml = d / "lab.toml"
+    toml.write_text(toml.read_text().replace('version = "0.2.0"', 'version = "0.3.0"'))
+    git(prepo, "add", "-A")
+    git(prepo, "commit", "-m", "0.3.0")
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(lab, "registry_index", lambda root=None, *, url=None, timeout=15.0: {
+        "plugins": [{"id": "up", "version": "0.3.0"}]})
+    try:
+        assert lab.check_updates(str(root))["updates"] == {"up": "0.3.0"}
+    finally:
+        patcher.undo()
+    assert lab.update_plugin(svc, "up", root=str(root))["updated_to"] == "0.3.0"
+    assert lab.list_plugins(str(root))["plugins"][0]["update_available"] is False
+    assert lab.updates_state(str(root))["updates"] == {}
+
+    # an update interrupted between its two renames (the plugin directory gone, .previous there) is
+    # repaired by the next one
+    shutil.move(root / "plugins" / "up", root / "plugins" / ".up.previous")
+    res = lab.update_plugin(svc, "up", root=str(root))
+    assert res["ok"] is True and res["updated_to"] == "0.3.0"
+    assert (root / "plugins" / "up" / "lab.toml").exists() and not (root / "plugins" / ".up.previous").exists()
+
+    # tests run for an installed plugin only
+    for bad in ("../../tmp/evil", "../" * 6 + str(tmp_path / "outside")):
+        with pytest.raises(lab.LabError) as e:
+            lab.run_plugin_tests(svc, bad, root=str(root))
+        assert e.value.status == 404, bad
+
+
+def test_the_update_check_compares_versions_and_the_daily_check_is_optional(environment, monkeypatch):
+    root = environment.root
+    for pid in ("old", "new", "pre"):
+        add_plugin(root, pid)
+    lab.update_state(str(root), lambda st: st["plugins"]["new"].update(version="2.0.0"))
+    lab.update_state(str(root), lambda st: st["plugins"]["pre"].update(version="1.0.0"))
+    index = {"plugins": [{"id": "old", "version": "0.2.0"}, {"id": "new", "version": "2.0.0"},
+                         {"id": "pre", "version": "1.0.0"}, {"id": "pre", "version": "1.0.0-rc1"}]}
+    monkeypatch.setattr(lab, "registry_index", lambda root=None, *, url=None, timeout=15.0: index)
+    out = lab.check_updates(str(root))
+    assert out["updates"] == {"old": "0.2.0"} and out["checked_at"]
+    listed = {p["id"]: p for p in lab.list_plugins(str(root))["plugins"]}
+    assert listed["old"]["update_available"] is True and listed["old"]["latest_version"] == "0.2.0"
+    assert listed["new"]["update_available"] is False and listed["new"]["last_checked"] == out["checked_at"]
+    assert lab.updates_state(str(root))["updates"] == {"old": "0.2.0"}
+    assert lab._version_key("1.0.0") > lab._version_key("1.0.0-rc1") > lab._version_key("0.9.9")
+    monkeypatch.setenv("TANDEM_LAB_UPDATE_CHECK", "off")
+    assert lab._update_check_due(str(root)) is False
+    monkeypatch.delenv("TANDEM_LAB_UPDATE_CHECK")
+    (root / "updates.json").unlink()
+    assert lab._update_check_due(str(root)) is True
+
+
+def test_the_check_runs_again_the_next_day_and_a_failure_counts_as_the_attempt(monkeypatch, labenv):
+    root, started = str(labenv.root), []
+
+    def wait():
+        for _ in range(300):
+            if not lab._UPDATE_CHECK["started"]:
+                return
+            time.sleep(0.01)
+
+    monkeypatch.setattr(lab, "registry_index", lambda root=None, *, url=None, timeout=15.0: started.append(1) or {"plugins": []})
+    lab._UPDATE_CHECK["started"] = False
+    for _ in range(2):
+        (labenv.root / "updates.json").unlink(missing_ok=True)     # a day has passed
+        lab.maybe_check_updates(root)
+        wait()
+    assert len(started) == 2                                      # not once per process
+
+    # a registry that cannot be reached: the attempt is recorded, so no fetch on every read after it
+    started.clear()
+    (labenv.root / "updates.json").unlink(missing_ok=True)
+
+    def unreachable(root=None, *, url=None, timeout=15.0):
+        started.append(1)
+        raise OSError("no network")
+
+    monkeypatch.setattr(lab, "registry_index", unreachable)
+    for _ in range(2):
+        lab.maybe_check_updates(root)
+        wait()
+    assert len(started) == 1 and lab._update_check_due(root) is False
+
+
+def test_a_viewer_never_reads_a_host_path(labenv):
+    root = str(labenv.root)
+    d = add_plugin(labenv.root, "leaky", kind="extension", reload="restart", install=False)
+    (d / "engine" / "env.json").mkdir()          # not a file: the OSError names the absolute path
+    lab.update_state(root, lambda st: st["plugins"].setdefault("leaky", {"version": "0.1.0", "enabled": False}))
+    text = json.dumps(lab._hide_paths(lab.list_plugins(root)))
+    assert str(root) not in text and "<path>" in text, text
+    with pytest.raises(lab.LabError) as e:
+        lab.describe_plugin(root, "leaky")
+    assert str(root) not in json.dumps(lab._hide_paths(e.value.body()))
+    # where a plugin was installed from is the admin's: an entry written before the https rule may
+    # hold a local path or a URL with credentials
+    hidden = lab._hide_paths({"source": "/srv/plugins/x", "source_url": "/srv/plugins/x", "output": "x"})
+    assert hidden == {}
+
+
+def test_the_engine_back_only_in_safe_mode_is_reported_as_such(environment, tmp_path):
+    env = environment
+    engine, root, runner, svc = env.engine, env.root, env.runner, env.svc
+    repo = make_engine(tmp_path)
+    config_for(root, repo)
+    restart_plugin(repo, root, "alpha")
+    # the enable, the safe-mode restart and the rollback's restart fail; the safe-mode one after
+    # that comes up
+    engine.fail_until = 3
+    with pytest.raises(lab.LabError) as e:
+        lab.enable_plugin(svc, "alpha", confirm_restart=True, root=str(root), runner=runner)
+    assert e.value.status == 503 and e.value.kind == "engine_unhealthy"
+    assert e.value.facts["rolled_back"] is True and e.value.facts["safe_mode"] is True
+    assert (root / "safe-mode").exists()
+    assert lab.read_state(str(root))["plugins"]["alpha"]["enabled"] is False
+    assert lab.audit_lines(str(root), "alpha")[-1]["outcome"] == "rolled_back"
+
+
+# ---------------------------------------------------------------------------- script mode
+def _scriptable(fn):
+    """A test that takes one of this module's fixtures (`environment`, `labenv`) gets it as a
+    default argument, so `python tests/test_lab.py` (tests/scriptmode.py hands a test `tmp_path`,
+    `monkeypatch` and `capsys` only) can call it. When no fixture is passed, it is built here, with
+    a temp directory and a monkeypatch of its own when the test takes none, and torn down after the
+    call. Under pytest the same path runs, so both runners exercise the same setup."""
+    sig = inspect.signature(fn)
+    if not any(p.name in ("environment", "labenv") for p in sig.parameters.values()):
+        return fn
+    params = [p.replace(default=None) for p in sig.parameters.values()]     # the runner passes nothing
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        bound = sig.bind_partial(*args, **kwargs)
+        tmp, mp = bound.arguments.get("tmp_path"), bound.arguments.get("monkeypatch")
+        own_tmp = own_mp = None
+        if mp is None:
+            from scriptmode import MonkeyPatch
+            mp = own_mp = MonkeyPatch()
+        if tmp is None:
+            tmp = own_tmp = pathlib.Path(tempfile.mkdtemp(prefix="lab-script-"))
+        if fn.__name__ != "test_install_takes_public_https_urls_only":
+            mp.setattr(lab, "_valid_url", _local_valid_url)      # what the autouse fixture does
+        gen = None
+        try:
+            for p in sig.parameters.values():
+                if p.name == "tmp_path" and p.name not in bound.arguments:
+                    kwargs["tmp_path"] = tmp
+                elif p.name == "monkeypatch" and p.name not in bound.arguments:
+                    kwargs["monkeypatch"] = mp
+            if "environment" in sig.parameters and bound.arguments.get("environment") is None:
+                gen = environment.__wrapped__(tmp, mp, labenv.__wrapped__(tmp, mp))
+                kwargs["environment"] = next(gen)
+            if "labenv" in sig.parameters and bound.arguments.get("labenv") is None:
+                kwargs["labenv"] = labenv.__wrapped__(tmp, mp)
+            return fn(*args, **kwargs)
+        finally:
+            if gen is not None:
+                gen.close()                                       # the fixture closes the fake engine
+            if own_mp is not None:
+                own_mp.undo()
+            if own_tmp is not None:
+                shutil.rmtree(own_tmp, ignore_errors=True)
+
+    wrapper.__signature__ = sig.replace(parameters=params)
+    return wrapper
+
+
+for _name, _fn in list(globals().items()):
+    if _name.startswith("test_") and inspect.isfunction(_fn):
+        globals()[_name] = _scriptable(_fn)
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())

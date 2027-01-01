@@ -29,7 +29,14 @@ export interface LabPlugin {
   needs?: string[];
   stack_commit: string;
   panel: boolean;
+  /** `[ui] element`: the one custom element the panel registers (lab-<lower-kebab-case>) */
   ui_element: string;
+  /** the last check found a newer version of this plugin */
+  update_available: boolean;
+  /** the newest version the last check found; empty when unknown */
+  latest_version: string;
+  /** ISO time of the last check for a newer version; empty when never checked */
+  last_checked: string;
   has_patch: boolean;
   has_ext: boolean;
   has_app: boolean;
@@ -155,6 +162,21 @@ export interface LabList {
   lab_dir: string;
 }
 
+/** `POST /v1/dashboard/lab/plugins/<id>/update`: the plugin replaced by the version the registry has */
+export interface LabUpdateResult {
+  ok: boolean;
+  plugin: LabPlugin;
+  updated_from: string;
+  updated_to: string;
+}
+
+/** `POST /v1/dashboard/lab/updates/check` (runs the check now) and `GET /v1/dashboard/lab/updates`
+ *  (the last check's result, no network): the newer version of each plugin that has one */
+export interface LabUpdates {
+  checked_at: string;
+  updates: Record<string, string>;
+}
+
 export interface LabResult {
   ok?: boolean;
   id?: string;
@@ -197,7 +219,17 @@ export const labApi = {
     request<LabResult>(`${P}/plugins/${encodeURIComponent(id)}/disable`, send('POST', { confirm_restart: confirmRestart, ...(cascade ? { cascade: true } : {}) })),
   uninstall: (id: string) => request<LabResult>(`${P}/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   config: (body: LabConfig) => request<{ config: LabConfig }>(`${P}/config`, send('POST', body)),
+  /** the plugin must be disabled (409 `enabled` otherwise) */
+  update: (id: string) => request<LabUpdateResult>(`${P}/plugins/${encodeURIComponent(id)}/update`, send('POST', {})),
+  /** ask the registry for newer versions now */
+  checkUpdates: () => request<LabUpdates>(`${P}/updates/check`, send('POST', {})),
+  /** the last check's result, without asking the registry */
+  updates: () => request<LabUpdates>(`${P}/updates`),
 };
 
-/** What the page's panel loader asks the browser for: the plugin's ES module on this origin. */
+/** Where the page asks for a plugin's panel: the sandbox document `/dashboard/lab/<id>/frame`
+ *  (embedded as an iframe) and its full-page form `/dashboard/lab/<id>/page`. The page itself
+ *  never loads a plugin's files: the bridge in the frame imports the panel module. */
 export const LAB_PANEL_BASE = '/dashboard/lab';
+/** The engine routes a panel may reach, through the page: `/v1/engine/lab/<id>/…` */
+export const LAB_RELAY_BASE = '/v1/engine/lab';

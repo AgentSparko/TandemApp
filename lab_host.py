@@ -29,7 +29,9 @@ NAME = "tandem-lab"
 VERSION = "0.1.0"
 
 LAB_PREFIX = "/v1/lab"
-WRITE_RULE = "lab_write"
+#: the engine's own access rule for the Lab's writes: the one its setup routes use (the admin
+#: token or session, or a trusted-local caller). The Lab adds no rule to the engine.
+WRITE_RULE = "setup"
 ATTRS = ("routes", "models", "knobs")
 HOT_LINE = re.compile(r"^HOT\s*=\s*True\s*$", re.M)
 ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -231,7 +233,9 @@ class Lab:
 
     # ------------------------------------------------------------------ loading
     def reload(self) -> None:
-        """Bring the loaded plugins in line with the state on disk."""
+        """Bring the loaded plugins in line with the state on disk. The plugin code (import, start,
+        stop) runs outside the lock, so a slow plugin cannot stall a request-path hook; the lock is
+        held only for the reads and the swaps."""
         with self.lock:
             self.safe_mode = os.path.exists(os.path.join(self.root, "safe-mode"))
             try:
@@ -243,25 +247,32 @@ class Lab:
             wanted = {pid for pid, entry in state["plugins"].items()
                       if isinstance(entry, dict) and entry.get("enabled") and not self.safe_mode
                       and os.path.isfile(os.path.join(self.root, "plugins", pid, "engine", "ext.py"))}
-            for pid in list(self.plugins):
-                if pid not in wanted:
-                    self.plugins.pop(pid).stop(self.host)
-                    _forget(_module_name(pid))
-            for pid in self._load_order(wanted):
+            gone = [pid for pid in self.plugins if pid not in wanted]
+        for pid in gone:
+            with self.lock:
+                plugin = self.plugins.pop(pid, None)
+            if plugin is not None:
+                plugin.stop(self.host)
+                _forget(_module_name(pid))
+        for pid in self._load_order(wanted):
+            with self.lock:
                 if pid in self.plugins:
                     continue
-                try:
-                    plugin = load_plugin(self.host, self.root, pid)
-                    clash = self._clash(plugin)
-                    if clash:
-                        plugin.stop(self.host)
-                        raise LabError(clash)
+                others = dict(self.plugins)
+            try:
+                plugin = load_plugin(self.host, self.root, pid)
+                clash = self._clash(plugin, others)
+                if clash:
+                    plugin.stop(self.host)
+                    raise LabError(clash)
+                with self.lock:
                     self.plugins[pid] = plugin
                     self.load_errors.pop(pid, None)
-                except LabError as exc:
-                    _forget(_module_name(pid))
+            except LabError as exc:
+                _forget(_module_name(pid))
+                with self.lock:
                     self.load_errors[pid] = str(exc)
-                    self._log(f"[lab] {pid} not loaded: {exc}")
+                self._log(f"[lab] {pid} not loaded: {exc}")
 
     def _needs(self, pid: str) -> list[str]:
         """The plugins `pid`'s manifest says it needs (an unreadable manifest needs nothing)."""
@@ -292,20 +303,25 @@ class Lab:
             visit(pid, set())
         return out
 
-    def _clash(self, plugin: Plugin) -> str | None:
+    def _clash(self, plugin: Plugin, others: dict | None = None) -> str | None:
+        with self.lock:
+            loaded = dict(self.plugins) if others is None else others
         for hook in SINGLE_OWNER_HOOKS:
             if hook in plugin.hooks:
-                owner = next((p.id for p in self.plugins.values() if hook in p.hooks), None)
+                owner = next((p.id for p in loaded.values() if hook in p.hooks), None)
                 if owner is not None:
                     return f"the hook {hook} is already owned by {owner}; one plugin alone may own it"
         return None
 
     def _owner(self, hook: str) -> Plugin | None:
-        return next((p for p in sorted(self.plugins.values(), key=lambda p: p.id) if hook in p.hooks), None)
+        with self.lock:
+            return next((p for p in sorted(self.plugins.values(), key=lambda p: p.id) if hook in p.hooks), None)
 
     def _shared(self, hook: str, *args) -> list:
         out: list = []
-        for plugin in sorted(self.plugins.values(), key=lambda p: p.id):
+        with self.lock:
+            plugins = sorted(self.plugins.values(), key=lambda p: p.id)
+        for plugin in plugins:
             if hook in plugin.hooks:
                 answer = plugin.call(hook, self.host, *args)
                 if isinstance(answer, list):
@@ -322,7 +338,9 @@ class Lab:
     @property
     def routes(self) -> list:
         out: list = []
-        for plugin in sorted(self.plugins.values(), key=lambda p: p.id):
+        with self.lock:
+            plugins = sorted(self.plugins.values(), key=lambda p: p.id)
+        for plugin in plugins:
             for route in plugin.obj.routes:
                 out.append({"method": route.get("method") or "*", "prefix": route["prefix"],
                             "handler": self._wrap(plugin, route["handler"])})
@@ -333,14 +351,18 @@ class Lab:
     @property
     def models(self) -> list:
         out: list = []
-        for plugin in sorted(self.plugins.values(), key=lambda p: p.id):
+        with self.lock:
+            plugins = sorted(self.plugins.values(), key=lambda p: p.id)
+        for plugin in plugins:
             out.extend(m for m in plugin.obj.models if isinstance(m, dict) and m.get("id"))
         return out
 
     @property
     def knobs(self) -> list:
         out = ["TANDEM_LAB_DIR"]
-        for plugin in sorted(self.plugins.values(), key=lambda p: p.id):
+        with self.lock:
+            plugins = sorted(self.plugins.values(), key=lambda p: p.id)
+        for plugin in plugins:
             out.extend(str(k) for k in plugin.obj.knobs)
         return out
 
@@ -463,7 +485,8 @@ class Lab:
 
     # ------------------------------------------------------------------ what the routes answer
     def status(self) -> dict:
-        self.reload()
+        # what is loaded is what was loaded at start and at the last enable or disable: a read
+        # changes nothing
         with self.lock:
             try:
                 state = read_state(self.root)
@@ -501,11 +524,13 @@ class Lab:
             return None
         with self.lock:
             plugin = self.plugins.get(pid)
+            routes = sorted({r["prefix"] for r in plugin.obj.routes}) if plugin else []
+            errors = dict(plugin.errors) if plugin else {}
         out = dict(entry)
         out.update({"id": pid, "hosted": os.path.isfile(os.path.join(self.root, "plugins", pid, "engine", "ext.py")),
                     "hot": is_hot(self.root, pid), "loaded": plugin is not None,
-                    "routes": sorted({r["prefix"] for r in plugin.obj.routes}) if plugin else [],
-                    "errors": dict(plugin.errors) if plugin else {},
+                    "routes": routes,
+                    "errors": errors,
                     "load_error": self.load_errors.get(pid)})
         return out
 
@@ -535,7 +560,10 @@ class Lab:
 
 def start(host):
     lab = Lab(host)
-    lab._log(f"[lab] {len(lab.plugins)} plugin(s) loaded from {lab.root}"
-             + (" (safe mode)" if lab.safe_mode else "")
-             + (f"; {lab.state_error}" if lab.state_error else ""))
+    with lab.lock:
+        loaded = len(lab.plugins)
+        safe_mode, state_error = lab.safe_mode, lab.state_error
+    lab._log(f"[lab] {loaded} plugin(s) loaded from {lab.root}"
+             + (" (safe mode)" if safe_mode else "")
+             + (f"; {state_error}" if state_error else ""))
     return lab

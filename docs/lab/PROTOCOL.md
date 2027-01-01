@@ -102,7 +102,7 @@ verify = "python3 tests/verify.py"   # runs against a live engine, prints ok or 
 |-|-|-|
 | only adds a dashboard panel or app routes | `none` | loads or unloads the module in the browser |
 | only adds engine routes under `/v1/lab/<id>/` | `hot` | the Lab host adds or removes the routes inside the running engine |
-| has hooks, knobs, models, or patches an engine module | `restart` | confirmation, restart of the engine's user unit, health poll, verify |
+| has hooks, knobs, models, or patches an engine module | `restart` | confirmation, restart of the engine's user unit, health poll |
 | changes the KV format, the state layout or the model description | `restart` + `epoch` | as above, and cached rows are invalidated (section 6) |
 
 There is no in-process model reload in TandemEngine today. Every `restart` reloads the model, which
@@ -262,8 +262,10 @@ its commit stays in the Lab's history so nothing is lost.
 
 ## 11. The registry
 
-`TandemLLM/lab-plugins` holds `index.json` (id, name, version, kind, reload class, summary,
-authors, license, homepage, paper, `reviewed`) and `plugins/<id>/`. The Lab page's "Install from
+`TandemLLM/TandemPlugins` holds the Lab registry under `lab/`: `lab/index.json` (id, name, version,
+kind, reload class, summary, authors, license, homepage, paper, `reviewed`) and
+`lab/plugins/<id>/`. (The `plugins/` folder of that repository is TandemApp's plugin-v1 plugins,
+another kind; a Lab plugin is never put there.) The Lab page's "Install from
 GitHub" takes a repository URL, with an optional branch and subdirectory, clones it into
 `~/.tandem/lab/plugins/<id>/`, validates it (8.1, 8.2, 8.5) and only then offers Enable. While the
 repository is being set up, the registry lives in `lab/registry/` of this work root with the same

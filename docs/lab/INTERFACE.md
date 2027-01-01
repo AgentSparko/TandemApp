@@ -28,7 +28,7 @@ plugins/<id>/         an installed plugin (the layout of LAB-PROTOCOL.md section
       "reload": "restart",
       "enabled": true,
       "installed_at": "2026-12-30T14:00:00Z",
-      "source": "https://github.com/TandemLLM/lab-plugins",
+      "source": "https://github.com/TandemLLM/TandemPlugins",
       "stack_commit": "a1b2c3d",
       "files": ["engine/models/nemochonk/describe.py"],
       "requires": []
@@ -92,12 +92,15 @@ Static: `/dashboard/lab/<id>/app/<file>` is served from `plugins/<id>/app/`, not
 
 ## What "enable" does, by reload class
 
-The Lab runs a plugin's `tests.unit` and `tests.verify` with the engine checkout as the working
-directory, `TANDEM_LAB_PLUGIN_DIR` set to the plugin's directory and `TANDEM_LAB_ENGINE` set to the
-engine's base URL.
+Enabling a plugin runs no plugin code. On request (`POST /v1/dashboard/lab/plugins/<id>/tests`) the
+Lab runs a plugin's `tests.unit`, and its `tests.verify` when the plugin is enabled, in a scratch
+worktree of the engine checkout with `TANDEM_LAB_PLUGIN_DIR` set to the plugin's directory and
+`TANDEM_LAB_ENGINE` set to the engine's base URL, in a plain environment that carries none of the
+app's own variables.
 
 The Lab host is switched on by two things in the engine checkout: the line `QSE_EXT=lab_host` in
-the engine-mode branch of `run/serve.env` (the start script clears the variable there, so a
+the engine-mode branch of `ops/serve.env` (or `run/ops/serve.env` in an installed tree; the start
+script clears the variable there, so a
 systemd environment does not reach the engine), and `lab_host.py` in the checkout root. Both are
 restored byte for byte when the Lab is off. In chat mode the conductor holds the extension slot, so
 the Lab host cannot be used there.
